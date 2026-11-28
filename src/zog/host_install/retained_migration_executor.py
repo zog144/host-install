@@ -7,6 +7,7 @@ persistently fence both legacy and managed service starts. No private key
 bytes leave the original/final service-account worker.
 """
 from contextlib import ExitStack
+import ctypes
 import fcntl
 import os
 import signal
@@ -98,6 +99,7 @@ def _move(src, old, dest, new):
 def _worker(uid, gid, allowed, action):
     """Single-threaded root installer only; child drops all privilege first."""
     check(uid > 0 and gid > 0, "non-root identity account required")
+    parent_pid = os.getpid()
     rd, wr = os.pipe()
     pid = os.fork()
     if pid == 0:
@@ -115,6 +117,9 @@ def _worker(uid, gid, allowed, action):
             os.setgid(gid)
             os.setuid(uid)
             if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):
+                os._exit(2)
+            # setuid clears PDEATHSIG: establish it after dropping privilege.
+            if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent_pid:
                 os._exit(2)
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.alarm(30)
