@@ -12,7 +12,7 @@ from zog.host_identify import signatures
 from zog.host_install import retained_managed_identity as r
 from zog.host_install import retained_migration_executor as e
 from zog.host_install.state_contract import canonical, digest, StateError
-from zog.host_install.state_provision import layout_record
+from zog.host_install.state_provision import layout_record, prepare_tree
 from test_retained_managed_identity import Context, directory, make_identity, record, service_call
 from test_state_directory_runtime import BASE, directory_bundle
 
@@ -58,16 +58,21 @@ def installation(request, tmp_path):
     fds.extend([record(tmp_path,"plan.json",plan),record(tmp_path,"station.json",pin,0o444)])
     with tempfile.TemporaryDirectory(dir="/dev/shm" if cross else tmp_path) as d:
         state = Path(d)
-        home = state / "host-discover"
-        home.mkdir(mode=0o700)
-        os.chown(home, r.UID, r.GID)
-        ops = state / "host-install" / "operations"
-        ops.parent.mkdir(mode=0o755)
-        ops.mkdir(mode=0o700)
-        (state / ".zog-prepared.json").write_bytes(layout_record(bundle,"zog-state-prepared"))
-        (state / ".zog-prepared.json").chmod(0o444)
+        state.chmod(0o755)
         ctx = Context(state,bundle)
         fds.append(ctx.fd)
+        # Actual selected layout publication; no synthetic prepared marker.
+        # Simulate partial pending preparation record after a killed writer.
+        pending = state / ".pending..zog-preparation.json"
+        pending.write_bytes(layout_record(bundle,"zog-state-preparation")[:19])
+        pending.chmod(0o444)
+        prepare_tree(ctx,b["state"]["state_volume_id"],_verified_migration_stage=True)
+        home = state / "host-discover"
+        ops = state / "host-install" / "operations"
+        assert not pending.exists()
+        assert (state / ".zog-state.json").read_bytes() == canonical(bundle["marker"])
+        assert (ops.parent / "installations" /
+                (bundle["installation"]["record_id"] + ".json")).read_bytes() == canonical(bundle["installation"])
         guards = {"fenced":True,"installation":True}
         def fenced():
             if not guards["fenced"]:
@@ -79,8 +84,14 @@ def installation(request, tmp_path):
             return e.execute(ctx, fds[0], fds[1], fds[3], fds[4],
                              approved_plan_sha256=digest(plan),
                              verify_fenced=fenced, verify_installation=configured, **kw)
+        config = tmp_path / "configuration"
+        config.mkdir(mode=0o755)
+        os.close(record(config,"managed-station-binding.json",pin,0o444))
+        os.close(record(config,"managed-retained-selection.json",
+                        {"schema":1,"kind":"zog-managed-retained-selection",
+                         "migration_id":plan["migration_id"],"plan_sha256":digest(plan)},0o444))
         try:
-            yield dict(cross=cross, source=source, custody=custody, home=home, ops=ops,
+            yield dict(config=config,cross=cross, source=source, custody=custody, home=home, ops=ops,
                        plan=plan, witness=witness, binding=binding, pem=pem, apply=apply,
                        ctx=ctx, guards=guards, pin=pin, station_fd=fds[4])
         finally:
@@ -107,6 +118,14 @@ def assert_committed(f):
         assert [old.stat().st_dev, old.stat().st_ino] == f["witness"]["identity_inode"]
     committed = f["ops"] / e.COMMITTED
     receipt = (committed / r.FILE).read_bytes()
+    from unittest.mock import patch
+    from zog.host_install import state_admission as admission
+    from zog.host_install import retained_admission_transport as wire
+    with patch.object(wire, "directory", lambda _: directory(f["config"])):
+        observation = admission.observe(f["ctx"])
+        assert observation["receipt"]["receipt_sha256"] == digest(r.decode(receipt))
+        assert observation["receipt"]["fingerprint"] == f["binding"]["fingerprint"]
+        assert observation["receipt"]["installation_id"] == f["pin"]["installation_id"]
     assert f["apply"]() == result
     assert (committed / r.FILE).read_bytes() == receipt
     assert not (f["ops"] / e.PENDING).exists()
@@ -211,3 +230,42 @@ def test_conflicting_partial_copy_holds(installation):
     assert p.read_bytes() == b"foreign"
     assert not (f["ops"] / e.COMMITTED).exists()
     assert f["apply"](rollback=True)["status"] == "rolled-back"
+
+
+def test_partial_transfer_record_and_conflicting_prefix(installation):
+    f = installation
+    def stop(p):
+        if p == "source-proof-durable":
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    tx = f["ops"] / e.TRANSFER
+    proof = tx / "source-proof.json"
+    raw = proof.read_bytes()
+    proof.unlink()
+    pending = tx / ".pending.source-proof.json"
+    pending.write_bytes(b"foreign")
+    pending.chmod(0o600)
+    with pytest.raises(StateError):
+        f["apply"]()
+    assert pending.read_bytes() == b"foreign"
+    assert (f["source"] / "identity").exists()
+    pending.write_bytes(raw[:17])
+    assert_committed(f)
+
+
+def test_partial_ownership_transition_resumes_exact_inode(installation):
+    f = installation
+    point = "copy-witness-durable" if f["cross"] else "original-renamed"
+    def stop(p):
+        if p == point:
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    stage = f["ops"] / e.TRANSFER / "identity"
+    key = stage / "identity.pem"
+    before = key.stat().st_ino
+    # Simulate a killed root writer after chown of one approved entry.
+    os.chown(key,r.UID,r.GID)
+    assert_committed(f)
+    assert (f["home"] / "identity" / "identity.pem").stat().st_ino == before
