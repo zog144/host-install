@@ -135,3 +135,42 @@ restart/lost reply/reboot, both protected listeners, and managed HTTPS
 heartbeat/renewal/reconnect. Do not authorize fresh enrollment, a new
 key, production credential delivery or live service activation solely
 from this source.
+
+
+## Independent review correction: fresh proof before irreversible commit
+
+Addresses host-identify review #6100344412. Root witnesses intentionally
+omit private-key bytes and cannot detect an equal-sized replacement PEM.
+Every precommit attempt now obtains a final-owner signature even if the
+pending final-proof/receipt already exists, verifies it against the
+approved public key and exact current witness/journal, and requires
+deterministic equality with the retained proof. Neither old proof nor
+receipt can be rewritten to fit another key. Following receipt validation,
+under the same exclusive operations lock, recheck fences/configuration,
+selected final path and full witness, obtain another fresh final-owner
+proof immediately before the atomic admission commit. This also covers
+interruption or substitution after the staged receipt checkpoint.
+Cross-device precommit requires the named original custody inode and
+original owner to freshly reproduce the original source proof; root
+never reads the private bytes.
+
+A committed maintenance retry verifies the historical receipt AND obtains
+a fresh final-account proof of the current live witness (allowing only
+the existing mutable sidecar policy). The result marks service_key_verified
+true only after that worker succeeds. The retained original cross-device
+custody is mandatory before commit; postcommit receipt readback authenticates
+its historical witness, not current custody presence. This is not permission
+to delete the original or operate a second identity. Ordinary root-only
+admission observation remains metadata/proof readback with service-key
+verification required in the existing consumer.
+
+Rollback now also proves the original key before returning it to its old
+path. Same-device altered key causes HOLD, not a false restoration
+result; cross-device rollback restores the independently re-proved
+original from protected custody, preserving a corrupt destination copy.
+Regression exercises same-inode/size/owner/mode replacements at both
+final-proof-durable and receipt-staged interruptions, unchanged retries,
+actual observer refusal before commit, committed readback substitution,
+original copy custody substitution and final-boundary substitution.
+No production key read or changed receipt format. All writers must still
+be fenced; no protection claim against a concurrent malicious root.
