@@ -203,10 +203,12 @@ def _plan(plan, binding, approved_sha):
     return pub
 
 
-def proof(identity_fd, plan, approved_sha, *, phase, journal_sha256=None):
+def proof(identity_fd, plan_fd, approved_sha, *, phase, journal_sha256=None):
     """Run as original/final service account, with a root-selected plan FD."""
+    plan = _root_record(plan_fd)
     check(digest(plan) == approved_sha, "plan digest differs")
     b = plan["binding"]
+    _plan(plan, b, approved_sha)
     key, witness = _load_service_key(identity_fd, b["host_id"], b["fingerprint"])
     if phase == "source":
         check(journal_sha256 is None and witness == plan["source"],
@@ -316,6 +318,7 @@ def load_retained_managed_fd(identity_fd, receipt_fd, *, bundle, station_binding
         key, witness = _load_service_key(identity_fd, binding["host_id"], binding["fingerprint"])
         check(_stable(witness) == _stable(record["final"]),
               "retained identity substituted")
-        check(inode(os.fstat(selected)) == inode(os.fstat(identity_fd)),
-              "identity descriptor substituted")
+        with initialization.directory_fd(PATHS["identity_directory"]) as current:
+            check(inode(os.fstat(current)) == inode(os.fstat(identity_fd)),
+                  "identity path substituted during load")
         return key, {"host_id": binding["host_id"], "fingerprint": binding["fingerprint"]}
