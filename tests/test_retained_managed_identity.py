@@ -310,3 +310,28 @@ def run_case(tmp_path, cross):
         for fd in reversed(fds):
             os.close(fd)
         stage.cleanup()
+
+
+@pytest.mark.parametrize("count", [0, 1, 3, 17])
+def test_retained_wire_refuses_wrong_descriptor_count_without_leaks(tmp_path, count):
+    import array
+    import socket
+    from zog.host_install import retained_admission_transport as wire
+    f = directory(tmp_path)
+    try:
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            before = set(os.listdir("/proc/self/fd"))
+            raw = canonical({"ok": True})
+            if count:
+                sender.sendmsg([raw], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                        array.array("i", [f] * count))])
+            else:
+                sender.sendall(raw)
+            sender.shutdown(socket.SHUT_WR)
+            with pytest.raises(StateError, match="descriptor"):
+                with wire.receive(receiver, 65536):
+                    pytest.fail("wrong descriptor count admitted")
+            assert set(os.listdir("/proc/self/fd")) == before
+    finally:
+        os.close(f)
