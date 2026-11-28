@@ -148,7 +148,7 @@ def prepare_tree(c, initialize_volume=None, checkpoint=lambda _: None, *,
     if marker is None:
         require(initialize_volume == b['state']['state_volume_id'] and
                 (b['mode'] == 'fresh' or (
-                    b['mode'] == 'migration' and _verified_migration_stage is True
+                    b['mode'] in ('migration', 'existing') and _verified_migration_stage is True
                     and c.bundle['installation']['operation'] == 'migration')),
                 'volume-initialization-required',
                 'fresh initialization or verified explicit migration stage required')
