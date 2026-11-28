@@ -55,7 +55,7 @@ assert selection["source_inventory_sha256"] == {
 assert verifier_revision == selection["host_deploy_verifier_revision"]
 installer_revision = subprocess.check_output(
     ["git", "-C", "/work", "rev-parse", "HEAD"], text=True).strip()
-assert installer_revision == os.environ["GITHUB_SHA"], "checked-out installer identity differs"
+assert installer_revision == os.environ["SELECTED_INSTALLER_SHA"], "checked-out installer identity differs"
 run_id = os.environ["GITHUB_RUN_ID"]
 run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
 assert len(installer_revision) == 40 and run_id.isdecimal() and run_attempt.isdecimal()

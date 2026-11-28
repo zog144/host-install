@@ -1426,9 +1426,9 @@ def test_guard_removal_refuses_mutation_when_loaded_state_gate_holds(
 def test_corrected_0_0_peer_pair_and_boot_a_revision_are_exact():
     """No older daemon/client/R5 producer can enter this staged tuple."""
     assert {role: revision for role, (revision, _) in installer.SOURCES.items()} == {
-        "root-control": "35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb",
+        "root-control": "4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
         "box-control": "b5903779e72ea852a125a268dcd35189339dc4ae",
-        "image-build": "d42703b9e4f7aedce2b9959aab855485add2795a",
+        "image-build": "3451012aa81f0630b2326035613f2e55df0a2c7d",
     }
     assert all(len(digest) == 64
                and set(digest) <= set("0123456789abcdef")

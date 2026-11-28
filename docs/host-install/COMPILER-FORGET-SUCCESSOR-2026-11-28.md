@@ -47,3 +47,9 @@ account rather than rely on an earlier saved proof. Cover both rename and
 cross-device copy, original key custody, interrupted retries and return to
 host-identify for exact-head review. This is a queue record, not an
 automatic background execution or a claim that the correction is done.
+
+## Exact successor selection now supplied
+
+Task #21 supplied the full tuple at host-deploy PR #65 `355012319dd5576e2aba99a69e61e84141e8e344`, exact CI #46198013645 PASS. [Independent installer-side review](https://github.com/zog144/host-deploy/pull/65#pullrequestreview-6100400299) accepts it for disposable staging. The selection, source constants, test and both checkout sets now select it; prior HOLD above is historical. CI selects the exact PR head, not a synthetic merge SHA. Await exact staging evidence and #28 review; native HOLD.
+
+Third queued task #54: produce the real pinned Python 3.12 receiver closure under accepted pre-import verifier PR #54, with image-build/release-build; agree narrow writable credential/receipt paths with root-control before immutable runtime approval. Separate from #40 disposable test. See review https://github.com/zog144/host-install/pull/54#pullrequestreview-6100279414.

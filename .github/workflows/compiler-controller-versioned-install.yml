@@ -32,6 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Require completed task 21 exact selection before any component checkout
         run: |
@@ -61,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb
+          ref: 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
           path: companions/root-control
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -73,13 +74,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/image-build
-          ref: d42703b9e4f7aedce2b9959aab855485add2795a
+          ref: 3451012aa81f0630b2326035613f2e55df0a2c7d
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zog144/host-deploy
-          ref: 7aa80b41b5a7698a455e42f24114b04202c53f3b
+          ref: 355012319dd5576e2aba99a69e61e84141e8e344
           path: companions/host-deploy
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -163,6 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Require completed task 21 exact selection before any component checkout
         run: |
@@ -192,7 +194,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb
+          ref: 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
           path: companions/root-control
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -204,19 +206,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/image-build
-          ref: d42703b9e4f7aedce2b9959aab855485add2795a
+          ref: 3451012aa81f0630b2326035613f2e55df0a2c7d
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zog144/host-deploy
-          ref: 7aa80b41b5a7698a455e42f24114b04202c53f3b
+          ref: 355012319dd5576e2aba99a69e61e84141e8e344
           path: companions/host-deploy
           persist-credentials: false
       - name: Real Amazon Linux 2023 Python 3.12 venv/pip/install/import acceptance
         run: |
           docker run --rm \
-            -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
+            -e SELECTED_INSTALLER_SHA='${{ github.event.pull_request.head.sha || github.sha }}' -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -v "$PWD:/work" -w /work \
             amazonlinux:2023 bash -euc '
               dnf -y install python3.12 python3.12-pip git

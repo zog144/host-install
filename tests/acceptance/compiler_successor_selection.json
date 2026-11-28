@@ -1,10 +1,14 @@
 {
   "schema": "zog-compiler-successor-staging-selection-v1",
-  "status": "awaiting-verifier",
+  "status": "selected",
   "root_control_revision": "4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
   "box_control_revision": "b5903779e72ea852a125a268dcd35189339dc4ae",
-  "image_build_revision": null,
-  "host_deploy_verifier_revision": null,
-  "source_inventory_sha256": null,
-  "verifier_handoff": null
+  "image_build_revision": "3451012aa81f0630b2326035613f2e55df0a2c7d",
+  "host_deploy_verifier_revision": "355012319dd5576e2aba99a69e61e84141e8e344",
+  "source_inventory_sha256": {
+    "root-control": "8c999bb95c95386fe1285524b62aa3212b90b85efae4c71006b5edcf635c847d",
+    "box-control": "46e0b09fe35a0aff54e5bcf49e4f855b6091705e14723b39df63137b392b5380",
+    "image-build": "34fbf6cd6b83a3139ea15b4bb65bbfb10d5ed1e0180a55ab2cd7d80f5be27f4e"
+  },
+  "verifier_handoff": "https://github.com/zog144/host-deploy/pull/65#issuecomment-7246937041"
 }

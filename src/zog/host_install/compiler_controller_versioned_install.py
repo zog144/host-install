@@ -30,12 +30,12 @@ VERSIONS = Path("/opt/zog/compiler-runtime/versions")
 BACKUPS = Path("/opt/zog/compiler-runtime/rollback")
 UNIT_DIR = Path("/etc/systemd/system")
 SOURCES = {
-    "root-control": ("35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb",
-                     "ede1ddd9c1c23c8e385d4e118f973105925f400a21440dae17d9eb7919b1f672"),
+    "root-control": ("4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
+                     "8c999bb95c95386fe1285524b62aa3212b90b85efae4c71006b5edcf635c847d"),
     "box-control": ("b5903779e72ea852a125a268dcd35189339dc4ae",
                     "46e0b09fe35a0aff54e5bcf49e4f855b6091705e14723b39df63137b392b5380"),
-    "image-build": ("d42703b9e4f7aedce2b9959aab855485add2795a",
-                    "580f478d12858f8cef083736169da61f319f65e7ed4014455328a678c4b3eaaf"),
+    "image-build": ("3451012aa81f0630b2326035613f2e55df0a2c7d",
+                    "34fbf6cd6b83a3139ea15b4bb65bbfb10d5ed1e0180a55ab2cd7d80f5be27f4e"),
 }
 RELEASE_ID = re.compile(r"[0-9a-f]{32,64}\Z")
 SERVICE_NAME = re.compile(r"zog-[a-z0-9-]+\.service\Z")
