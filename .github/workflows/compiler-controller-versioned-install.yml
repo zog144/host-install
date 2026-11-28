@@ -1,7 +1,7 @@
 name: Compiler-controller exact tuple and versioned rollback
 on:
   push:
-    branches: [regular/compiler-controller-matched-peer-v2-successor-20261127]
+    branches: [regular/compiler-controller-forget-successor-20261128]
   pull_request:
     paths:
       - src/zog/host_install/compiler_controller_versioned_install.py
@@ -15,6 +15,7 @@ on:
       - tests/test_issuer_guard_successor.py
       - tests/test_issuer_guard_deploy.py
       - tests/acceptance/al2023_compiler_runtime.py
+      - tests/acceptance/compiler_successor_selection.json
       - .github/workflows/compiler-controller-versioned-install.yml
       - docs/host-install/COMPILER-CONTROLLER-VERSIONED-INSTALL-2026-11-21.md
       - .github/workflows/compiler-controller-versioned-install.yml
@@ -32,6 +33,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require completed task 21 exact selection before any component checkout
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          p = json.loads(Path("tests/acceptance/compiler_successor_selection.json").read_text())
+          assert p["status"] == "selected", "HOLD: task 21 matching verifier not supplied"
+          for key in ("root_control_revision","box_control_revision","image_build_revision","host_deploy_verifier_revision"):
+              assert re.fullmatch("[0-9a-f]{40}",p[key]), key
+          assert set(p["source_inventory_sha256"]) == {"root-control","box-control","image-build"}
+          assert all(re.fullmatch("[0-9a-f]{64}",d) for d in p["source_inventory_sha256"].values())
+          assert p["verifier_handoff"], "independent selection handoff required"
+          PY
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
@@ -138,6 +152,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require completed task 21 exact selection before any component checkout
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          p = json.loads(Path("tests/acceptance/compiler_successor_selection.json").read_text())
+          assert p["status"] == "selected", "HOLD: task 21 matching verifier not supplied"
+          for key in ("root_control_revision","box_control_revision","image_build_revision","host_deploy_verifier_revision"):
+              assert re.fullmatch("[0-9a-f]{40}",p[key]), key
+          assert set(p["source_inventory_sha256"]) == {"root-control","box-control","image-build"}
+          assert all(re.fullmatch("[0-9a-f]{64}",d) for d in p["source_inventory_sha256"].values())
+          assert p["verifier_handoff"], "independent selection handoff required"
+          PY
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
