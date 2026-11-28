@@ -4,12 +4,11 @@
 host-discover PR #13 `b9d50712d7b00bd39d90f6eef9e262f2a0697811`
 (0.4.14), all 20 modules, and the exact inherited deployment templates.
 Host-identify remains `3fd8bd0bf6ae53a2b9f9214b2eac7f2eb2a492f9`.
-This branch is based on host-install PR #55 `a784319365ab2e3e0f99389aa3c4d0a96d4e5b36`.
-That predecessor has a blocking independent review finding about reuse of a
-historical final-owner proof after interrupted precommit apply. **Do not select
-this predecessor for final acceptance.** Incorporate the corrected executor
-revision after its independent review, re-run the complete joint suite, and
-select exact reviewed immutable commits and installed package RECORDs.
+This branch incorporates corrected host-install PR #55 `73123db7563eead119848d79d1886307bcc9074a`.
+The correction requires fresh final-owner proof after interruption and adds
+same-inode key substitution regressions. Independent re-review and complete
+joint CI remain mandatory before native selection. Do not use historical
+predecessor `a784319365ab2e3e0f99389aa3c4d0a96d4e5b36` for final acceptance.
 
 ## Explicit offline composition
 
