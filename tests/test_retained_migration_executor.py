@@ -269,3 +269,50 @@ def test_partial_ownership_transition_resumes_exact_inode(installation):
     os.chown(key,r.UID,r.GID)
     assert_committed(f)
     assert (f["home"] / "identity" / "identity.pem").stat().st_ino == before
+
+
+@pytest.mark.parametrize("change", [None, ("LoadState","loaded"), ("ActiveState","active"),
+    ("SubState","stop-sigterm"), ("Job","42"), ("MainPID","12"), ("ControlPID","13"),
+    ("Id","other.service"), ("unexpected","value")])
+def test_manager_requires_exact_persistent_mask_and_no_jobs(change):
+    from zog.host_install.retained_migration_live import verify_manager_state
+    values = {"Id":"host-discover.service","LoadState":"masked","ActiveState":"inactive",
+              "SubState":"dead","Job":"0","MainPID":"0","ControlPID":"0"}
+    if change is not None:
+        values[change[0]] = change[1]
+    data = "\n".join(k+"="+v for k,v in values.items())+"\n"
+    if change is None:
+        verify_manager_state("host-discover.service",data)
+        with pytest.raises(StateError):
+            verify_manager_state("host-discover.service", data+"Job=0\n")
+    else:
+        with pytest.raises(StateError):
+            verify_manager_state("host-discover.service",data)
+
+
+def test_native_config_publication_exact_existing_records(installation, tmp_path, monkeypatch):
+    from zog.host_install import retained_migration_live as native
+    f = installation
+    bundle = f["ctx"].bundle
+    config_root = tmp_path / "native-etc"
+    config_root.mkdir(mode=0o755)
+    parent = config_root / "zog" / "host-install"
+    parent.mkdir(parents=True,mode=0o755)
+    expected = canonical(bundle["bootstrap"])
+    pending = parent / ".pending.bootstrap.json"
+    pending.write_bytes(expected[:25])
+    pending.chmod(0o444)
+    # The fixture does not change the real host's /etc or mount topology.
+    monkeypatch.setattr(native,"protected_directory",lambda path,*args:directory(config_root))
+    monkeypatch.setattr(native,"load_configuration",lambda:bundle)
+    native._publish_config(bundle,f["pin"],f["plan"],digest(f["plan"]))
+    assert not pending.exists()
+    assert (parent / "bootstrap.json").read_bytes() == expected
+    for name in ("accounts","installation"):
+        assert (parent / (name+".json")).read_bytes() == canonical(bundle[name])
+    native._publish_config(bundle,f["pin"],f["plan"],digest(f["plan"]))
+    foreign = parent / "managed-station-binding.json"
+    foreign.write_bytes(b"foreign")
+    with pytest.raises(StateError):
+        native._publish_config(bundle,f["pin"],f["plan"],digest(f["plan"]))
+    assert foreign.read_bytes() == b"foreign"
