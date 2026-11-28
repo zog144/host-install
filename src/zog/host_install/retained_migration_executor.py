@@ -51,11 +51,12 @@ def _record(stack, parent, name):
 
 
 def _get(parent, name):
-    data = raw(parent, name)
+    data = raw(parent, name, links=(1, 2))
     if data is None:
         return None
     value = decode(data)
     check(canonical(value) == data, "noncanonical transaction record")
+    _put(parent, name, value)  # reconcile only exact interrupted link publication
     return value
 
 
@@ -279,12 +280,19 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                   "state_inode":r.inode(os.fstat(context.fd)),
                   "source_parent":r.inode(os.fstat(source_parent)),
                   "custody_parent":r.inode(os.fstat(custody_parent))}
+        allowed = {"intent.json", "source-proof.json", "copy-witness.json",
+                   "rollback.json", "rolled-back.json", "identity", ".pending-dir.identity"}
+        check(set(os.listdir(tx)) <= allowed | {".pending." + n for n in allowed
+                                                if n.endswith(".json")},
+              "foreign transfer record")
         _put(tx, "intent.json", intent)
         source = _track(stack, _open_dir(source_parent, "identity"))
         stage = _track(stack, _open_dir(tx, "identity"))
         final = _track(stack, _open_dir(home, "identity"))
         committed = _track(stack, _open_dir(ops, COMMITTED))
         if committed is not None:
+            check("rollback.json" not in os.listdir(tx) and "rolled-back.json" not in os.listdir(tx)
+                  and PENDING not in os.listdir(ops), "conflicting committed transaction")
             check(not rollback and source is None and stage is None and final is not None,
                   "committed migration cannot be rolled back by transfer executor")
             metadata(committed, 0, 0, 0o700)
@@ -333,7 +341,10 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                     check(source is not None, "original identity missing")
             else:
                 if final is not None:
-                    check(stage is None, "foreign staging identity")
+                    witness = _get(tx, "copy-witness.json")
+                    check(stage is None and witness is not None
+                          and _observed(final, plan, FINAL) == {**witness, "uid":FINAL[0], "gid":FINAL[1]},
+                          "foreign published copy on rollback")
                     # Preserve copied data under root-only custody, never unlink.
                     _move(home, "identity", tx, "identity")
                     checkpoint("copy-quarantined")
@@ -424,7 +435,7 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
         result = r.validate_admission_fds(context, final, rec, plan2, j2, station_fd, sp2, fp2,
                                            approved_plan_sha256=approved_plan_sha256)
         gate()
-        check(_open_dir(source_parent, "identity") is None, "legacy identity path recreated")
+        check("identity" not in os.listdir(source_parent), "legacy identity path recreated")
         # Single atomic admission commit point: the listener cannot observe
         # the pending directory, even though its complete journal is durable.
         rename_new(ops, PENDING, COMMITTED)
