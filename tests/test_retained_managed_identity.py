@@ -174,6 +174,10 @@ def run_case(tmp_path, cross):
         rec_fd = os.open(parent / r.FILE, os.O_RDONLY | os.O_NOFOLLOW)
         fds.append(rec_fd)
         assert r._root_record(rec_fd) == receipt
+        def admit():
+            return r.validate_admission_fds(ctx, final_fd, rec_fd, plan_fd,
+                j_fd, station_fd, sp_fd, fp_fd, approved_plan_sha256=approved)
+        assert admit()["receipt_sha256"] == digest(receipt)
         assert not (final / "initialization.json").exists()
         assert not (final / "receipt.json").exists()
         assert not (final / "prepared-key.pem").exists()
@@ -194,12 +198,15 @@ def run_case(tmp_path, cross):
         assert service_call(r.UID, r.GID, load) == {"result": identity}
         # Role-state atomic changes do not permanently invalidate key identity.
         (final / "mirror-role.json").write_bytes(b'{"updated":true}')
+        assert admit()["managed_admission_authorized"] is False
         assert service_call(r.UID, r.GID, load) == {"result": identity}
 
         # An incomplete journal cannot issue a receipt even with valid proofs.
         (tmp_path / "journal.json").write_bytes(canonical(dict(journal, status="applying")))
         with pytest.raises(StateError, match="not durably complete"):
             issue()
+        with pytest.raises(StateError, match="not durably complete"):
+            admit()
         (tmp_path / "journal.json").write_bytes(canonical(journal))
         # Wrong station expectation / changed independently selected signer.
         foreign = dict(pin, station_key_id="b"*64)
