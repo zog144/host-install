@@ -90,7 +90,10 @@ def _attest_module(name, distribution, blob, *, package=""):
         raw_record = raw_record_bytes.decode("utf-8")
     except UnicodeError:
         require(False, "cross-host-installed", "installed wheel RECORD not UTF-8")
-    require(dist.read_text("RECORD") == raw_record,
+    # pip commonly writes CSV RECORD using CRLF while importlib.metadata
+    # reads it in universal-newline text mode. Bind the metadata *view*
+    # to the exact disk bytes after only that well-defined conversion.
+    require(dist.read_text("RECORD") == raw_record.replace("\r\n", "\n"),
             "cross-host-installed", "installed wheel RECORD readback differs")
     rows = {}
     for row in csv.reader(io.StringIO(raw_record)):
