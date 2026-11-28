@@ -116,10 +116,13 @@ def _publish_config(bundle, pin, selection, approved):
                       "kind":"zog-managed-retained-selection",
                       "migration_id":selection["migration_id"],"plan_sha256":approved}}
         for name, value in values.items():
-            for candidate in (name, ".pending." + name):
-                before = raw(parent, candidate, mode=0o444, links=(1,2))
-                check(before is None or before == canonical(value),
-                      "existing canonical configuration differs: " + name)
+            expected = canonical(value)
+            before = raw(parent, name, mode=0o444, links=(1,2))
+            pending = raw(parent, ".pending." + name, mode=0o444, links=(1,2))
+            check((before is None or before == expected)
+                  and (pending is None or pending == expected
+                       or (before is None and expected.startswith(pending))),
+                  "existing canonical configuration differs: " + name)
         # Any independently pinned CA must already be provisioned by the
         # native owner. Never infer CA authority from the retained key store.
         for reg in bundle["bootstrap"]["registries"]:
@@ -133,7 +136,7 @@ def _publish_config(bundle, pin, selection, approved):
                     os.close(ca)
         for name in ("accounts.json", "installation.json", "managed-station-binding.json",
                      "managed-retained-selection.json", "bootstrap.json"):
-            publish(parent, name, canonical(values[name]), 0o444)
+            publish(parent, name, canonical(values[name]), 0o444, resume_prefix=True)
         check(load_configuration() == bundle, "published canonical configuration differs")
 
 
