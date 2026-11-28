@@ -130,13 +130,13 @@ jobs:
           python -m pip install --no-deps './companions/box-control-certificate/box-control'
           python -m pip install --no-deps './companions/host-deploy'
           python -m pip install --no-deps .
+      - name: Compile sources and tests
+        run: python -m compileall -q src tests
       - name: Build and attest real corrected receiver wheel (disposable, no native activation)
         env:
           ROOT_CONTROL_CROSS_HOST_SOURCE: companions/root-control-cross-host
         run: |
           sudo --preserve-env=ROOT_CONTROL_CROSS_HOST_SOURCE "$(command -v python)" -m pytest -q tests/test_receiver_wheel_record_acceptance.py
-      - name: Compile sources and tests
-        run: python -m compileall -q src tests
       - name: Run ownership-accurate synthetic and companion tests
         env:
           HOST_IDENTIFY_SOURCE: companions/host-identify
