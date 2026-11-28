@@ -115,16 +115,23 @@ def serve_connection(connection):
             socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))[1:] == (970, 970),
             'admission-peer', 'retained service UID and GID required')
         response = dict(schema=1, kind='zog-host-admission-response', nonce=request['nonce'])
-        sent = False
-        try:
-            with inspect_live() as context, retained.verified_fds(context) as (obs, identity, receipt):
-                response.update(ok=True, observation=obs)
-                sent = True
-                retained.send(connection, response, (identity, receipt))
-        except (StateError, OSError, ValueError, KeyError, TypeError) as exc:
-            if not sent:
+        from contextlib import ExitStack
+        with ExitStack() as custody:
+            try:
+                # Finish both protected readbacks before returning a positive
+                # snapshot. Duplicates preserve the exact checked descriptors.
+                with inspect_live() as context, retained.verified_fds(context) as (obs, identity, receipt):
+                    descriptors = []
+                    for fd in (identity, receipt):
+                        duplicate = os.dup(fd)
+                        custody.callback(os.close, duplicate)
+                        descriptors.append(duplicate)
+            except (StateError, OSError, ValueError, KeyError, TypeError) as exc:
                 response.update(ok=False, code=exc.code if isinstance(exc, StateError) else 'admission-unavailable')
                 connection.sendall(canonical(response))
+            else:
+                response.update(ok=True, observation=obs)
+                retained.send(connection, response, descriptors)
         return
     nonce = request_valid(request)
     response = dict(schema=1, kind='zog-host-admission-response', nonce=nonce)
