@@ -25,7 +25,7 @@ checkouts = {
     "box-control": box_control,
     "image-build": image_build,
 }
-for path in [*checkouts.values(), Path("/work/companions/host-deploy")]:
+for path in [Path("/work"), *checkouts.values(), Path("/work/companions/host-deploy")]:
     subprocess.run(["git", "config", "--global", "--add",
                     "safe.directory", str(path)], check=True)
 installer.verify_sources(checkouts)
@@ -38,7 +38,6 @@ assert SELECTED_SOURCES == {
 verifier_revision = subprocess.check_output(
     ["git", "-C", "/work/companions/host-deploy", "rev-parse", "HEAD"],
     text=True).strip()
-assert verifier_revision == "7aa80b41b5a7698a455e42f24114b04202c53f3b"
 # Bind each candidate to the exact completed selection and to its own
 # installer revision and Actions attempt. Never reuse a staged path for
 # a rebuilt archive with different runtime bytes.
@@ -54,7 +53,9 @@ assert selection["source_inventory_sha256"] == {
     role: pin[1] for role, pin in installer.SOURCES.items()
 }
 assert verifier_revision == selection["host_deploy_verifier_revision"]
-installer_revision = os.environ["GITHUB_SHA"]
+installer_revision = subprocess.check_output(
+    ["git", "-C", "/work", "rev-parse", "HEAD"], text=True).strip()
+assert installer_revision == os.environ["GITHUB_SHA"], "checked-out installer identity differs"
 run_id = os.environ["GITHUB_RUN_ID"]
 run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
 assert len(installer_revision) == 40 and run_id.isdecimal() and run_attempt.isdecimal()
