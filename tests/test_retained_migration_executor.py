@@ -1,0 +1,213 @@
+"""Real transfer and rollback on disposable filesystems and actual service UIDs."""
+import copy
+import os
+from pathlib import Path
+import tempfile
+import uuid
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from zog.host_identify import signatures
+from zog.host_install import retained_managed_identity as r
+from zog.host_install import retained_migration_executor as e
+from zog.host_install.state_contract import canonical, digest, StateError
+from zog.host_install.state_provision import layout_record
+from test_retained_managed_identity import Context, directory, make_identity, record, service_call
+from test_state_directory_runtime import BASE, directory_bundle
+
+pytestmark = pytest.mark.skipif(os.geteuid() != 0, reason="actual service UID migration")
+
+
+class Interrupted(BaseException):
+    pass
+
+
+@pytest.fixture(params=[False, True], ids=["directory-state", "different-device-state"])
+def installation(request, tmp_path):
+    cross = request.param
+    if cross:
+        assert Path("/dev/shm").stat().st_dev != tmp_path.stat().st_dev
+    key = Ed25519PrivateKey.generate()
+    fp = signatures.fingerprint(key.public_key())
+    binding = {"host_id":str(uuid.uuid4()), "fingerprint":fp}
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption())
+    bundle = copy.deepcopy(BASE) if cross else directory_bundle()
+    b = bundle["bootstrap"]
+    b["mode"] = "existing"
+    b["initialization"].update(expected_host_uuid=binding["host_id"], expected_fingerprint=fp)
+    bundle["installation"]["operation"] = "migration"
+    b["installation_record"]["sha256"] = digest(bundle["installation"])
+    pin = {"schema":1, "kind":"zog-managed-station-binding", **binding,
+           "installation_id":b["installation_id"], "state_volume_id":b["state"]["state_volume_id"],
+           "authority_id":b["control_authority"]["authority_id"],
+           "registry_id":b["registries"][0]["registry_id"],
+           "origin":b["registries"][0]["origin"], "station_key_id":"a"*64}
+    source = tmp_path / "legacy"
+    source.mkdir(mode=0o700)
+    custody = tmp_path / "custody"
+    custody.mkdir(mode=0o700)
+    make_identity(source / "identity", 991, 991, pem, binding)
+    fds = [directory(source), directory(custody), directory(source / "identity")]
+    witness = r.observe_identity(fds[2], 991, 991, **binding)
+    plan = {"schema":1, "kind":r.PLAN, "migration_id":str(uuid.uuid4()),
+            "binding":r._binding(bundle,pin), "source":witness,
+            "move":"cross-device-copy" if cross else "rename",
+            "public_key":signatures.public_text(key.public_key())}
+    fds.extend([record(tmp_path,"plan.json",plan),record(tmp_path,"station.json",pin,0o444)])
+    with tempfile.TemporaryDirectory(dir="/dev/shm" if cross else tmp_path) as d:
+        state = Path(d)
+        home = state / "host-discover"
+        home.mkdir(mode=0o700)
+        os.chown(home, r.UID, r.GID)
+        ops = state / "host-install" / "operations"
+        ops.parent.mkdir(mode=0o755)
+        ops.mkdir(mode=0o700)
+        (state / ".zog-prepared.json").write_bytes(layout_record(bundle,"zog-state-prepared"))
+        (state / ".zog-prepared.json").chmod(0o444)
+        ctx = Context(state,bundle)
+        fds.append(ctx.fd)
+        guards = {"fenced":True,"installation":True}
+        def fenced():
+            if not guards["fenced"]:
+                raise StateError("fixture-fence","not fenced")
+        def configured():
+            if not guards["installation"]:
+                raise StateError("fixture-installation","not committed")
+        def apply(**kw):
+            return e.execute(ctx, fds[0], fds[1], fds[3], fds[4],
+                             approved_plan_sha256=digest(plan),
+                             verify_fenced=fenced, verify_installation=configured, **kw)
+        try:
+            yield dict(cross=cross, source=source, custody=custody, home=home, ops=ops,
+                       plan=plan, witness=witness, binding=binding, pem=pem, apply=apply,
+                       ctx=ctx, guards=guards, pin=pin, station_fd=fds[4])
+        finally:
+            for fd in reversed(fds):
+                os.close(fd)
+
+
+def assert_committed(f):
+    result = f["apply"]()
+    assert result["status"] == "committed"
+    assert result["fingerprint"] == f["binding"]["fingerprint"]
+    assert result["service_started"] is False
+    assert not (f["source"] / "identity").exists()
+    final = f["home"] / "identity"
+    assert final.is_dir()
+    assert final.stat().st_uid == r.UID
+    # Test-only comparison with original disposable fixture bytes.
+    assert (final / "identity.pem").read_bytes() == f["pem"]
+    assert (final.stat().st_dev != f["witness"]["identity_inode"][0]) == f["cross"]
+    if not f["cross"]:
+        assert [final.stat().st_dev, final.stat().st_ino] == f["witness"]["identity_inode"]
+    else:
+        old = f["custody"] / ("retained-" + f["plan"]["migration_id"]) / "original"
+        assert [old.stat().st_dev, old.stat().st_ino] == f["witness"]["identity_inode"]
+    committed = f["ops"] / e.COMMITTED
+    receipt = (committed / r.FILE).read_bytes()
+    assert f["apply"]() == result
+    assert (committed / r.FILE).read_bytes() == receipt
+    assert not (f["ops"] / e.PENDING).exists()
+    assert set(p.name for p in final.iterdir()) == set(f["witness"]["entries"])
+    with pytest.raises(StateError, match="cannot be rolled back"):
+        f["apply"](rollback=True)
+
+
+@pytest.mark.parametrize("point", ["source-proof-durable", "move", "ownership-durable",
+                                    "identity-published", "final-proof-durable",
+                                    "receipt-staged", "receipt-committed"])
+def test_interruption_recovery(installation, point):
+    f = installation
+    if point == "move":
+        point = "original-quarantined" if f["cross"] else "original-renamed"
+    def stop(p):
+        if p == point:
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    assert (f["ops"] / e.COMMITTED).exists() == (point == "receipt-committed")
+    assert_committed(f)
+
+
+@pytest.mark.parametrize("point", ["source-proof-durable","move","ownership-durable",
+                                    "identity-published","receipt-staged"])
+def test_precommit_rollback(installation, point):
+    f = installation
+    if point == "move":
+        point = "original-quarantined" if f["cross"] else "original-renamed"
+    def stop(p):
+        if p == point:
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    assert f["apply"](rollback=True)["status"] == "rolled-back"
+    assert f["apply"](rollback=True)["status"] == "rolled-back"
+    old = f["source"] / "identity"
+    assert [old.stat().st_dev, old.stat().st_ino] == f["witness"]["identity_inode"]
+    assert old.stat().st_uid == 991 and (old / "identity.pem").read_bytes() == f["pem"]
+    assert not (f["home"] / "identity").exists()
+    assert not (f["ops"] / e.COMMITTED).exists()
+    with pytest.raises(StateError, match="rolled back"):
+        f["apply"]()
+
+
+def test_refuses_foreign_destination_and_unfenced_or_uncommitted_install(installation):
+    f = installation
+    for name in f["guards"]:
+        f["guards"][name] = False
+        with pytest.raises(StateError):
+            f["apply"]()
+        f["guards"][name] = True
+    dest = f["home"] / "identity"
+    dest.mkdir(mode=0o700)
+    (dest / "foreign").write_bytes(b"do not replace")
+    with pytest.raises(StateError):
+        f["apply"]()
+    assert (dest / "foreign").read_bytes() == b"do not replace"
+    assert (f["source"] / "identity").exists()
+    assert not (f["ops"] / e.COMMITTED).exists()
+
+
+def test_partial_copy_recovery(installation):
+    f = installation
+    if not f["cross"]:
+        pytest.skip("cross-device copy only")
+    def stop(p):
+        if p == "original-quarantined":
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    stage = f["ops"] / e.TRANSFER / "identity"
+    stage.mkdir(mode=0o700)
+    os.chown(stage,991,991)
+    p = stage / "identity.pem"
+    # Fixture simulates a killed old-owner worker after writing a prefix.
+    p.write_bytes(f["pem"][:17])
+    p.chmod(0o600)
+    os.chown(p,991,991)
+    assert_committed(f)
+
+
+def test_conflicting_partial_copy_holds(installation):
+    f = installation
+    if not f["cross"]:
+        pytest.skip("cross-device copy only")
+    def stop(p):
+        if p == "original-quarantined":
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    stage = f["ops"] / e.TRANSFER / "identity"
+    stage.mkdir(mode=0o700)
+    os.chown(stage,991,991)
+    p = stage / "identity.pem"
+    p.write_bytes(b"foreign")
+    p.chmod(0o600)
+    os.chown(p,991,991)
+    with pytest.raises(StateError, match="worker failed"):
+        f["apply"]()
+    assert p.read_bytes() == b"foreign"
+    assert not (f["ops"] / e.COMMITTED).exists()
+    assert f["apply"](rollback=True)["status"] == "rolled-back"
