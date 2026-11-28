@@ -316,3 +316,64 @@ def test_native_config_publication_exact_existing_records(installation, tmp_path
     with pytest.raises(StateError):
         native._publish_config(bundle,f["pin"],f["plan"],digest(f["plan"]))
     assert foreign.read_bytes() == b"foreign"
+
+
+@pytest.mark.parametrize("point", ["identity-published","receipt-committed"])
+def test_actual_sigkill_of_installer_at_durable_boundary(installation, point):
+    import signal
+    f = installation
+    pid = os.fork()
+    if pid == 0:
+        def stop(p):
+            if p == point:
+                os.kill(os.getpid(),signal.SIGKILL)
+        try:
+            f["apply"](checkpoint=stop)
+        finally:
+            os._exit(17)
+    _, status = os.waitpid(pid,0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    assert (f["ops"] / e.COMMITTED).exists() == (point == "receipt-committed")
+    assert_committed(f)
+
+
+def test_actual_copy_worker_death_after_partial_write(installation, monkeypatch):
+    import signal
+    f = installation
+    if not f["cross"]:
+        pytest.skip("cross-device copy only")
+    real_write = os.pwrite
+    def die(fd, data, offset):
+        if len(data) > 1 and offset == 0:
+            real_write(fd,data[:1],offset)
+            os.fsync(fd)
+            os.kill(os.getpid(),signal.SIGKILL)
+        return real_write(fd,data,offset)
+    # Only the original-owner child calls pwrite for the selected identity.
+    # Parent retains the original protected witness and incomplete stage.
+    with monkeypatch.context() as m:
+        m.setattr(e.os,"pwrite",die)
+        with pytest.raises(StateError,match="worker failed"):
+            f["apply"]()
+    assert not (f["ops"] / e.COMMITTED).exists()
+    assert not (f["source"] / "identity").exists()
+    assert_committed(f)
+
+
+@pytest.mark.parametrize("point", ["rollback-intent","original-restored"])
+def test_interrupted_rollback_is_idempotent(installation, point):
+    f = installation
+    def stop(p):
+        if p == "identity-published":
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    def interrupt(p):
+        if p == point:
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](rollback=True,checkpoint=interrupt)
+    assert f["apply"](rollback=True)["status"] == "rolled-back"
+    assert (f["source"] / "identity" / "identity.pem").read_bytes() == f["pem"]
+    assert not (f["ops"] / e.COMMITTED).exists()
+    assert not (f["home"] / "identity").exists()
