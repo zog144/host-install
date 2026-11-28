@@ -67,27 +67,7 @@ def _put(parent, name, value):
     The parent is root-private and the caller holds the installer lock.
     Conflicting bytes, unknown links or foreign names still HOLD.
     """
-    data = canonical(value)
-    pending = ".pending." + name
-    staged = raw(parent, pending, links=(1, 2))
-    if staged is not None and staged != data:
-        check(raw(parent, name, links=(1, 2)) is None and data.startswith(staged),
-              "foreign pending transaction record")
-        fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
-                     os.O_CLOEXEC, dir_fd=parent)
-        try:
-            metadata(fd, 0, 0, 0o600, False)
-            check(os.fstat(fd).st_size == len(staged), "pending record changed")
-            rest = memoryview(data)[len(staged):]
-            os.lseek(fd, len(staged), os.SEEK_SET)
-            while rest:
-                n = os.write(fd, rest)
-                check(n > 0, "short transaction write")
-                rest = rest[n:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    publish(parent, name, data)
+    publish(parent, name, canonical(value), resume_prefix=True)
 
 
 def _move(src, old, dest, new):
