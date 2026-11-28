@@ -66,15 +66,19 @@ def manager_fence(units=UNITS):
                            timeout=10, check=False,
                            env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
         check(p.returncode == 0, "service manager inspection failed")
-        rows = [line.split("=", 1) for line in p.stdout.splitlines()]
-        check(all(len(row) == 2 for row in rows) and len(rows) == len(PROPERTIES),
-              "invalid service manager response")
-        values = dict(rows)
-        check(set(values) == set(PROPERTIES)
-              and values["Id"] == unit and values["LoadState"] == "masked"
-              and values["ActiveState"] == "inactive" and values["SubState"] == "dead"
-              and values["Job"] in ("", "0") and values["MainPID"] == "0"
-              and values["ControlPID"] == "0", "service is not persistently fenced and stopped")
+        verify_manager_state(unit, p.stdout)
+
+
+def verify_manager_state(unit, output):
+    rows = [line.split("=", 1) for line in output.splitlines()]
+    check(all(len(row) == 2 for row in rows) and len(rows) == len(PROPERTIES),
+          "invalid service manager response")
+    values = dict(rows)
+    check(set(values) == set(PROPERTIES)
+          and values["Id"] == unit and values["LoadState"] == "masked"
+          and values["ActiveState"] == "inactive" and values["SubState"] == "dead"
+          and values["Job"] in ("", "0") and values["MainPID"] == "0"
+          and values["ControlPID"] == "0", "service is not persistently fenced and stopped")
 
 
 def no_identity_processes(owners):
