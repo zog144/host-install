@@ -377,3 +377,116 @@ def test_interrupted_rollback_is_idempotent(installation, point):
     assert (f["source"] / "identity" / "identity.pem").read_bytes() == f["pem"]
     assert not (f["ops"] / e.COMMITTED).exists()
     assert not (f["home"] / "identity").exists()
+
+
+def substitute_key(path, original):
+    """Same inode, length, owner and mode; only private key bytes change."""
+    previous = path.stat()
+    replacement = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    assert len(replacement) == len(original) and replacement != original
+    path.write_bytes(replacement)
+    now = path.stat()
+    assert (previous.st_dev, previous.st_ino, previous.st_size, previous.st_mode,
+            previous.st_uid, previous.st_gid) == (
+            now.st_dev, now.st_ino, now.st_size, now.st_mode, now.st_uid, now.st_gid)
+    return replacement
+
+
+def assert_unavailable(f):
+    from unittest.mock import patch
+    from zog.host_install import state_admission as admission
+    from zog.host_install import retained_admission_transport as wire
+    assert not (f["ops"] / e.COMMITTED).exists()
+    with patch.object(wire, "directory", lambda _: directory(f["config"])):
+        with pytest.raises((StateError, OSError)):
+            admission.observe(f["ctx"])
+
+
+@pytest.mark.parametrize("point", ["final-proof-durable", "receipt-staged"])
+def test_retry_cannot_commit_historical_final_key_proof(installation, point):
+    f = installation
+    def stop(p):
+        if p == point:
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    pending = f["ops"] / e.PENDING
+    evidence = {p.name:p.read_bytes() for p in pending.iterdir()}
+    final = f["home"] / "identity" / "identity.pem"
+    altered = substitute_key(final, f["pem"])
+    with pytest.raises(StateError, match="worker failed"):
+        f["apply"]()
+    assert_unavailable(f)
+    assert {p.name:p.read_bytes() for p in pending.iterdir()} == evidence
+    assert final.read_bytes() == altered
+    assert not (f["source"] / "identity").exists()
+    if f["cross"]:
+        old = f["custody"] / ("retained-" + f["plan"]["migration_id"]) / "original"
+        assert (old / "identity.pem").read_bytes() == f["pem"]
+        assert [old.stat().st_dev,old.stat().st_ino] == f["witness"]["identity_inode"]
+        assert f["apply"](rollback=True)["status"] == "rolled-back"
+        assert (f["source"] / "identity" / "identity.pem").read_bytes() == f["pem"]
+    else:
+        with pytest.raises(StateError, match="worker failed"):
+            f["apply"](rollback=True)
+        assert not (f["source"] / "identity").exists()
+    assert_unavailable(f)
+
+
+@pytest.mark.parametrize("point", ["final-proof-durable", "receipt-staged"])
+def test_fresh_unchanged_key_retry_preserves_durable_evidence(installation, point):
+    f = installation
+    def stop(p):
+        if p == point:
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    pending = f["ops"] / e.PENDING
+    evidence = {p.name:p.read_bytes() for p in pending.iterdir()}
+    assert_committed(f)
+    final = f["ops"] / e.COMMITTED
+    assert all((final / name).read_bytes() == data for name,data in evidence.items())
+    assert f["apply"]()["service_key_verified"] is True
+
+
+def test_committed_readback_requires_current_key_not_just_receipt(installation):
+    f = installation
+    assert_committed(f)
+    receipt = f["ops"] / e.COMMITTED / r.FILE
+    before = receipt.read_bytes()
+    key = f["home"] / "identity" / "identity.pem"
+    substitute_key(key, f["pem"])
+    with pytest.raises(StateError, match="worker failed"):
+        f["apply"]()
+    assert receipt.read_bytes() == before
+    assert not (f["source"] / "identity").exists()
+
+
+def test_cross_device_original_proof_rechecked_before_commit(installation):
+    f = installation
+    if not f["cross"]:
+        pytest.skip("cross-device retained custody only")
+    def stop(p):
+        if p == "receipt-staged":
+            raise Interrupted()
+    with pytest.raises(Interrupted):
+        f["apply"](checkpoint=stop)
+    old = f["custody"] / ("retained-" + f["plan"]["migration_id"]) / "original"
+    altered = substitute_key(old / "identity.pem", f["pem"])
+    with pytest.raises(StateError, match="worker failed"):
+        f["apply"]()
+    assert_unavailable(f)
+    assert (old / "identity.pem").read_bytes() == altered
+    assert (f["home"] / "identity" / "identity.pem").read_bytes() == f["pem"]
+
+
+def test_fresh_final_proof_at_commit_boundary_after_receipt_staged(installation):
+    f = installation
+    def corrupt(p):
+        if p == "receipt-staged":
+            substitute_key(f["home"] / "identity" / "identity.pem", f["pem"])
+    with pytest.raises(StateError, match="worker failed"):
+        f["apply"](checkpoint=corrupt)
+    assert_unavailable(f)
