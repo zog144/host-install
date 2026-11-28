@@ -225,10 +225,12 @@ def wheel_members(root, wheel, inventory_rows):
         stream.seek(0)
         with zipfile.ZipFile(stream) as z:
             members = {}
+            seen_names = set()
             total = 0
             for info in z.infolist():
                 name = relative(info.filename.rstrip("/"))
-                need(name not in members, "duplicate wheel member")
+                need(name not in seen_names, "duplicate wheel member")
+                seen_names.add(name)
                 # This candidate uses a directly expanded flat wheel scheme.
                 # Unsupported .data relocation and generated scripts must be
                 # separately reviewed rather than omitted from verification.
@@ -319,6 +321,30 @@ def verify(capsule, manifest_raw, approved_sha):
             archives.add(wheel["archive"])
             installed.update(members)
         need(set(SOURCE) <= set(wheels), "required selected components missing")
+        # An independently reviewed resolver in the trusted build environment
+        # evaluates PEP 508 requirements/markers for this selected target.
+        # Bind the actual retained evidence to the complete observed closure.
+        resolution_path = "evidence/dependency-resolution.json"
+        need(observed[resolution_path]["sha256"] == manifest["dependency_resolution_sha256"],
+             "dependency resolver evidence differs")
+        fd = open_member(root, resolution_path)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(MAX_METADATA + 1)
+        need(len(raw) <= MAX_METADATA and sha(raw) == manifest["dependency_resolution_sha256"],
+             "opened dependency resolution differs")
+        resolution = json.loads(raw, object_pairs_hook=unique)
+        need(canonical(resolution) == raw and resolution == {
+            "schema": "zog-issuer-receiver-reviewed-dependency-resolution-v1",
+            "python": "3.12", "platform": "linux-x86_64",
+            "wheels": {name: {k: wheel[k] for k in (
+                "version", "sha256", "requires_python", "requires_dist",
+                "active_dependencies", "build_evidence_sha256")}
+                for name, wheel in sorted(wheels.items())}},
+             "resolved dependency evidence does not bind selected target and every wheel")
+        for name, wheel in wheels.items():
+            evidence = "evidence/" + name + ".json"
+            need(observed[evidence]["sha256"] == wheel["build_evidence_sha256"],
+                 "wheel build evidence differs")
         # Exact active dependency graph is resolved/reviewed independently
         # from the target, with markers for the selected Python/platform.
         # Runtime never imports packaging or target modules to resolve it.
