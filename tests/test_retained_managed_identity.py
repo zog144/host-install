@@ -187,6 +187,15 @@ def run_case(tmp_path, cross):
         from zog.host_install import state_admission as sa
         from zog.host_install import retained_admission_transport as wire
         from zog.host_install.state_provision import layout_record
+        # STATE itself is traversable; the outer pytest temporary parents
+        # remain private. The service fixture uses the inherited STATE FD.
+        state.chmod(0o755)
+        state_stat = os.fstat(ctx.fd)
+        def fixture_recheck():
+            assert r.inode(os.fstat(ctx.fd)) == r.inode(state_stat)
+            if os.geteuid() == 0:
+                assert r.inode(state.stat()) == r.inode(state_stat)
+        ctx.recheck = fixture_recheck
         installer = state / "host-install"
         installer.mkdir(mode=0o755)
         ops = installer / "operations"
