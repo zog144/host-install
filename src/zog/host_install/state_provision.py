@@ -143,6 +143,10 @@ def prepare_tree(c, initialize_volume=None, checkpoint=lambda _: None, *,
     Normal fresh/upgrade callers cannot select it.
     """
     b = c.bundle['bootstrap']
+    resume_prefix = (_verified_migration_stage is True and b['mode'] == 'existing'
+                     and c.bundle['installation']['operation'] == 'migration')
+    def publish_selected(fd, name, data, mode, **kwargs):
+        publish(fd, name, data, mode, resume_prefix=resume_prefix, **kwargs)
     c.recheck()
     marker = raw(c.fd, '.zog-state.json', mode=0o444, links=(1, 2))
     if marker is None:
@@ -169,8 +173,8 @@ def prepare_tree(c, initialize_volume=None, checkpoint=lambda _: None, *,
                 layout_record(c.bundle, 'zog-state-preparation'), 'layout-not-authorized', 'missing preparation intent')
     with lock(c.fd):
         c.recheck()
-        publish(c.fd, '.zog-preparation.json', layout_record(c.bundle, 'zog-state-preparation'), 0o444, checkpoint=checkpoint)
-        publish(c.fd, '.zog-state.json', canonical(c.bundle['marker']), 0o444, checkpoint=checkpoint)
+        publish_selected(c.fd, '.zog-preparation.json', layout_record(c.bundle, 'zog-state-preparation'), 0o444, checkpoint=checkpoint)
+        publish_selected(c.fd, '.zog-state.json', canonical(c.bundle['marker']), 0o444, checkpoint=checkpoint)
         done = raw(c.fd, '.zog-prepared.json', mode=0o444, links=(1, 2))
         if done is not None:
             require(done == layout_record(c.bundle, 'zog-state-prepared'), 'layout-conflict', 'completion mismatch')
@@ -195,7 +199,7 @@ def prepare_tree(c, initialize_volume=None, checkpoint=lambda _: None, *,
                             'layout-conflict', 'identity operation exists before layout completion')
             finally: os.close(operations)
             records = component(installer, 'installations', 0, 0, 0o755)
-            try: publish(records, c.bundle['installation']['record_id'] + '.json', canonical(c.bundle['installation']), 0o444, checkpoint=checkpoint)
+            try: publish_selected(records, c.bundle['installation']['record_id'] + '.json', canonical(c.bundle['installation']), 0o444, checkpoint=checkpoint)
             finally: os.close(records)
         finally: os.close(installer)
         uid, gid, box_uid, box_gid = service_ids
@@ -206,7 +210,7 @@ def prepare_tree(c, initialize_volume=None, checkpoint=lambda _: None, *,
         finally: os.close(home)
         box = component(c.fd, 'box-control', box_uid, box_gid, 0o700); os.close(box)
         c.recheck()
-        publish(c.fd, '.zog-prepared.json', layout_record(c.bundle, 'zog-state-prepared'), 0o444, checkpoint=checkpoint)
+        publish_selected(c.fd, '.zog-prepared.json', layout_record(c.bundle, 'zog-state-prepared'), 0o444, checkpoint=checkpoint)
         c.recheck()
     return dict(status='state-prepared', identity_created=False, control_authorized=False)
 
