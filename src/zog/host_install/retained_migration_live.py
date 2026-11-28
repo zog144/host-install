@@ -20,7 +20,7 @@ from .state_contract import CONFIG, canonical, digest, require
 from .state_inspect import (VerifiedState, _mount, accounts_match, directory,
                             load_configuration, metadata)
 from .state_io import ensure_directory, lock, publish, raw
-from .state_provision import ensure_directory_mountpoint, prepare_tree, prepared_layout
+from .state_provision import ensure_directory_mountpoint, prepare_tree, prepared_layout, layout_record
 
 SELECTION_ROOT = "/var/lib/zog-host-install/retained-managed-selection"
 SOURCE_PARENT = "/var/lib/host-discover"
@@ -221,12 +221,30 @@ def native(approved, *, rollback=False):
                 os.close(cfg)
             context.recheck()
             prepared_layout(context)
-            records = directory("/state/host-install/installations")
-            try:
+            check(raw(context.fd,".zog-state.json",mode=0o444) == canonical(bundle["marker"])
+                  and raw(context.fd,".zog-preparation.json",mode=0o444) ==
+                      layout_record(bundle,"zog-state-preparation"), "STATE marker/preparation differs")
+            with ExitStack() as custody:
+                installer = os.open("host-install", os.O_RDONLY | os.O_DIRECTORY |
+                                    os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=context.fd)
+                custody.callback(os.close,installer)
+                metadata(installer,0,0,0o755)
+                records = os.open("installations",os.O_RDONLY | os.O_DIRECTORY |
+                                  os.O_NOFOLLOW | os.O_CLOEXEC,dir_fd=installer)
+                custody.callback(os.close,records)
+                metadata(records,0,0,0o755)
+                check(os.fstat(installer).st_dev == os.fstat(records).st_dev ==
+                      os.fstat(context.fd).st_dev, "nested installation record mount")
                 check(raw(records,bundle["installation"]["record_id"]+".json",mode=0o444) ==
                       canonical(bundle["installation"]), "STATE installation record differs")
-            finally:
-                os.close(records)
+                for path, fd in ((SOURCE_PARENT,source),(SELECTION_ROOT,selection_dir)):
+                    named = directory(path)
+                    try:
+                        check(r.inode(os.fstat(named)) == r.inode(os.fstat(fd)),
+                              "selected source or custody path replaced")
+                    finally:
+                        os.close(named)
+            context.recheck()
         return executor.execute(context,source,selection_dir,plan_fd,station_fd,
                                 approved_plan_sha256=approved,verify_fenced=fence,
                                 verify_installation=installed,rollback=rollback)
