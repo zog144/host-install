@@ -1420,3 +1420,188 @@ def test_guard_removal_refuses_mutation_when_loaded_state_gate_holds(
         installer._remove_guard(root, release, active_dir, service, None)
     assert guard_file.read_bytes() == before
     assert unit.read_bytes() == original
+
+
+
+def test_corrected_0_0_peer_pair_and_boot_a_revision_are_exact():
+    """No older daemon/client/R5 producer can enter this staged tuple."""
+    assert {role: revision for role, (revision, _) in installer.SOURCES.items()} == {
+        "root-control": "35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb",
+        "box-control": "b5903779e72ea852a125a268dcd35189339dc4ae",
+        "image-build": "d42703b9e4f7aedce2b9959aab855485add2795a",
+    }
+    assert all(len(digest) == 64
+               and set(digest) <= set("0123456789abcdef")
+               for _, digest in installer.SOURCES.values())
+
+
+def test_corrected_successor_cannot_bypass_existing_rollback_review(setup):
+    """The new source tuple cannot itself authorize service selection."""
+    root, release, service, unit, old, staged, old_runtime, data, inspector = (
+        setup)
+    # No approved/independently installed selection: the original
+    # unit survives and no rollback transaction or permit can appear.
+    approval = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        installer.CompilerInstallerHold("unreviewed installed verifier"))
+    from pytest import MonkeyPatch
+    with MonkeyPatch.context() as patch:
+        patch.setattr(installer, "_reviewed", approval)
+        with pytest.raises(installer.CompilerInstallerHold,
+                           match="unreviewed installed verifier"):
+            installer.select("unreviewed.json", "f" * 64, root=root)
+    assert unit.read_bytes() == old
+    assert not installer.host_path(
+        root, installer.BACKUPS / release / "selection-transaction.json").exists()
+
+
+@pytest.mark.parametrize("phase", ["arming", "pending", "restoring"])
+@pytest.mark.parametrize("survivor", ["empty", "partial", "complete"])
+def test_abrupt_dropin_temp_survivor_requires_explicit_manual_custody(
+        setup, monkeypatch, phase, survivor):
+    """Model death before rename, where _atomic's finally cannot run.
+
+    Only the test has positive provenance of the abandoned inode, through
+    the interrupted writer. Recovery itself must not guess by filename.
+    """
+    root, release, service, unit, original, staged, old, data, inspector = (
+        with_realistic_dropins(setup))
+    preserved(setup)
+    active_dir = unit.with_name(service + ".d")
+    guard = active_dir / "zzzz-zog-compiler-transaction-guard.conf"
+    backup = installer.host_path(root, installer.BACKUPS / release)
+    transaction = backup / "selection-transaction.json"
+    real_atomic = installer._atomic
+    if phase == "restoring":
+        installer.select("reviewed.json", "f" * 64, root=root)
+    observed = {}
+
+    def interrupted_atomic(path, body, mode=0o600):
+        should_interrupt = path.parent == active_dir and (
+            (phase == "arming" and path == guard) or
+            (phase != "arming" and path != guard))
+        if not should_interrupt:
+            return real_atomic(path, body, mode)
+        assert not observed
+        pending = path.with_name("." + path.name + "." + "b" * 32 + ".pending")
+        payload = {"empty": b"", "partial": body[:max(1, len(body) // 2)],
+                   "complete": body}[survivor]
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     os.O_NOFOLLOW, mode)
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), mode)
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        observed.update(path=pending, payload=payload, inode=pending.lstat().st_ino)
+        # The abandoned inode models SIGKILL before os.replace.
+        raise KeyboardInterrupt("abrupt-pre-rename-dropin")
+
+    monkeypatch.setattr(installer, "_atomic", interrupted_atomic)
+    action = installer.restore if phase == "restoring" else installer.select
+    with pytest.raises(KeyboardInterrupt, match="abrupt-pre-rename"):
+        action("reviewed.json", "f" * 64, root=root)
+    monkeypatch.setattr(installer, "_atomic", real_atomic)
+    assert json.loads(transaction.read_text())["state"] == phase
+    saved_tx = transaction.read_bytes()
+    pending = observed["path"]
+    assert pending.read_bytes() == observed["payload"]
+    if phase == "arming":
+        assert unit.read_bytes() == original and not guard.exists()
+    else:
+        assert unit.is_symlink() and unit.readlink() == Path("/dev/null")
+        assert guard.is_file()
+        assert not (backup / "startup-permit").exists()
+
+    # An ordinary restore must HOLD, not delete even a plausible temp name.
+    with pytest.raises(installer.CompilerInstallerHold, match="foreign systemd drop-in path"):
+        installer.restore("reviewed.json", "f" * 64, root=root)
+    assert transaction.read_bytes() == saved_tx
+    assert pending.lstat().st_ino == observed["inode"]
+    assert pending.read_bytes() == observed["payload"]
+
+    # Manual maintenance procedure: only the positively identified inode,
+    # under exclusive installer lock, moved into protected same-FS custody.
+    # The fixture has provenance from interrupted_atomic; the native owner
+    # must establish that independently, not infer it from the name.
+    with installer._lock(root):
+        quarantine = active_dir.parent / ("abandoned-" + release)
+        quarantine.mkdir(mode=0o700)
+        retained = quarantine / pending.name
+        assert pending.lstat().st_ino == observed["inode"]
+        os.rename(pending, retained)
+        installer._fsync_directory(active_dir)
+        installer._fsync_directory(quarantine)
+    assert retained.lstat().st_ino == observed["inode"]
+    assert retained.read_bytes() == observed["payload"]
+
+    # Unrelated contents must still hold after the identified survivor moved.
+    foreign = active_dir / ".unrelated.conf." / "not-created"
+    foreign = foreign.parent
+    foreign.write_bytes(b"unrelated")
+    with pytest.raises(installer.CompilerInstallerHold, match="foreign systemd drop-in path"):
+        installer.restore("reviewed.json", "f" * 64, root=root)
+    assert foreign.read_bytes() == b"unrelated"
+    foreign.unlink()  # test owner removes its own deliberate fixture
+    result = installer.restore("reviewed.json", "f" * 64, root=root)
+    assert result["state"] == ("aborted" if phase == "arming" else "restored")
+    assert unit.read_bytes() == original
+    assert stat.S_IMODE(unit.lstat().st_mode) == data["composition"]["original_fragment"]["mode"]
+    assert installer._dropins(root, active_dir) == data["composition"]["original_dropins"]
+    assert not guard.exists()
+    assert retained.read_bytes() == observed["payload"]
+
+
+@pytest.mark.parametrize("state", ["arming", "restored"])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_original_fragment_mode_drift_holds_in_idempotent_recovery(
+        setup, monkeypatch, state, guarded):
+    root, release, service, unit, original, staged, old, data, inspector = (
+        with_realistic_dropins(setup))
+    preserved(setup)
+    guard = unit.with_name(service + ".d") / "zzzz-zog-compiler-transaction-guard.conf"
+    tx = installer.host_path(root, installer.BACKUPS / release / "selection-transaction.json")
+
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt("simulated-crash")
+
+    if state == "arming":
+        name = "_confirm_guard_loaded" if guarded else "_startup_guard"
+        with monkeypatch.context() as patch:
+            patch.setattr(installer, name, stop)
+            with pytest.raises(KeyboardInterrupt):
+                installer.select("reviewed.json", "f" * 64, root=root)
+    else:
+        installer.select("reviewed.json", "f" * 64, root=root)
+        if guarded:
+            with monkeypatch.context() as patch:
+                patch.setattr(installer, "_remove_guard", stop)
+                with pytest.raises(KeyboardInterrupt):
+                    installer.restore("reviewed.json", "f" * 64, root=root)
+        else:
+            installer.restore("reviewed.json", "f" * 64, root=root)
+    assert json.loads(tx.read_text())["state"] == state
+    assert guard.exists() == guarded
+    before = tx.read_bytes()
+    unit.chmod(0o600)
+    with pytest.raises(installer.CompilerInstallerHold, match="original compiler fragment bytes or reviewed metadata differ"):
+        installer.restore("reviewed.json", "f" * 64, root=root)
+    assert tx.read_bytes() == before
+    assert guard.exists() == guarded
+    assert unit.read_bytes() == original
+    assert stat.S_IMODE(unit.lstat().st_mode) == 0o600
+    # Explicit owner correction to independently reviewed original mode;
+    # the installer must not silently repair or bless drift.
+    unit.chmod(data["composition"]["original_fragment"]["mode"])
+    assert installer.restore("reviewed.json", "f" * 64, root=root)["state"] == (
+        "aborted" if state == "arming" else "restored")
+    assert not guard.exists()
+
+
+def test_reselection_refuses_drifted_original_fragment_mode(setup):
+    root, release, service, unit, original, staged, old, data, inspector = preserved(setup)
+    unit.chmod(0o600)
+    with pytest.raises(installer.CompilerInstallerHold, match="original compiler fragment bytes or reviewed metadata differ"):
+        installer.select("reviewed.json", "f" * 64, root=root)
+    assert unit.read_bytes() == original
+    assert not installer.host_path(root, installer.BACKUPS / release /
+                                   "selection-transaction.json").exists()

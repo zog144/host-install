@@ -30,12 +30,12 @@ VERSIONS = Path("/opt/zog/compiler-runtime/versions")
 BACKUPS = Path("/opt/zog/compiler-runtime/rollback")
 UNIT_DIR = Path("/etc/systemd/system")
 SOURCES = {
-    "root-control": ("a672f007b33f83bf70970e3a571fd443366bd93f",
-                     "c9475afdc6545adc963203f1ef00f77bd5aa542e2bf6337f660a5b64d0800989"),
-    "box-control": ("ad61fa6a4e9c3176149720868cb008e0512dbec9",
-                    "9bd5484b47e80d96569c7dad4a15b61061919bf013bb0e40e810b906b9c1df00"),
-    "image-build": ("0eeb8a1cc73ae2b8410e29865c36ea1e0643b75a",
-                    "f17598d995888927e66504d2c1ca65ae675c1efb6ac1208e7de1ce9cdd409688"),
+    "root-control": ("35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb",
+                     "ede1ddd9c1c23c8e385d4e118f973105925f400a21440dae17d9eb7919b1f672"),
+    "box-control": ("b5903779e72ea852a125a268dcd35189339dc4ae",
+                    "46e0b09fe35a0aff54e5bcf49e4f855b6091705e14723b39df63137b392b5380"),
+    "image-build": ("d42703b9e4f7aedce2b9959aab855485add2795a",
+                    "580f478d12858f8cef083736169da61f319f65e7ed4014455328a678c4b3eaaf"),
 }
 RELEASE_ID = re.compile(r"[0-9a-f]{32,64}\Z")
 SERVICE_NAME = re.compile(r"zog-[a-z0-9-]+\.service\Z")
@@ -128,6 +128,19 @@ def _regular(root, path):
     data = path.read_bytes()
     require(len(data) == st.st_size, "selected file changed during read")
     return data
+
+
+def _verify_original_fragment(root, path, original, reviewed):
+    """Require the reviewed original bytes AND exact metadata before unguard."""
+    raw = _regular(root, path)
+    info = path.lstat()
+    require(raw == original and reviewed == {
+        "path": "/" + path.relative_to(root).as_posix(),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw), "mode": stat.S_IMODE(info.st_mode),
+        "uid": info.st_uid if root == Path("/") else 0,
+        "gid": info.st_gid if root == Path("/") else 0,
+    }, "original compiler fragment bytes or reviewed metadata differ")
 
 
 def _fsync_directory(path):
@@ -934,6 +947,8 @@ def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess
                 and hashlib.sha256(new_unit).hexdigest() ==
                     selection["service"]["staged_sha256"],
                 "reviewed original unit or drop-in preservation differs")
+        _verify_original_fragment(root, active, original_unit,
+                                  composition["original_fragment"])
         active_dir = host_path(root, UNIT_DIR / (service + ".d"))
         staged_dir = host_path(root, VERSIONS / release / "systemd" / (service + ".d"))
         _dropin_names(root, active_dir, composition["original_dropins"])
@@ -1126,8 +1141,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
         if tx["state"] == "arming":
             # No unit or reviewed drop-in has been changed in arming. The
             # original service may have booted if the guard was not loaded.
-            require(_regular(root, active) == original,
-                    "arming original fragment has changed")
+            _verify_original_fragment(root, active, original,
+                                      composition["original_fragment"])
             from zog.host_deploy import fonts_unit_composition as check
             guard_file = active_dir / check.GUARD_NAME
             if guard_file.exists() or guard_file.is_symlink():
@@ -1152,6 +1167,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                             expected=composition["original_effective"])
                     except check.CompositionHold as error:
                         raise CompilerInstallerHold(str(error)) from error
+                _verify_original_fragment(root, active, original,
+                                          composition["original_fragment"])
                 _remove_guard(root, release, active_dir, service, runner)
             else:
                 _dropin_names(root, active_dir, composition["original_dropins"])
@@ -1164,14 +1181,16 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                         expected=composition["original_effective"])
                 except check.CompositionHold as error:
                     raise CompilerInstallerHold(str(error)) from error
+            _verify_original_fragment(root, active, original,
+                                      composition["original_fragment"])
             tx["state"] = "aborted"
             _atomic(transaction_path, _json(tx))
             return tx
         _inactive(root, service, runner,
                   masked=_already_masked(active), release=release)
         if tx["state"] == "restored":
-            require(_regular(root, active) == original,
-                    "already restored compiler fragment differs")
+            _verify_original_fragment(root, active, original,
+                                      composition["original_fragment"])
             # Reboot after durable restore may leave only guard cleanup.
             # Independently re-attest loaded original properties before
             # permitting any startup; never rely on a stale pre-reboot check.
@@ -1192,6 +1211,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                             expected=composition["original_effective"])
                     except check.CompositionHold as error:
                         raise CompilerInstallerHold(str(error)) from error
+                _verify_original_fragment(root, active, original,
+                                          composition["original_fragment"])
                 _remove_guard(root, release, active_dir, service, runner)
             _dropin_names(root, active_dir, composition["original_dropins"])
             if root == Path("/"):
@@ -1203,6 +1224,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                         expected=composition["original_effective"])
                 except check.CompositionHold as error:
                     raise CompilerInstallerHold(str(error)) from error
+            _verify_original_fragment(root, active, original,
+                                      composition["original_fragment"])
             return tx
         if not _already_masked(active):
             current = _regular(root, active)
@@ -1237,6 +1260,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
         require(type(unit_mode) is int and unit_mode in (0o600, 0o640, 0o644),
                 "unreviewed original fragment mode")
         _atomic(active, original, unit_mode)
+        _verify_original_fragment(root, active, original,
+                                  composition["original_fragment"])
         _reload(root, runner)
         _inactive(root, service, runner)
         _confirm_guard_loaded(root, service, active_dir, runner)
@@ -1250,8 +1275,12 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                     expected=composition["original_effective"])
             except check.CompositionHold as error:
                 raise CompilerInstallerHold(str(error)) from error
+        _verify_original_fragment(root, active, original,
+                                  composition["original_fragment"])
         tx["state"] = "restored"
         _atomic(transaction_path, _json(tx))
+        _verify_original_fragment(root, active, original,
+                                  composition["original_fragment"])
         _remove_guard(root, release, active_dir, service, runner)
         if root == Path("/"):
             try:
