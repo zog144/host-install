@@ -200,15 +200,16 @@ def _owner(fd, witness, before, after):
         check(item == expected, "identity entry differs from retained witness")
         if pair != after:
             os.chown(name, *after, dir_fd=fd, follow_symlinks=False)
-            # Open for metadata durability only, never read private bytes.
-            handle = os.open(name, os.O_WRONLY | os.O_NOFOLLOW |
-                             os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
-            try:
-                metadata(handle, *after, 0o600, False)
-                check(r.inode(os.fstat(handle)) == expected["inode"], "entry substituted")
-                os.fsync(handle)
-            finally:
-                os.close(handle)
+        # Also fsync already-transitioned entries: a previous process may
+        # have died between chown and fsync. Never read private bytes here.
+        handle = os.open(name, os.O_WRONLY | os.O_NOFOLLOW |
+                         os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        try:
+            metadata(handle, *after, 0o600, False)
+            check(r.inode(os.fstat(handle)) == expected["inode"], "entry substituted")
+            os.fsync(handle)
+        finally:
+            os.close(handle)
     os.fchown(fd, *after)
     os.fsync(fd)
 
@@ -259,6 +260,8 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                                     os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=context.fd))
         metadata(home, *FINAL, 0o700)
         check(os.fstat(home).st_dev == os.fstat(context.fd).st_dev, "nested identity mount")
+        if COMMITTED in os.listdir(ops):
+            check(TRANSFER in os.listdir(ops), "committed transfer intent missing")
         tx = _track(stack, ensure_directory(ops, TRANSFER, 0, 0, 0o700))
         intent = {"schema":1, "kind":"zog-retained-transfer-intent",
                   "plan_sha256":approved_plan_sha256,
@@ -270,6 +273,8 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
         check(set(os.listdir(tx)) <= allowed | {".pending." + n for n in allowed
                                                 if n.endswith(".json")},
               "foreign transfer record")
+        if COMMITTED in os.listdir(ops):
+            check(_get(tx, "intent.json") == intent, "committed transfer intent differs")
         _put(tx, "intent.json", intent)
         source = _track(stack, _open_dir(source_parent, "identity"))
         stage = _track(stack, _open_dir(tx, "identity"))
@@ -289,6 +294,8 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                 records[1], station_fd, records[2], records[3],
                 approved_plan_sha256=approved_plan_sha256)
             gate()
+            os.fsync(committed)
+            os.fsync(ops)  # Reconcile an interruption between rename and fsync.
             return {"status":"committed", **result, "service_started":False}
         check(stage is None or final is None, "two selected destination identities")
         saved = _get(tx, "source-proof.json")
@@ -298,6 +305,9 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
         check(set(os.listdir(custody)) <= {"original"}, "foreign original custody")
         check(not same or retained is None, "unexpected original copy in rename")
         check(source is None or retained is None, "two original identities")
+        if not rollback:
+            check(not set(os.listdir(tx)) & {".pending.rollback.json", ".pending.rolled-back.json"},
+                  "rollback publication incomplete; resume rollback")
         stopped = _get(tx, "rollback.json")
         if stopped is not None:
             check(rollback and stopped == intent, "transaction rolled back or rolling back")
@@ -346,6 +356,8 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
             r._verify_proof(pub, _proof(restored, plan_fd, plan, approved_plan_sha256, "source"),
                             "source", approved_plan_sha256, None, w)
             gate()
+            for parent in (source_parent, custody, tx, home):
+                os.fsync(parent)
             _put(tx, "rolled-back.json", intent)
             return {"status":"rolled-back", "fingerprint":plan["binding"]["fingerprint"],
                     "service_started":False, "managed_admission_authorized":False}
@@ -392,6 +404,9 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
         check(live == {**witness, "uid":FINAL[0], "gid":FINAL[1]},
               "published identity differs from selected staged witness")
         r._selected_identity(context, final)
+        # Re-fsync both sides of earlier moves on a resumed transaction.
+        for parent in (source_parent, custody, tx, home):
+            os.fsync(parent)
         gate()
         # The final install/state readback precedes the complete journal.
         journal = {"schema":1, "kind":r.JOURNAL, "migration_id":plan["migration_id"],
