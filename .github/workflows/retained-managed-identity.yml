@@ -1,10 +1,14 @@
 name: Retained managed identity receipt source fixtures
 on:
   push:
-    branches: [regular/retained-managed-identity-receipt-20261128]
+    branches: [regular/retained-managed-identity-receipt-20261128, regular/retained-managed-migration-executor-20261128]
   pull_request:
     paths:
       - src/zog/host_install/retained_managed_identity.py
+      - src/zog/host_install/retained_migration_executor.py
+      - src/zog/host_install/retained_migration_live.py
+      - src/zog/host_install/state_provision.py
+      - tests/test_retained_migration_executor.py
       - tests/test_retained_managed_identity.py
       - .github/workflows/retained-managed-identity.yml
 permissions:
@@ -35,6 +39,6 @@ jobs:
       - name: Real service UID and different filesystem disposable tests
         env:
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/tests:${{ github.workspace }}/companions/host-identify/src
-        run: sudo --preserve-env=PYTHONPATH "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_retained_managed_identity.py tests/test_state_account_migration_completion.py
+        run: sudo --preserve-env=PYTHONPATH "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_retained_migration_executor.py tests/test_retained_managed_identity.py tests/test_state_account_migration_completion.py
       - if: always()
-        run: echo 'Receipt/continuity fixtures only. No live STATE, station, migration executor, protected listener, or managed service activated.' >> "$GITHUB_STEP_SUMMARY"
+        run: echo 'Actual disposable identity transfer and rollback, receipt/continuity fixtures. No live STATE, station or managed service activated.' >> "$GITHUB_STEP_SUMMARY"

@@ -16,6 +16,7 @@ license-files = ["LICENSE", "LICENSES/*.txt", "THIRD-PARTY-NOTICES.md"]
 host-install = "zog.host_install.cli:main"
 host-install-registry-migration-admit = "zog.host_install.state_account_migration_issuer:main"
 host-install-registry-migration-execute = "zog.host_install.state_account_migration_execution:main"
+host-install-retained-migration = "zog.host_install.retained_migration_live:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
