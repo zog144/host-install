@@ -53,6 +53,8 @@ def protected_directory(path, final_mode=None):
 
 def manager_fence(units=UNITS):
     """Persistent mask, exact inactive/dead service state and no queued jobs."""
+    protected = protected_directory("/etc/systemd/system")
+    os.close(protected)
     for unit in units:
         mask = Path("/etc/systemd/system") / unit
         st = mask.lstat()
@@ -190,9 +192,10 @@ def native(approved, *, rollback=False):
             prepared_layout(context)
         fence()
         if not rollback:
-            _publish_config(bundle,pin,plan,approved)
             prepare_tree(context,bundle["bootstrap"]["state"]["state_volume_id"],
                          _verified_migration_stage=True)
+            fence()
+            _publish_config(bundle,pin,plan,approved)
         else:
             check(load_configuration() == bundle, "rollback requires selected canonical configuration")
             prepared_layout(context)
@@ -229,5 +232,7 @@ def main(argv=None):
     action.add_argument("--rollback",action="store_true")
     parser.add_argument("--approved-plan-sha256",required=True)
     args = parser.parse_args(argv)
+    # Ensure exact private staging modes on the native single-threaded command.
+    os.umask(0o022)
     print(json.dumps(native(args.approved_plan_sha256,rollback=args.rollback),sort_keys=True))
     return 0
