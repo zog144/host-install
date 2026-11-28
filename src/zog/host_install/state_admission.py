@@ -52,6 +52,10 @@ def read_lock(fd):
 
 def observe(context):
     """Trusted internal context; no key, directory, receipt or hold writes."""
+    from . import retained_admission_transport as retained
+    if retained.selected(context):
+        with retained.verified_fds(context) as (observation, _, __):
+            return observation
     context.recheck()
     prepared_layout(context)
     with operations(context) as fd, read_lock(fd):
@@ -102,10 +106,39 @@ def serve_connection(connection):
     require(os.geteuid() == 0, 'root-required', 'privileged observation requires root')
     connection.settimeout(TIMEOUT)
     require(peer_uid(connection) == 970, 'admission-peer', 'host-discover UID required')
-    nonce = request_valid(receive(connection, REQUEST_LIMIT))
+    request = receive(connection, REQUEST_LIMIT)
+    from . import retained_admission_transport as retained
+    if type(request) is dict and request.get('kind') == retained.REQUEST:
+        header(request, retained.REQUEST, 'nonce')
+        sha(request['nonce'])
+        require(struct.unpack('3i', connection.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))[1:] == (970, 970),
+            'admission-peer', 'retained service UID and GID required')
+        response = dict(schema=1, kind='zog-host-admission-response', nonce=request['nonce'])
+        from contextlib import ExitStack
+        with ExitStack() as custody:
+            try:
+                # Finish both protected readbacks before returning a positive
+                # snapshot. Duplicates preserve the exact checked descriptors.
+                with inspect_live() as context, retained.verified_fds(context) as (obs, identity, receipt):
+                    descriptors = []
+                    for fd in (identity, receipt):
+                        duplicate = os.dup(fd)
+                        custody.callback(os.close, duplicate)
+                        descriptors.append(duplicate)
+            except (StateError, OSError, ValueError, KeyError, TypeError) as exc:
+                response.update(ok=False, code=exc.code if isinstance(exc, StateError) else 'admission-unavailable')
+                connection.sendall(canonical(response))
+            else:
+                response.update(ok=True, observation=obs)
+                retained.send(connection, response, descriptors)
+        return
+    nonce = request_valid(request)
     response = dict(schema=1, kind='zog-host-admission-response', nonce=nonce)
     try:
         with inspect_live() as context:
+            require(not retained.selected(context), 'retained-admission-selection',
+                    'distinct retained descriptor request required')
             observation = observe(context)
         response.update(ok=True, observation=observation)
     except (StateError, OSError, ValueError) as exc:
@@ -171,6 +204,52 @@ again afterward. This observation is instantaneous; it is not a health lease.
             response = receive(connection, RESPONSE_LIMIT)
         return validate_response(response, nonce, context)
     finally: os.close(parent)
+
+
+@contextmanager
+def request_retained_live(context):
+    """Authenticated live response with exactly two read-only SCM_RIGHTS FDs."""
+    from . import retained_admission_transport as retained
+    require(os.geteuid() == 970 and os.getegid() == 970 and retained.selected(context),
+            'retained-admission-account', 'selected retained service account required')
+    context.recheck()
+    parent = directory('/run/host-install')
+    try:
+        metadata(parent, 0, 0, 0o755)
+        info = os.stat('admission.sock', dir_fd=parent, follow_symlinks=False)
+        require(stat.S_ISSOCK(info.st_mode) and
+                (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 970, 0o660),
+                'admission-socket', 'unexpected socket ownership/mode')
+        nonce = secrets.token_hex(32)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(TIMEOUT)
+            connection.connect(f'/proc/self/fd/{parent}/admission.sock')
+            peer = struct.unpack('3i', connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+            require(peer[1:] == (0, 0), 'admission-peer', 'root server required')
+            connection.sendall(canonical(dict(schema=1, kind=retained.REQUEST, nonce=nonce)))
+            connection.shutdown(socket.SHUT_WR)
+            with retained.receive(connection, RESPONSE_LIMIT) as (response, descriptors):
+                header(response, 'zog-host-admission-response',
+                       'nonce ok ' + ('observation' if response['ok'] else 'code'))
+                require(response['nonce'] == nonce and response['ok'],
+                        'retained-admission-refused', 'privileged observation refused')
+                obs = response['observation']
+                fields(obs, 'status recovery_hold receipt bindings identity_action control_authorized transport_enabled')
+                require(obs['status'] == 'consumption-observed' and obs['recovery_hold'] is False
+                        and obs['identity_action'] == 'verify-existing'
+                        and obs['control_authorized'] is False and obs['transport_enabled'] is False
+                        and obs['bindings'] == bindings(context),
+                        'retained-admission-response', 'current protected observation required')
+                record = retained.validate_descriptors(context, obs, descriptors)
+                context.recheck()
+                yield obs, *descriptors
+                context.recheck()
+                require(retained.validate_descriptors(context, obs, descriptors) == record
+                        and obs['bindings'] == bindings(context),
+                        'retained-admission-changed', 'descriptor handoff changed')
+    finally:
+        os.close(parent)
 
 
 def serve_listener(handler=None):
