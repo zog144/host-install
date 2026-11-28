@@ -362,6 +362,9 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                 if retained is not None:
                     check(source is None and _observed(retained, plan, old) == w,
                           "retained original differs")
+                    restored_proof = _proof(retained, plan_fd, plan, approved_plan_sha256, "source")
+                    r._verify_proof(pub, restored_proof, "source", approved_plan_sha256, None, w)
+                    check(restored_proof == saved, "retained rollback proof differs")
                     _move(custody, "original", source_parent, "identity")
                     checkpoint("original-restored")
                 else:
