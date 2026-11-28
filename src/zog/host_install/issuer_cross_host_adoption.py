@@ -22,8 +22,8 @@ import time
 from . import certificate_owner_authority as owner
 from .state_contract import StateError, require
 
-ROOT_BRIDGE_COMMIT = "d85aa7feb8a4db28249c5edde958d3d006e5e009"
-ROOT_BRIDGE_BLOB = "4d3d11a874203336cb5bf386e78af20e6772d21f"
+ROOT_BRIDGE_COMMIT = "7cea07336aacee09449597ac208ba5207ed2e51f"
+ROOT_BRIDGE_BLOB = "d68af4e4b1f182f1c2eef6fc2dce785f8a0d7e98"
 ROOT_RECEIPT_COMMON_BLOB = "4c1fe6b37c95d3cd038aba0c8a0df3b71a55d13f"
 HOST_IDENTIFY_COMMIT = "4a176373ff4cb47a66a8ab1b5fd3d6ff01ff2a3b"
 HOST_IDENTIFY_CREDENTIAL_BLOB = "02332127defe565e00e398b71ada50d5c2bdd4d6"
@@ -75,15 +75,23 @@ def _attest_module(name, distribution, blob, *, package=""):
     data = resolved.read_bytes()
     require(owner._git_blob(data) == blob,
             "cross-host-installed", "issuer bridge source differs from reviewed pin")
-    raw_record = dist.read_text("RECORD")
-    require(type(raw_record) is str and 0 < len(raw_record) <= 4_000_000,
-            "cross-host-installed", "installed wheel RECORD absent")
     record_files = [f for f in dist.files or ()
                     if str(f).endswith(".dist-info/RECORD")]
     require(len(record_files) == 1, "cross-host-installed", "wheel RECORD ambiguous")
     record_path = Path(dist.locate_file(record_files[0]))
     owner._protected_ancestry(record_path, root)
     _check_installed_stat(record_path)
+    # Read the *same real RECORD inode* that has been path/owner checked.
+    # Distribution metadata's cached RECORD text alone cannot attest disk.
+    raw_record_bytes = record_path.read_bytes()
+    require(0 < len(raw_record_bytes) <= 4_000_000,
+            "cross-host-installed", "installed wheel RECORD absent or oversized")
+    try:
+        raw_record = raw_record_bytes.decode("utf-8")
+    except UnicodeError:
+        require(False, "cross-host-installed", "installed wheel RECORD not UTF-8")
+    require(dist.read_text("RECORD") == raw_record,
+            "cross-host-installed", "installed wheel RECORD readback differs")
     rows = {}
     for row in csv.reader(io.StringIO(raw_record)):
         require(len(row) == 3 and row[0] not in rows,
@@ -93,7 +101,7 @@ def _attest_module(name, distribution, blob, *, package=""):
             "cross-host-installed", "installed module and RECORD disagree")
     return dict(module=name, git_blob=blob,
                 sha256=hashlib.sha256(data).hexdigest(),
-                wheel_record_sha256=hashlib.sha256(raw_record.encode()).hexdigest(),
+                wheel_record_sha256=hashlib.sha256(raw_record_bytes).hexdigest(),
                 distribution=selected)
 
 
