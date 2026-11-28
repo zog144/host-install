@@ -114,6 +114,18 @@ def test_wheel_record_metadata_must_match_checked_disk_file(tmp_path, monkeypatc
             "zog.root_control.issuer_https_receiver", "root-control", pin)
 
 
+def test_real_pip_style_crlf_record_binds_exact_raw_disk_bytes(tmp_path, monkeypatch):
+    raw, src, record, dist = _fixture(tmp_path, monkeypatch)
+    pin = bridge.owner._git_blob(raw)
+    # pip's CSV writer uses CRLF, but importlib.metadata text mode
+    # normalizes that RECORD to LF. The returned digest is raw disk bytes.
+    record.write_bytes(dist.record.replace("\n", "\r\n").encode("utf-8"))
+    verified = bridge._attest_module(
+        "zog.root_control.issuer_https_receiver", "root-control", pin)
+    assert verified["wheel_record_sha256"] == hashlib.sha256(
+        record.read_bytes()).hexdigest()
+
+
 def test_inspector_requires_root_without_touching_credential(monkeypatch):
     monkeypatch.setattr(bridge.os,"geteuid", lambda:1000)
     with pytest.raises(StateError):
