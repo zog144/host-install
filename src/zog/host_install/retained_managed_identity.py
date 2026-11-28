@@ -289,6 +289,51 @@ def receipt_from_fds(context, identity_fd, plan_fd, journal_fd, station_fd,
             "source": plan["source"], "final": final}
 
 
+def validate_admission_fds(context, identity_fd, receipt_fd, plan_fd,
+                           journal_fd, station_fd, source_proof_fd,
+                           final_proof_fd, *, approved_plan_sha256):
+    """Root-side read-only revalidation before handing off receipt and STATE.
+
+    The caller must obtain all FDs from the protected selected migration
+    directory and hold the same operations lock. Historical completion
+    witnesses stay immutable; mutable role sidecars are metadata-checked
+    by observe_identity, but not reinterpreted as original key evidence.
+    """
+    check(os.geteuid() == 0, "root admission required")
+    pin = _root_record(station_fd, 0o444)
+    binding = _binding(context.bundle, pin)
+    plan = _root_record(plan_fd)
+    pub = _plan(plan, binding, approved_plan_sha256)
+    journal = _root_record(journal_fd)
+    header(journal, JOURNAL, "migration_id plan_sha256 status completed active")
+    check(journal["migration_id"] == plan["migration_id"]
+          and journal["plan_sha256"] == approved_plan_sha256
+          and journal["status"] == "complete" and journal["completed"] == STAGES
+          and journal["active"] is None, "migration is not durably complete")
+    receipt = _root_record(receipt_fd)
+    header(receipt, RECEIPT, "status binding migration_id plan_sha256 journal_sha256 source_proof_sha256 final_proof_sha256 move source final")
+    source_proof, final_proof = _root_record(source_proof_fd), _root_record(final_proof_fd)
+    check(receipt["status"] == "consumed-retained"
+          and receipt["binding"] == binding
+          and receipt["migration_id"] == plan["migration_id"]
+          and receipt["plan_sha256"] == approved_plan_sha256
+          and receipt["journal_sha256"] == digest(journal)
+          and receipt["source_proof_sha256"] == digest(source_proof)
+          and receipt["final_proof_sha256"] == digest(final_proof)
+          and receipt["move"] == plan["move"] and receipt["source"] == plan["source"],
+          "retained receipt differs from completed migration")
+    _continuity(plan["source"], receipt["final"], plan["move"])
+    _verify_proof(pub, source_proof, "source", approved_plan_sha256, None, plan["source"])
+    _verify_proof(pub, final_proof, "final", approved_plan_sha256, digest(journal), receipt["final"])
+    _selected_identity(context, identity_fd)
+    live = observe_identity(identity_fd, UID, GID, binding["host_id"], binding["fingerprint"])
+    check(_stable(live) == _stable(receipt["final"]), "retained identity witness changed")
+    _selected_identity(context, identity_fd)
+    return {"receipt_sha256": digest(receipt), "host_id": binding["host_id"],
+            "fingerprint": binding["fingerprint"], "service_key_verified": False,
+            "managed_admission_authorized": False}
+
+
 def publish_receipt(parent_fd, receipt):
     """Call only inside the protected installer lock after receipt_from_fds."""
     check(os.geteuid() == 0, "root issuer required")
