@@ -1,0 +1,10 @@
+{
+  "schema": "zog-compiler-successor-staging-selection-v1",
+  "status": "awaiting-verifier",
+  "root_control_revision": "4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
+  "box_control_revision": "b5903779e72ea852a125a268dcd35189339dc4ae",
+  "image_build_revision": null,
+  "host_deploy_verifier_revision": null,
+  "source_inventory_sha256": null,
+  "verifier_handoff": null
+}
