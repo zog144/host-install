@@ -178,6 +178,72 @@ def run_case(tmp_path, cross):
             return r.validate_admission_fds(ctx, final_fd, rec_fd, plan_fd,
                 j_fd, station_fd, sp_fd, fp_fd, approved_plan_sha256=approved)
         assert admit()["receipt_sha256"] == digest(receipt)
+        # Real Unix socket/SCM_RIGHTS producer and UID 970 consumer, with
+        # synthetic completed migration records (not a native executor).
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        import socket
+        import threading
+        from zog.host_install import state_admission as sa
+        from zog.host_install import retained_admission_transport as wire
+        from zog.host_install.state_provision import layout_record
+        installer = state / "host-install"
+        installer.mkdir(mode=0o755)
+        ops = installer / "operations"
+        ops.mkdir(mode=0o700)
+        (ops / ".host-install.lock").touch(mode=0o600)
+        (state / ".zog-prepared.json").write_bytes(layout_record(bundle, "zog-state-prepared"))
+        (state / ".zog-prepared.json").chmod(0o444)
+        records = ops / "retained-managed"
+        records.mkdir(mode=0o700)
+        for name, value in zip(wire.RECORDS, (plan, journal, source_proof["result"],
+                                              final_proof["result"], receipt)):
+            os.close(record(records, name, value))
+        config = tmp_path / "configuration"
+        config.mkdir(mode=0o755)
+        for name, value in (
+            (wire.SELECTION, {"schema":1,"kind":"zog-managed-retained-selection",
+                              "migration_id":plan["migration_id"],"plan_sha256":approved}),
+            (wire.STATION, pin),
+        ):
+            os.close(record(config, name, value, 0o444))
+        @contextmanager
+        def inspect_fixture():
+            yield ctx
+        with tempfile.TemporaryDirectory(prefix="retained-socket-", dir="/tmp") as socket_dir:
+            socket_root = Path(socket_dir)
+            socket_root.chmod(0o755)
+            sockpath = socket_root / "admission.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(sockpath))
+                os.chown(sockpath, 0, 970)
+                sockpath.chmod(0o660)
+                listener.listen(1)
+                listener.settimeout(10)
+                def accept_one():
+                    with listener.accept()[0] as connection:
+                        sa.serve_connection(connection)
+                def run_client():
+                    with sa.request_retained_live(ctx) as (obs, ident, received):
+                        assert obs["receipt"]["receipt_sha256"] == digest(receipt)
+                        assert r.inode(os.fstat(ident)) == receipt["final"]["identity_inode"]
+                        assert r._root_record(received) == receipt
+                    for fd in (ident, received):
+                        with pytest.raises(OSError):
+                            os.fstat(fd)
+                    return obs
+                with patch.object(wire, "directory", lambda _: directory(config)), \
+                     patch.object(sa, "directory", lambda _: directory(socket_root)), \
+                     patch.object(sa, "inspect_live", inspect_fixture):
+                    root_observation = sa.observe(ctx)
+                    server = threading.Thread(target=accept_one)
+                    server.start()
+                    try:
+                        result = service_call(r.UID, r.GID, run_client)
+                    finally:
+                        server.join(timeout=12)
+                    assert not server.is_alive()
+                    assert result == {"result": root_observation}
         assert not (final / "initialization.json").exists()
         assert not (final / "receipt.json").exists()
         assert not (final / "prepared-key.pem").exists()
