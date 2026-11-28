@@ -34,11 +34,13 @@ def sync_file(fd, name):
     finally: os.close(f)
 
 
-def publish(fd, name, data, mode=0o600, *, uid=0, gid=0, checkpoint=lambda _: None):
+def publish(fd, name, data, mode=0o600, *, uid=0, gid=0, checkpoint=lambda _: None, resume_prefix=False):
     """Same bytes resume; conflicting/partial bytes require reconciliation.
 
 A fixed temporary name is safe only under the installer's durable lock. The
 recognized transient two-link publication is reconciled before success.
+    Only the independently approved retained migration may opt into resuming
+    an exact prefix in a root-controlled pending record under its lock.
 """
     require(type(data) is bytes and len(data) <= 65536, 'record-size', name)
     pending = '.pending.' + name
@@ -67,6 +69,32 @@ recognized transient two-link publication is reconciled before success.
             os.fsync(f)
         finally: os.close(f)
     else:
+        st = os.stat(pending, dir_fd=fd, follow_symlinks=False)
+        if resume_prefix and staged != data:
+            parent = os.fstat(fd)
+            require(os.geteuid() == 0 and (uid, gid) == (0, 0)
+                    and (parent.st_uid, parent.st_gid) == (0, 0)
+                    and not parent.st_mode & 0o022
+                    and st.st_nlink == 1 and st.st_dev == parent.st_dev
+                    and data.startswith(staged),
+                    'publication-conflict', name)
+            f = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            try:
+                metadata(f, uid, gid, mode, False)
+                actual = os.fstat(f)
+                require((actual.st_dev, actual.st_ino, actual.st_size) ==
+                        (st.st_dev, st.st_ino, len(staged)),
+                        'publication-conflict', name)
+                os.lseek(f, len(staged), os.SEEK_SET)
+                view = memoryview(data)[len(staged):]
+                while view:
+                    n = os.write(f, view)
+                    require(n > 0, 'short-write', name)
+                    view = view[n:]
+                os.fsync(f)
+            finally:
+                os.close(f)
+            staged = raw(fd, pending, uid, gid, mode)
         require(staged == data and os.stat(pending, dir_fd=fd, follow_symlinks=False).st_nlink == 1,
                 'publication-conflict', name)
         sync_file(fd, pending)
