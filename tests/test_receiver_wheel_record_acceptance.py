@@ -105,7 +105,10 @@ print("ZOG_REAL_INSTALLED_RECEIVER_TAMPER_HOLD", flush=True)
 """
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", check, str(selected)],
-            check=True, capture_output=True, text=True, timeout=60)
+            check=False, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, (
+            "isolated real receiver wheel attestation failed:\\n"
+            + result.stdout + "\\n" + result.stderr)
         assert "ZOG_REAL_INSTALLED_RECEIVER_RECORD" in result.stdout
         assert "ZOG_REAL_INSTALLED_RECEIVER_TAMPER_HOLD" in result.stdout
         print(result.stdout, end="")
