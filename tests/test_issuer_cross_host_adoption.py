@@ -48,8 +48,8 @@ def test_reviewed_root_bridge_bytes_and_record_are_exact(tmp_path, monkeypatch):
     source_root = Path(os.environ["ROOT_CONTROL_CROSS_HOST_SOURCE"])
     source = source_root / "src/zog/root_control/issuer_https_receiver.py"
     raw = source.read_bytes()
-    assert bridge.ROOT_BRIDGE_COMMIT == "d85aa7feb8a4db28249c5edde958d3d006e5e009"
-    assert bridge.ROOT_BRIDGE_BLOB == "4d3d11a874203336cb5bf386e78af20e6772d21f"
+    assert bridge.ROOT_BRIDGE_COMMIT == "7cea07336aacee09449597ac208ba5207ed2e51f"
+    assert bridge.ROOT_BRIDGE_BLOB == "d68af4e4b1f182f1c2eef6fc2dce785f8a0d7e98"
     assert bridge.owner._git_blob(raw) == bridge.ROOT_BRIDGE_BLOB
 
     installed_raw, _src, _record, dist = _fixture(
@@ -102,6 +102,16 @@ def test_missing_record_or_modified_receipt_blocks(tmp_path,monkeypatch):
     with pytest.raises(StateError):
         bridge._attest_module(
             "zog.root_control.issuer_https_receiver", "root-control", sha)
+
+
+def test_wheel_record_metadata_must_match_checked_disk_file(tmp_path, monkeypatch):
+    raw, src, record, dist = _fixture(tmp_path, monkeypatch)
+    pin = bridge.owner._git_blob(raw)
+    # The cached distribution RECORD must not substitute for the real file.
+    record.write_text("foreign-record-bytes")
+    with pytest.raises(StateError, match="RECORD readback differs"):
+        bridge._attest_module(
+            "zog.root_control.issuer_https_receiver", "root-control", pin)
 
 
 def test_inspector_requires_root_without_touching_credential(monkeypatch):
