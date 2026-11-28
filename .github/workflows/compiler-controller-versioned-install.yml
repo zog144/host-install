@@ -45,6 +45,18 @@ jobs:
           assert set(p["source_inventory_sha256"]) == {"root-control","box-control","image-build"}
           assert all(re.fullmatch("[0-9a-f]{64}",d) for d in p["source_inventory_sha256"].values())
           assert p["verifier_handoff"], "independent selection handoff required"
+          import ast
+          tree = ast.parse(Path("src/zog/host_install/compiler_controller_versioned_install.py").read_text())
+          pins = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "SOURCES" for t in n.targets))
+          expected = {role: (p[key], p["source_inventory_sha256"][role]) for role, key in (
+              ("root-control","root_control_revision"),("box-control","box_control_revision"),
+              ("image-build","image_build_revision"))}
+          assert pins == expected, "installer constants differ from completed selection"
+          workflow = Path(".github/workflows/compiler-controller-versioned-install.yml").read_text()
+          for repo, revision in [*( (role, pair[0]) for role,pair in expected.items()),
+                                 ("host-deploy",p["host_deploy_verifier_revision"])]:
+              assert workflow.count("repository: zog144/" + repo + "\n          ref: " + revision + "\n") == 2, repo
           PY
       - uses: actions/checkout@v4
         with:
@@ -164,6 +176,18 @@ jobs:
           assert set(p["source_inventory_sha256"]) == {"root-control","box-control","image-build"}
           assert all(re.fullmatch("[0-9a-f]{64}",d) for d in p["source_inventory_sha256"].values())
           assert p["verifier_handoff"], "independent selection handoff required"
+          import ast
+          tree = ast.parse(Path("src/zog/host_install/compiler_controller_versioned_install.py").read_text())
+          pins = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "SOURCES" for t in n.targets))
+          expected = {role: (p[key], p["source_inventory_sha256"][role]) for role, key in (
+              ("root-control","root_control_revision"),("box-control","box_control_revision"),
+              ("image-build","image_build_revision"))}
+          assert pins == expected, "installer constants differ from completed selection"
+          workflow = Path(".github/workflows/compiler-controller-versioned-install.yml").read_text()
+          for repo, revision in [*( (role, pair[0]) for role,pair in expected.items()),
+                                 ("host-deploy",p["host_deploy_verifier_revision"])]:
+              assert workflow.count("repository: zog144/" + repo + "\n          ref: " + revision + "\n") == 2, repo
           PY
       - uses: actions/checkout@v4
         with:
@@ -192,6 +216,7 @@ jobs:
       - name: Real Amazon Linux 2023 Python 3.12 venv/pip/install/import acceptance
         run: |
           docker run --rm \
+            -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -v "$PWD:/work" -w /work \
             amazonlinux:2023 bash -euc '
               dnf -y install python3.12 python3.12-pip git
@@ -246,7 +271,7 @@ jobs:
       - name: Preserve new disposable immutable runtime candidate
         uses: actions/upload-artifact@v4
         with:
-          name: compiler-runtime-0d3aa81c09f4ea132886f0f538678bf9
+          name: compiler-runtime-successor-${{ github.run_id }}-${{ github.run_attempt }}
           path: candidate-out/
           if-no-files-found: error
           retention-days: 30
