@@ -16,7 +16,7 @@ This supersedes the SSH-specific receiver/adoption design formerly carried by ho
   - retired custom-wire `zog.host_deploy.certificate_cloudflare_https_consumer` tombstone: Git blob `607372e25c860e18f8581e2dde2291dc2d074850`
 - canonical protocol owner: host-identify 0.3.5 source `4a176373ff4cb47a66a8ab1b5fd3d6ff01ff2a3b`
   - `zog.host_identify.credential_delivery`: Git blob `02332127defe565e00e398b71ada50d5c2bdd4d6`
-- station-access PR #11 canonical sender regression source (task #29 pairing): `0d96a6493c6a05d4a4687f98a423664b14f9050b`
+- station-access PR #11 canonical sender regression source (task #29 pairing): `22c17b34116c92d3ba21d55c7fafc4a21c279c70`
   - public credential-delivery vector: Git blob `227a043ffbf88489d2c8b65790058ef870e5c1bc`
   - unchanged shared interoperability test: Git blob `ca1701206507dbaaeccef049c930fac8ef5368f9`
 
@@ -84,7 +84,7 @@ Prior root receiver `d85aa7feb8a4db28249c5edde958d3d006e5e009`
 and blob `4d3d11a874203336cb5bf386e78af20e6772d21f`
 are **historical**, not credentials or authority for the corrected receiver.
 
-The companion checked-out station-access PR #11 `0d96a6493c6a05d4a4687f98a423664b14f9050b`
+The companion checked-out station-access PR #11 `22c17b34116c92d3ba21d55c7fafc4a21c279c70`
 retains the exact original public canonical v1 vectors and adds actual Django
 SecurityGate/ORM lost-ack readback tests. Root-control recovery reuses the
 same receipt/cancel ID, preserves the original receipt body, and for an
