@@ -294,9 +294,22 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                 records[1], station_fd, records[2], records[3],
                 approved_plan_sha256=approved_plan_sha256)
             gate()
+            # Historical receipt validation is not proof of the current key.
+            # Sidecars may have legitimately changed since the commit.
+            live = _observed(final, plan, FINAL)
+            receipt = r._root_record(records[4])
+            check(r._stable(live) == r._stable(receipt["final"]),
+                  "committed identity witness differs")
+            journal_sha = digest(r._root_record(records[1]))
+            fresh = _proof(final, plan_fd, plan, approved_plan_sha256,
+                           "final", journal_sha)
+            r._verify_proof(pub, fresh, "final", approved_plan_sha256, journal_sha, live)
+            r._selected_identity(context, final)
+            gate()
             os.fsync(committed)
             os.fsync(ops)  # Reconcile an interruption between rename and fsync.
-            return {"status":"committed", **result, "service_started":False}
+            return {"status":"committed", **result, "service_key_verified":True,
+                    "service_started":False}
         check(stage is None or final is None, "two selected destination identities")
         saved = _get(tx, "source-proof.json")
         custody_name = "retained-" + plan["migration_id"]
@@ -330,6 +343,9 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                 if candidate is not None:
                     check(source is None, "original path occupied on rollback")
                     _owner(candidate, w, FINAL, old)
+                    restored_proof = _proof(candidate, plan_fd, plan, approved_plan_sha256, "source")
+                    r._verify_proof(pub, restored_proof, "source", approved_plan_sha256, None, w)
+                    check(restored_proof == saved, "original rollback proof differs")
                     _move(tx if stage is not None else home, "identity", source_parent, "identity")
                     checkpoint("original-restored")
                 else:
@@ -416,11 +432,14 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
         _put(pending, "plan.json", plan)
         _put(pending, "source-proof.json", saved)
         _put(pending, "journal.json", journal)
-        final_proof = _get(pending, "final-proof.json")
-        if final_proof is None:
-            final_proof = _proof(final, plan_fd, plan, approved_plan_sha256,
-                                 "final", digest(journal))
+        # Every precommit attempt must actually load the final service key.
+        # The stored signature authenticates history, not current key bytes.
+        gate()
+        final_proof = _proof(final, plan_fd, plan, approved_plan_sha256,
+                             "final", digest(journal))
         r._verify_proof(pub, final_proof, "final", approved_plan_sha256, digest(journal), live)
+        prior = _get(pending, "final-proof.json")
+        check(prior is None or prior == final_proof, "durable final proof differs")
         _put(pending, "final-proof.json", final_proof)
         checkpoint("final-proof-durable")
         plan2, j2, sp2, fp2 = [_record(stack, pending, n) for n in
@@ -436,9 +455,27 @@ def execute(context, source_parent, custody_parent, plan_fd, station_fd, *,
                                            approved_plan_sha256=approved_plan_sha256)
         gate()
         check("identity" not in os.listdir(source_parent), "legacy identity path recreated")
+        if not same:
+            # The original must still be in its protected, selected custody.
+            # Metadata alone cannot prove the private bytes survived.
+            named = _track(stack, _open_dir(custody, "original"))
+            check(named is not None and r.inode(os.fstat(named)) == r.inode(os.fstat(retained))
+                  and _observed(named, plan, old) == w, "original custody changed")
+            fresh_source = _proof(named, plan_fd, plan, approved_plan_sha256, "source")
+            r._verify_proof(pub, fresh_source, "source", approved_plan_sha256, None, w)
+            check(fresh_source == saved, "retained original proof differs")
+        gate()
+        r._selected_identity(context, final)
+        check(_observed(final, plan, FINAL) == live, "final witness changed before commit")
+        fresh_final = _proof(final, plan_fd, plan, approved_plan_sha256,
+                             "final", digest(journal))
+        r._verify_proof(pub, fresh_final, "final", approved_plan_sha256, digest(journal), live)
+        check(fresh_final == final_proof, "final proof changed before commit")
+        r._selected_identity(context, final)
         # Single atomic admission commit point: the listener cannot observe
         # the pending directory, even though its complete journal is durable.
         rename_new(ops, PENDING, COMMITTED)
         os.fsync(ops)
         checkpoint("receipt-committed")
-        return {"status":"committed", **result, "service_started":False}
+        return {"status":"committed", **result, "service_key_verified":True,
+                "service_started":False}
