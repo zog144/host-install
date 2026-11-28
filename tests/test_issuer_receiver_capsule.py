@@ -1,0 +1,185 @@
+"""Pre-import verifier exercises actual pinned receiver bytes in synthetic wheels.
+
+No target interpreter/receiver code is executed. The synthetic dependency lock
+is not a production dependency resolution or a selected runtime image.
+"""
+import base64
+import csv
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+import pytest
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/verify_issuer_receiver_capsule.py"
+spec = importlib.util.spec_from_file_location("capsule_verifier", TOOL)
+v = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(v)
+
+pytestmark = pytest.mark.skipif(os.geteuid() != 0, reason="root-owned capsule fixture")
+
+
+def put(root, name, data, mode=0o644):
+    p = root / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    p.chmod(mode)
+    return p
+
+
+def rows(root):
+    fd = v.open_absolute(str(root))
+    try:
+        return v.inventory(fd)
+    finally:
+        os.close(fd)
+
+
+def build_wheel(root, name, modules, dependencies, *, corrupt_record=False):
+    stem = name.replace("-", "_") + "-1.0.dist-info"
+    files = dict(modules)
+    requirements = [dep + "==1.0" for dep in dependencies]
+    files[stem + "/METADATA"] = (
+        "Metadata-Version: 2.1\nName: " + name + "\nVersion: 1.0\n"
+        "Requires-Python: >=3.12\n" +
+        "".join("Requires-Dist: " + x + "\n" for x in requirements) + "\n").encode()
+    files[stem + "/WHEEL"] = b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    record = stem + "/RECORD"
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\n")
+    for path, data in sorted(files.items()):
+        h = base64.urlsafe_b64encode(bytes.fromhex(v.sha(data))).decode().rstrip("=")
+        writer.writerow([path, "sha256=" + ("bad" if corrupt_record else h), len(data)])
+    writer.writerow([record, "", ""])
+    files[record] = text.getvalue().encode()
+    archive = "wheelhouse/" + name.replace("-", "_") + "-1.0-py3-none-any.whl"
+    (root / "wheelhouse").mkdir(exist_ok=True)
+    with zipfile.ZipFile(root / archive, "w") as z:
+        for path, data in files.items():
+            z.writestr(path, data)
+            put(root, v.SITE + "/" + path, data)
+    evidence = put(root, "evidence/" + name + ".json",
+                   v.canonical({"fixture_only": True, "component": name}))
+    return {"distribution": name, "version": "1.0", "archive": archive,
+            "sha256": v.sha((root / archive).read_bytes()),
+            "requires_python": ">=3.12", "requires_dist": requirements,
+            "active_dependencies": {n: "1.0" for n in dependencies},
+            "build_evidence_sha256": v.sha(evidence.read_bytes())}
+
+
+def fixture(root, *, bad_record=False, hook=False, missing_dep=False):
+    checkout = Path(os.environ["ROOT_CONTROL_CROSS_HOST_SOURCE"])
+    source = checkout / "src/zog/root_control"
+    critical = {path: (source / Path(path).name).read_bytes() for path in v.CRITICAL}
+    assert {p: v.sha(b) for p, b in critical.items()} == v.CRITICAL
+    # Every fixture module is a trap; inspection must not import it.
+    trap = b'raise RuntimeError("TARGET CODE MUST NOT EXECUTE")\n'
+    put(root, v.INTERPRETER, b"#!/bin/sh\nexit 91\n", 0o755)
+    put(root, v.STDLIB + "/encodings/__init__.py", trap)
+    put(root, v.STDLIB + "/importlib/__init__.py", trap)
+    (root / v.STDLIB / "lib-dynload").mkdir()
+    wheels = []
+    for name in v.SOURCE:
+        mods = {"zog/" + name.replace("-", "_") + "/__init__.py": trap}
+        if name == "root-control":
+            mods.update(critical)
+            if hook:
+                mods["evil.pth"] = b"import os; raise RuntimeError('hook')\n"
+        wheels.append(build_wheel(root, name, mods,
+                                  ["synthetic-dep"] if name == "root-control" else [],
+                                  corrupt_record=bad_record and name == "root-control"))
+    if not missing_dep:
+        wheels.append(build_wheel(root, "synthetic-dep", {"synthetic_dep.py":trap}, []))
+    res = {"schema":"zog-issuer-receiver-reviewed-dependency-resolution-v1",
+           "python":"3.12","platform":"linux-x86_64",
+           "wheels": {w["distribution"]:{k:w[k] for k in (
+               "version","sha256","requires_python","requires_dist","active_dependencies",
+               "build_evidence_sha256")} for w in wheels}}
+    record = put(root, "evidence/dependency-resolution.json", v.canonical(res))
+    return {"schema":v.SCHEMA,"source_revisions":v.SOURCE,
+            "dependency_resolution_sha256":v.sha(record.read_bytes()),
+            "interpreter":v.INTERPRETER,"import_paths":v.PATHS,
+            "wheels":wheels,"files":rows(root)}
+
+
+def verify(root, manifest):
+    raw = v.canonical(manifest)
+    return v.verify(str(root), raw, v.sha(raw))
+
+
+def test_standalone_preimport_cli():
+    with tempfile.TemporaryDirectory(prefix="zog-preimport-", dir="/root") as t:
+        parent = Path(t)
+        root = parent / "capsule"
+        root.mkdir(mode=0o700)
+        manifest = fixture(root)
+        approval = put(parent, "approved.json", v.canonical(manifest), 0o600)
+        # Independently trusted fixture interpreter; target fake interpreter
+        # would exit 91 and target import traps would throw if executed.
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", str(TOOL),
+                                 "--capsule",str(root),"--manifest",str(approval),
+                                 "--approved-manifest-sha256",v.sha(approval.read_bytes())],
+                                capture_output=True,text=True,timeout=30)
+        assert result.returncode == 0, result.stderr
+        out = json.loads(result.stdout)
+        assert out["wheel_count"] == 5
+        assert out["receiver_imported"] is False
+        assert out["target_interpreter_executed"] is False
+        assert out["production_activation_authorized"] is False
+        assert out["allowed_import_paths"] == v.PATHS
+        assert rows(root) == manifest["files"]
+
+
+@pytest.mark.parametrize("damage", ["receiver", "interpreter", "stdlib",
+    "extra", "record", "wheel", "manifest", "dependency-resolution",
+    "rehashed-installed", "rehashed-bytecode", "symlink"])
+def test_preimport_rejects_tampering_even_without_running_target(damage):
+    with tempfile.TemporaryDirectory(prefix="zog-preimport-", dir="/root") as t:
+        root = Path(t)
+        m = fixture(root)
+        if damage == "receiver" or damage == "rehashed-installed":
+            p = root / v.SITE / next(iter(v.CRITICAL))
+        elif damage == "interpreter":
+            p = root / v.INTERPRETER
+        elif damage == "stdlib":
+            p = root / v.STDLIB / "encodings/__init__.py"
+        elif damage == "record":
+            p = root / v.SITE / "root_control-1.0.dist-info/RECORD"
+        elif damage == "wheel":
+            p = root / m["wheels"][0]["archive"]
+        elif damage == "dependency-resolution":
+            p = root / "evidence/dependency-resolution.json"
+        elif damage == "extra":
+            p = root / v.SITE / "unowned.py"
+        elif damage == "rehashed-bytecode":
+            p = root / v.STDLIB / "evil.pyc"
+        elif damage == "symlink":
+            (root / v.SITE / "outside").symlink_to("/etc/passwd")
+            p = None
+        else:
+            raw = v.canonical(m)
+            with pytest.raises(v.Hold, match="approved manifest"):
+                v.verify(str(root), raw, "f"*64)
+            return
+        if p is not None:
+            p.write_bytes(b"tampered")
+        if damage.startswith("rehashed"):
+            m["files"] = rows(root)
+        with pytest.raises((v.Hold, OSError)):
+            verify(root, m)
+
+
+@pytest.mark.parametrize("mode", ["bad-record", "pth", "missing-dep"])
+def test_rehashed_invalid_wheel_or_dependency_lock_still_holds(mode):
+    with tempfile.TemporaryDirectory(prefix="zog-preimport-", dir="/root") as t:
+        root = Path(t)
+        m = fixture(root, bad_record=mode=="bad-record", hook=mode=="pth",
+                    missing_dep=mode=="missing-dep")
+        with pytest.raises(v.Hold):
+            verify(root, m)
