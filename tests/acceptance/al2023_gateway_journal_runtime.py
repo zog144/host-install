@@ -63,11 +63,26 @@ assert journal.DEFAULT_DIRECTORY=='/var/lib/zog-task-c/operations'
 assert callable(journal.LocalTaskCJournal.inspect)
 records={}
 claimed=set()
+record_origins={}
+aliases=[]
 for d in m.distributions():
     name=d.metadata['Name'].lower().replace('_','-')
-    assert name not in records and d.files,name
+    entries=d.files
+    assert entries, ('missing installed RECORD',name)
+    record_entries=[e for e in entries if str(e).endswith('.dist-info/RECORD')]
+    assert len(record_entries)==1, ('missing or ambiguous RECORD',name)
+    record_path=pathlib.Path(d.locate_file(record_entries[0])).resolve(strict=True)
+    assert record_path.is_relative_to(p) and record_path.is_file(), ('foreign RECORD',name,str(record_path))
+    if name in record_origins:
+        # Amazon Linux may expose one physical dist-info through lib and lib64.
+        # Only the identical canonical RECORD may be encountered twice.
+        assert record_origins[name]==record_path, ('distinct distributions share name',name,str(record_origins[name]),str(record_path))
+        aliases.append((name,str(d.locate_file(record_entries[0])),str(record_path)))
+        continue
+    assert record_path not in record_origins.values(), ('shared RECORD between distributions',name,str(record_path))
+    record_origins[name]=record_path
     files=[]
-    for e in d.files:
+    for e in entries:
         f=pathlib.Path(d.locate_file(e)).resolve(strict=True)
         assert f.is_relative_to(p) and f.is_file() and f not in claimed,(name,str(e),str(f))
         claimed.add(f)
@@ -93,6 +108,7 @@ assert hashlib.sha256(g).hexdigest()=='00bc5dbc9aa0da165e2923cec10f68f3639b850a7
 assert hashlib.sha256(j).hexdigest()=='e29e930b9c57dbbeeb033a5eac83f464df6dd5d82a6246a9500f457092f3a894'
 assert hashlib.sha1(b'blob '+str(len(j)).encode()+b'\0'+j).hexdigest()=='de63bac2261d639eb9f1177ef92651bbd3fcb750'
 assert any(e.group=='console_scripts' and e.name=='host-deploy-gateway' and e.value=='zog.host_deploy.gateway.consumer:main' for e in m.distribution('host-deploy').entry_points)
+print('GATEWAY_STAGE_RECORD_ALIASES '+json.dumps(aliases),file=sys.stderr,flush=True)
 print(json.dumps(records,sort_keys=True))
 """
 def main():
