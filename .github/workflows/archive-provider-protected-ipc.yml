@@ -5,7 +5,8 @@ on:
   pull_request:
     paths:
       - src/zog/host_install/archive_provider_protected_ipc.py
-      - tests/test_archive_provider_ipc_contract.py tests/test_archive_provider_protected_ipc.py
+      - tests/test_archive_provider_ipc_contract.py
+      - tests/test_archive_provider_protected_ipc.py
       - .github/workflows/archive-provider-protected-ipc.yml
 permissions:
   contents: read
@@ -29,7 +30,7 @@ jobs:
       - name: Linux AF_UNIX SO_PEERCRED SCM_RIGHTS memfd sealing and signed ACK
         env:
           PYTHONPATH: ${{ github.workspace }}/src
-        run: python -m pytest -q -rs tests/test_archive_provider_protected_ipc.py
+        run: python -m pytest -q -rs tests/test_archive_provider_ipc_contract.py tests/test_archive_provider_protected_ipc.py
       - name: Native transport remains disabled
         if: always()
         run: echo 'No actual receiver, real credential, privileged peer/UID, STATE installation, provider or transport activated. Synthetic sealed memfd only.' >> "$GITHUB_STEP_SUMMARY"

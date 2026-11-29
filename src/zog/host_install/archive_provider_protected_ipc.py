@@ -237,17 +237,22 @@ def verify_native_signed_ack(ack, *, policy, transfer, expected_kind,
             or type(attester_public_key) is not bytes
             or len(attester_public_key) != 32):
         _hold()
-    for key in ("scope_id", "installation_id", "state_volume_id",
-                "boot_id", "invocation_id", "authority_revision",
-                "app_source_sha256"):
-        if ack[key]!=policy[key]:
+    # Bind the signed observation to the protected policy, including the
+    # Host, registry and exact credential revision of the original delivery.
+    for key in ("host_id", "registry_id", "scope_id", "installation_id",
+                "state_volume_id", "boot_id", "invocation_id",
+                "credential_revision", "authority_revision", "app_source_sha256"):
+        if type(ack[key]) is not type(policy[key]) or ack[key]!=policy[key]:
             _hold()
     if (type(transfer) is not dict or set(transfer) != _TRANSFER_FIELDS or
             transfer.get("schema") != TRANSFER_SCHEMA or
             transfer.get("action") != "deliver" or
             transfer.get("consumer") != CONSUMER or
             transfer.get("purpose") != PURPOSE or
-            any(transfer.get(key) != policy[key] for key in
+            not _uuid(transfer["request_id"]) or
+            not _uuid(transfer["delivery_id"]) or
+            any(type(transfer[key]) is not type(policy[key]) or
+                transfer[key] != policy[key] for key in
                 ("host_id","registry_id","scope_id","installation_id",
                  "state_volume_id","boot_id","invocation_id","credential_revision","authority_revision"))):
         _hold()

@@ -43,7 +43,7 @@ def secret_fd(*,seal=True):
                     fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
     return fd
 
-def ack(p,t,*,kind="installed",sequence=2,nonce=None,key=None):
+def ack(p,t,*,kind="installed",sequence=2,nonce=None,key=None,overrides=None):
     key=key or Ed25519PrivateKey.generate()
     nonce=nonce or str(uuid.uuid4())
     body={"schema":ipc.ACK_SCHEMA,"kind":kind,
@@ -53,6 +53,8 @@ def ack(p,t,*,kind="installed",sequence=2,nonce=None,key=None):
           "request_id":t["request_id"],"delivery_id":t["delivery_id"],
           "sequence":sequence,"fresh_nonce":nonce,
           "witness":{"status":kind,"installed_bytes_verified":kind=="installed"}}
+    if overrides is not None:
+        body.update(overrides)
     raw=ipc.ACK_DOMAIN+ipc._canonical(body)
     signed={**body,"signature_ed25519":base64.b64encode(key.sign(raw)).decode("ascii")}
     pub=key.public_key().public_bytes(serialization.Encoding.Raw,
@@ -173,6 +175,60 @@ def test_tampered_native_ack_denied_despite_valid_original_signature(change):
         ipc.verify_native_signed_ack(
             altered,policy=p,transfer=t,expected_kind="installed",
             fresh_nonce=nonce,minimum_sequence=2,attester_public_key=pub)
+
+@pytest.mark.parametrize("kind", ["installed", "revoked"])
+@pytest.mark.parametrize("field,value", [
+    ("host_id", "00000000-0000-4000-8000-000000000001"),
+    ("registry_id", "foreign-registry"),
+    ("credential_revision", 5),
+    ("credential_revision", 7),
+    ("credential_revision", 6.0),
+], ids=["foreign-host", "foreign-registry", "older-revision",
+        "newer-revision", "noninteger-revision"])
+def test_validly_signed_ack_requires_original_host_registry_and_revision(kind, field, value):
+    p=identity();t=operation(p)
+    attester=Ed25519PrivateKey.generate()
+    nonce=str(uuid.uuid4())
+    correct,pub,_=ack(p,t,key=attester,kind=kind,nonce=nonce)
+    kwargs=dict(policy=p,expected_kind=kind,fresh_nonce=nonce,
+                minimum_sequence=2,attester_public_key=pub)
+    assert ipc.verify_native_signed_ack(correct,transfer=t,**kwargs)=={
+        "status":"verified-"+kind+"-observation-no-redelivery","sequence":2}
+
+    # Sign the changed body with the SAME pinned key, not a broken signature.
+    foreign,_,_=ack(p,t,key=attester,kind=kind,nonce=nonce,
+                    overrides={field:value})
+    body={k:v for k,v in foreign.items() if k!="signature_ed25519"}
+    attester.public_key().verify(base64.b64decode(foreign["signature_ed25519"]),
+                                 ipc.ACK_DOMAIN+ipc._canonical(body))
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.verify_native_signed_ack(foreign,transfer=t,**kwargs)
+
+    # Neither a foreign original delivery nor agreement between two foreign
+    # inputs may override the unchanged protected policy.
+    foreign_transfer={**t,field:value}
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.verify_native_signed_ack(correct,transfer=foreign_transfer,**kwargs)
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.verify_native_signed_ack(foreign,transfer=foreign_transfer,**kwargs)
+
+
+@pytest.mark.parametrize("kind", ["installed", "revoked"])
+@pytest.mark.parametrize("field", ["request_id", "delivery_id"])
+def test_validly_signed_ack_requires_original_canonical_delivery_identifiers(kind,field):
+    p=identity();t=operation(p)
+    attester=Ed25519PrivateKey.generate()
+    signed,pub,nonce=ack(p,t,key=attester,kind=kind,
+                         overrides={field:str(uuid.uuid4())})
+    kwargs=dict(policy=p,expected_kind=kind,fresh_nonce=nonce,
+                minimum_sequence=2,attester_public_key=pub)
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.verify_native_signed_ack(signed,transfer=t,**kwargs)
+    invalid={**t,field:"not-a-uuid"}
+    signed,_,_=ack(p,invalid,key=attester,kind=kind,nonce=nonce)
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.verify_native_signed_ack(signed,transfer=invalid,**kwargs)
+
 
 def test_wrong_attester_nonce_and_ack_after_power_loss_is_not_send_permission():
     p=identity();t=operation(p);signed,pub,nonce=ack(p,t)
