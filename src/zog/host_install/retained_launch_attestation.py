@@ -66,7 +66,15 @@ def verify_launcher(path, python, module, approved_sha):
         "        sys.argv[0] = sys.argv[0][:-4]\n"
         "    sys.exit(main())\n"
     ).encode()
-    check(raw in (expected, modern), "launcher interpreter or entry point differs")
+    # Exact pip 26.2.2 wrapper observed in independent CPython 3.13 CI.
+    removesuffix = (
+        "#!" + str(python) + "\n"
+        "import sys\nfrom " + module + " import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n"
+        "    sys.exit(main())\n"
+    ).encode()
+    check(raw in (expected, modern, removesuffix), "launcher interpreter or entry point differs")
     return digest(raw)
 
 
