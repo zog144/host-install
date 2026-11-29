@@ -31,7 +31,12 @@ def record(payload,self_path):
 
 @pytest.fixture
 def candidate(tmp_path):
-    producer=Path(os.environ["ZOG_RESIDENT_B_PRODUCER"]).resolve()
+    selected=os.environ.get("ZOG_RESIDENT_B_PRODUCER")
+    if not selected:
+        if os.environ.get("REQUIRE_RESIDENT_AGGREGATE_SOURCES") == "1":
+            pytest.fail("dedicated successor gate requires exact producer checkout")
+        pytest.skip("exact successor producer fixture is exercised in dedicated two-version workflow")
+    producer=Path(selected).resolve()
     sys.path.insert(0,str(producer))
     try:
         fixture=load(producer/"tests/test_resident_b_two_component_wheels.py","producer_two_wheels")
