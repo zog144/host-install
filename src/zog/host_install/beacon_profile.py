@@ -47,6 +47,44 @@ HOST_DISCOVER_SOURCE_FILES = {
     )
     for module in HOST_DISCOVER_MODULE_BLOBS
 }
+# Candidate-only retained profile; historical profile stays unchanged.
+RETAINED_CONSUMER_COMMIT = 'b9d50712d7b00bd39d90f6eef9e262f2a0697811'
+RETAINED_CONSUMER_VERSION = '0.4.14'
+RETAINED_MODULE_BLOBS = {
+    "zog.host_discover": "f658d0a64edc659b1b35015eddd76e9a726f80e9",
+    "zog.host_discover.__main__": "16706bed4b74fec1e5114d4988ebdc5d87833080",
+    "zog.host_discover.admission": "595ca801626b368fb488976515b9b825e6f14fbe",
+    "zog.host_discover.approved_binding": "aa6dd9141fd2592c3fb0db9cd12253ab7c9233ce",
+    "zog.host_discover.beacon": "a9aa888a66e4831ed226a9c44f2c054c344d2f76",
+    "zog.host_discover.beacon_state": "c4855a2076a79f80bb1eafac40939ec9635329dd",
+    "zog.host_discover.bootstrap": "9d673f544b8a6cad5791090c579f421d55e2770b",
+    "zog.host_discover.box_bridge": "49442741bb1b90d504bce27c115dbe238bf423e2",
+    "zog.host_discover.certificate_assignment": "ac7ef69f6b22bc227c0b1eb05b76c1bf4bd389e2",
+    "zog.host_discover.credential_delivery": "a21c19037a872154074ff9b2ea1216cb78cd63e9",
+    "zog.host_discover.daemon": "cc92a0feacd9ceb2fcad549f4109d6d165efc233",
+    "zog.host_discover.destinations": "4648c627226917c85686329624608d2941c3da3d",
+    "zog.host_discover.gateway": "4b835006e041a9c46346c7ea4aee4878272a8825",
+    "zog.host_discover.managed": "2cec3a229c35c5d0bd2bf4b05906a299e0a4484b",
+    "zog.host_discover.managed_transport": "e5b8bec72595198201c8dd2175fadc7bdbd62d95",
+    "zog.host_discover.recovery": "e4c0890d8e569fadef2b7e09972fce4fa7706ddd",
+    "zog.host_discover.retained_admission": "4be765824170170e8f08af5ff50f9003a27b3354",
+    "zog.host_discover.retry": "1b59ece376adce962d3c9d9de93ba743abae9741",
+    "zog.host_discover.roles": "436da585db2442f4943a5887a1b303e9d3f7f2b5",
+    "zog.host_discover.supervisor": "419c56e07e22d2784fca6cb44ccb1e7a4dd54f0f"
+}
+RETAINED_BACKENDS = ('root-directory', 'volume')
+
+
+def _selection(retained=False):
+    return ((RETAINED_CONSUMER_COMMIT, RETAINED_CONSUMER_VERSION, RETAINED_MODULE_BLOBS)
+            if retained else (CONSUMER_COMMIT, CONSUMER_VERSION, HOST_DISCOVER_MODULE_BLOBS))
+
+
+def _source_path(module):
+    return ('src/zog/host_discover/__init__.py' if module == 'zog.host_discover'
+            else 'src/' + module.replace('.', '/') + '.py')
+
+
 AUTHORITY_PIN_KIND = 'zog-certificate-assignment-authority-pin'
 AUTHORITY_PIN_NAME = 'certificate-assignment-authority.json'
 
@@ -127,12 +165,14 @@ def _protected_ancestry(path, stop):
         current = current.parent
 
 
-def verify_reviewed_source(discover_source):
+def verify_reviewed_source(discover_source, *, retained=False):
     root = Path(discover_source)
     require(root.is_dir() and not root.is_symlink(),
             'host-discover-source', 'reviewed host-discover source unavailable')
     observed = {}
-    for module, relative in HOST_DISCOVER_SOURCE_FILES.items():
+    _, _, selected = _selection(retained)
+    for module, expected in selected.items():
+        relative = _source_path(module)
         path = root / relative
         require(path.is_file() and not path.is_symlink(),
                 'host-discover-source', 'reviewed host-discover module missing')
@@ -140,7 +180,7 @@ def verify_reviewed_source(discover_source):
         require(0 < len(data) <= 2_000_000,
                 'host-discover-source', 'reviewed host-discover module too large')
         blob = _git_blob(data)
-        require(blob == HOST_DISCOVER_MODULE_BLOBS[module],
+        require(blob == expected,
                 'host-discover-source',
                 'host-discover runtime differs from reviewed successor')
         observed[module] = {
@@ -152,7 +192,7 @@ def verify_reviewed_source(discover_source):
 
 
 def verify_installed(*, python_executable='/usr/bin/python3',
-                     distribution_name='host-discover'):
+                     distribution_name='host-discover', retained=False):
     """Attest exact reviewed host-discover bytes against an installed wheel RECORD."""
     require(os.geteuid() == 0, 'root-required',
             'installed host-discover attestation requires root')
@@ -179,8 +219,9 @@ def verify_installed(*, python_executable='/usr/bin/python3',
     expected_name = distribution_name.lower()
     require(distribution.metadata.get('Name', '').lower() == expected_name,
             'host-discover-installed', 'unexpected installed distribution name')
+    commit, version, selected = _selection(retained)
     if distribution_name == 'host-discover':
-        require(distribution.version == CONSUMER_VERSION,
+        require(distribution.version == version,
                 'host-discover-installed',
                 'standalone host-discover version differs from reviewed successor')
 
@@ -208,8 +249,8 @@ def verify_installed(*, python_executable='/usr/bin/python3',
             'installed RECORD is not a protected regular file')
 
     observed = {}
-    for module, expected_blob in HOST_DISCOVER_MODULE_BLOBS.items():
-        source_relative = HOST_DISCOVER_SOURCE_FILES[module]
+    for module, expected_blob in selected.items():
+        source_relative = _source_path(module)
         require(source_relative.startswith('src/'),
                 'host-discover-installed', 'invalid reviewed source path')
         relative = source_relative[len('src/'):]
@@ -244,8 +285,8 @@ def verify_installed(*, python_executable='/usr/bin/python3',
     return {
         'schema': 'zog-host-install-host-discover-installed-attestation-v1',
         'status': 'host-discover-installed-software-verified',
-        'consumer_commit': CONSUMER_COMMIT,
-        'consumer_version': CONSUMER_VERSION,
+        'consumer_commit': commit,
+        'consumer_version': version,
         'distribution': {
             'name': distribution.metadata['Name'],
             'version': distribution.version,
@@ -256,22 +297,29 @@ def verify_installed(*, python_executable='/usr/bin/python3',
         'python_executable': str(running),
         'pythonpath_present': False,
         'modules': observed,
+        **({'effective_launch_verified': False,
+            'additional_retained_launch_attestation_required': True} if retained else {}),
         'state_modified': False,
         'station_approval_authorized': False,
     }
 
 
-def stage(discover_source, producer_source, output, executable_directory='/usr/bin', authority_pin=None):
+def stage(discover_source, producer_source, output, executable_directory='/usr/bin', authority_pin=None, *, retained_backend=None):
     """Root-owned resumable offline overlay; never enable services or touch STATE."""
     require(os.geteuid() == 0, 'root-required', 'Root-owned composition required')
     require(re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+', executable_directory) is not None,
             'executable-directory', 'Absolute simple directory required')
+    require(retained_backend is None or retained_backend in RETAINED_BACKENDS,
+            'retained-profile-backend', 'Explicit supported retained STATE backend required')
+    require(retained_backend is None or authority_pin is None,
+            'retained-profile-authority', 'Certificate assignment is not part of retained admission')
+    commit, version, _ = _selection(retained_backend is not None)
     files = {}
     for name, expected in CONSUMER_HASHES.items():
         data = (Path(discover_source)/'deployment'/name).read_bytes()
         require(hashlib.sha256(data).hexdigest() == expected, 'consumer-template-changed', name)
         files[name] = data.decode()
-    reviewed_modules = verify_reviewed_source(discover_source)
+    reviewed_modules = verify_reviewed_source(discover_source, retained=retained_backend is not None)
     for relative, expected in AUTHORITY_SOURCE_BLOBS.items():
         data = (Path(discover_source) / relative).read_bytes()
         require(_git_blob(data) == expected,
@@ -330,16 +378,55 @@ def stage(discover_source, producer_source, output, executable_directory='/usr/b
         if not line.startswith(('KillMode=', 'TimeoutStopSec='))) + '\n'
     files['host-discover-beacon.service'] = files['host-discover-beacon.service'].replace(
         '[Service]\n', '[Service]\nKillMode=mixed\nTimeoutStopSec=90s\n', 1)
+    if retained_backend is not None:
+        # The executor has already published the layout and consumed receipt.
+        # No boot-time prepare/initialize or automatic migration is permitted.
+        for name in ('host-install-identity.service', 'host-install-prepare.service'):
+            files.pop(name)
+        for name, data in files.items():
+            lines = []
+            for line in data.splitlines():
+                if line.startswith(('Requires=', 'After=', 'BindsTo=')):
+                    field, values = line.split('=', 1)
+                    excluded = {'host-install-identity.service', 'host-install-prepare.service'}
+                    if retained_backend == 'root-directory':
+                        excluded.add('state.mount')
+                    values = [v for v in values.split() if v not in excluded]
+                    if values:
+                        lines.append(field + '=' + ' '.join(values))
+                else:
+                    lines.append(line)
+            files[name] = '\n'.join(lines) + '\n'
+        files['host-discover-beacon.service'] = files['host-discover-beacon.service'].replace(
+            ' --managed-beacon\n', ' --managed-approved-beacon\n')
+        require(' --managed-approved-beacon\n' in files['host-discover-beacon.service'],
+                'retained-profile-command', 'Approved-only beacon required')
     files = {name: data.replace('/usr/bin/host-', executable_directory+'/host-').encode() for name,data in files.items()}
+    if retained_backend is not None:
+        # Bind each service to the same explicit isolated Python invocation
+        # used by the separate retained launch attestor. No ambient PATH,
+        # user site or PYTHONPATH may choose its execution interpreter.
+        python = executable_directory + '/python3'
+        for name in ('host-install-admission.service',
+                     'host-discover-supervisor.service',
+                     'host-discover-beacon.service'):
+            data = files[name]
+            prefix = ('ExecStart=' + executable_directory + '/host-').encode()
+            require(data.count(prefix) == 1, 'retained-profile-command',
+                    'Single reviewed retained launch command required')
+            files[name] = data.replace(prefix,
+                ('ExecStart=' + python + ' -I -B ' + executable_directory + '/host-').encode())
     manifest = canonical(dict(
         schema=1,
         kind='zog-managed-beacon-profile',
-        consumer_template_commit=CONSUMER_COMMIT,
-        consumer_version=CONSUMER_VERSION,
+        consumer_template_commit=commit,
+        consumer_version=version,
+        **({'retained_storage_backend': retained_backend} if retained_backend is not None else {}),
         consumer_runtime_modules=reviewed_modules,
         executable_directory=executable_directory,
         files={n:hashlib.sha256(d).hexdigest() for n,d in files.items()},
-        disabled_profiles=['host-discover.service','host-discover-managed.service'],
+        disabled_profiles=['host-discover.service','host-discover-managed.service'] +
+            (['host-install-identity.service','host-install-prepare.service'] if retained_backend is not None else []),
         enable=['host-discover-beacon.service'], supervisor_preparation='explicit-only',
         certificate_assignment_authority_pin=(None if pin is None else {
             'path': '/etc/zog/host-install/' + AUTHORITY_PIN_NAME,
@@ -373,8 +460,8 @@ def stage(discover_source, producer_source, output, executable_directory='/usr/b
         return dict(
             status='beacon-profile-staged',
             output=str(output),
-            consumer_commit=CONSUMER_COMMIT,
-            consumer_version=CONSUMER_VERSION,
+            consumer_commit=commit,
+            consumer_version=version,
             reviewed_runtime_modules=len(reviewed_modules),
             installed_software_verified=False,
             services_enabled=False,

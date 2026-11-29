@@ -98,9 +98,11 @@ def main(argv=None):
     cmd.add_argument("--output", type=Path, required=True)
     cmd.add_argument("--executable-directory", default="/usr/bin")
     cmd.add_argument("--certificate-assignment-authority-pin", type=Path)
+    cmd.add_argument("--retained-backend", choices=beacon_profile.RETAINED_BACKENDS)
     cmd = sub.add_parser("beacon-attest-installed", help="attest exact reviewed host-discover runtime bytes against installed wheel RECORD")
     cmd.add_argument("--python-executable", default="/usr/bin/python3")
     cmd.add_argument("--distribution", choices=("host-discover", "zog"), default="host-discover")
+    cmd.add_argument("--retained", action="store_true", help="attest approved retained beacon candidate")
     sub.add_parser("state-admission-listen", help="serve the systemd listener until ordered shutdown")
     sub.add_parser("welcome-readiness-serve", help="serve one sanitized bootstrap readiness snapshot on a systemd accepted socket")
     cmd = sub.add_parser("application-progress-stage", help="stage the protected station application-progress observer profile")
@@ -295,6 +297,7 @@ def main(argv=None):
             result = beacon_profile.verify_installed(
                 python_executable=args.python_executable,
                 distribution_name=args.distribution,
+                retained=args.retained,
             )
         elif args.command == "beacon-prepare":
             result = beacon_profile.prepare_live(args.state_volume_id)
@@ -305,6 +308,7 @@ def main(argv=None):
                 args.output,
                 args.executable_directory,
                 args.certificate_assignment_authority_pin,
+                retained_backend=args.retained_backend,
             )
         elif args.command == "state-admission-serve":
             serve_stdin()
