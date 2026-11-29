@@ -118,3 +118,35 @@ def test_retained_effective_command_and_environment(tmp_path, monkeypatch):
                    {"RootDirectory":"/foreign"}):
         with pytest.raises(StateError):
             launch.verify_effective(name,{**props,**change},argv,sha,"host-discover")
+
+
+@pytest.mark.parametrize("launcher,module", [
+    ("host-install","zog.host_install.cli"),
+    ("host-discover","zog.host_discover.daemon"),
+    ("host-discover-supervisor","zog.host_discover.supervisor"),
+])
+def test_retained_launch_exact_pip_26_wrapper(tmp_path, monkeypatch, launcher, module):
+    from zog.host_install import retained_launch_attestation as launch
+    script=tmp_path/launcher
+    python=Path("/root/zog-retained-launch/bin/python3")
+    good=(
+        "#!"+str(python)+"\n"
+        "import sys\nfrom "+module+" import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n"
+        "    sys.exit(main())\n"
+    ).encode()
+    monkeypatch.setattr(launch,"protected_file",lambda path: Path(path).read_bytes())
+    script.write_bytes(good);script.chmod(0o755)
+    assert launch.verify_launcher(script,python,module,hashlib.sha256(good).hexdigest())
+    for bad in (good.replace(str(python).encode(),b"/usr/bin/python3"),
+                good.replace(module.encode(),b"zog.foreign.cli"),
+                good.replace(b"removesuffix('.exe')",b"removesuffix('.py')"),
+                good.replace(b"    sys.exit(main())",b"    main()"),
+                good+b"# extra code\n"):
+        script.write_bytes(bad)
+        with pytest.raises(StateError):
+            launch.verify_launcher(script,python,module,hashlib.sha256(bad).hexdigest())
+    script.write_bytes(good)
+    with pytest.raises(StateError):
+        launch.verify_launcher(script,python,module,"0"*64)
