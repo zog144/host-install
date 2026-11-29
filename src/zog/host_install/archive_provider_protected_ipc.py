@@ -216,12 +216,173 @@ def receive_synthetic_fd(sock, *, policy, handoff_state):
             os.close(fd)
 
 
+ORIGINAL_EVIDENCE_SCHEMA = "zog-archive-provider-original-ack-evidence-v1"
+_STABLE_FIELDS = ("host_id", "registry_id", "scope_id", "installation_id",
+                  "state_volume_id", "consumer", "purpose")
+_BINDING_FIELDS = ("host_id", "host_fingerprint", "installation_id",
+                   "state_volume_id", "registry_id", "credential_id",
+                   "consumer", "purpose")
+_TRANSFER_POLICY_FIELDS = (*_STABLE_FIELDS, "boot_id", "invocation_id",
+                           "credential_revision", "authority_revision")
+
+
+def _same(left, right, fields):
+    return all(k in left and k in right and type(left[k]) is type(right[k])
+               and left[k] == right[k] for k in fields)
+
+
+def _validate_original_transfer(transfer, policy):
+    validate_policy(policy)
+    if (type(transfer) is not dict or set(transfer) != _TRANSFER_FIELDS
+            or transfer["schema"] != TRANSFER_SCHEMA
+            or transfer["action"] != "deliver"
+            or not _uuid(transfer["request_id"])
+            or not _uuid(transfer["delivery_id"])
+            or not _same(transfer, policy, _TRANSFER_POLICY_FIELDS)):
+        _hold()
+
+
+def _sha256(value):
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def validate_original_ack_evidence(evidence):
+    """Validate a secret-free retained reference, NOT its protected provenance."""
+    if (type(evidence) is not dict or set(evidence) != {
+            "schema", "policy", "transfer", "transfer_sha256",
+            "binding", "authorization_id", "signed_delivery_sha256",
+            "signed_authorization_sha256", "verified_at"}
+            or evidence["schema"] != ORIGINAL_EVIDENCE_SCHEMA):
+        _hold()
+    original = validate_policy(evidence["policy"])
+    transfer = evidence["transfer"]
+    _validate_original_transfer(transfer, original)
+    binding = evidence["binding"]
+    if (type(binding) is not dict or set(binding) != set(_BINDING_FIELDS)
+            or not _same(binding, original, ("host_id","registry_id",
+                "installation_id","state_volume_id","consumer","purpose"))
+            or type(binding["host_fingerprint"]) is not str
+            or not _H64.fullmatch(binding["host_fingerprint"])
+            or type(binding["credential_id"]) is not str
+            or not binding["credential_id"]
+            or not _uuid(evidence["authorization_id"])
+            or type(evidence["verified_at"]) is not int
+            or evidence["verified_at"] < 1
+            or any(type(evidence[k]) is not str or not _H64.fullmatch(evidence[k])
+                   for k in ("transfer_sha256","signed_delivery_sha256",
+                             "signed_authorization_sha256"))
+            or evidence["transfer_sha256"] != _sha256(transfer)):
+        _hold()
+    return evidence
+
+
+def capture_original_ack_evidence(*, policy, transfer, verified_authorization,
+                                  verified_delivery, signed_authorization,
+                                  signed_delivery, verified_at):
+    """Call ONLY at original verified delivery under the protected owner lock.
+
+    The receiver must have authenticated both signed envelopes, current role,
+    original request and protected original process policy before calling.
+    Persist the reference before allowing any FD side effect; never reconstruct
+    it on recovery. The actual signed envelopes require separate protected
+    custody; only their commitments, not plaintext, belong in this ledger.
+    """
+    _validate_original_transfer(transfer, policy)
+    a, d = verified_authorization, verified_delivery
+    if (type(a) is not dict or type(d) is not dict
+            or type(signed_authorization) is not dict or type(signed_delivery) is not dict
+            or signed_authorization.get("authorization") != a
+            or signed_delivery.get("delivery") != d
+            or a.get("status") != "approved"
+            or not _same(a, policy, ("host_id","registry_id","installation_id",
+                       "state_volume_id","consumer","purpose","credential_revision"))
+            or type(a.get("revision")) is not int or a["revision"] != policy["authority_revision"]
+            or not _same(d, transfer, ("request_id","delivery_id","consumer",
+                                       "purpose","credential_revision"))
+            or not _same(d, a, ("authorization_id","credential_id"))
+            or type(d.get("authorization_revision")) is not int
+            or d["authorization_revision"] != a["revision"]
+            or not set(_BINDING_FIELDS) <= set(a)):
+        _hold()
+    result = {
+        "schema": ORIGINAL_EVIDENCE_SCHEMA,
+        "policy": dict(policy), "transfer": dict(transfer),
+        "transfer_sha256": _sha256(transfer),
+        "binding": {k:a[k] for k in _BINDING_FIELDS},
+        "authorization_id": a["authorization_id"],
+        "signed_delivery_sha256": _sha256(signed_delivery),
+        "signed_authorization_sha256": _sha256(signed_authorization),
+        "verified_at": verified_at,
+    }
+    return validate_original_ack_evidence(result)
+
+
+def _verify_historical_context(transfer, policy, kind, evidence, authorization, ledger):
+    # All three inputs must come from independent protected owner custody.
+    # This source predicate does not authenticate their provenance by shape.
+    evidence = validate_original_ack_evidence(evidence)
+    original = evidence["policy"]
+    _validate_original_transfer(transfer, original)
+    if (not _same(transfer, evidence["transfer"], _TRANSFER_FIELDS)
+            or _sha256(transfer) != evidence["transfer_sha256"]
+            or not _same(original, policy, _STABLE_FIELDS)
+            or type(authorization) is not dict or type(ledger) is not dict
+            or not _same(authorization, evidence["binding"], _BINDING_FIELDS)
+            or authorization.get("authorization_id") != evidence["authorization_id"]
+            or type(authorization.get("revision")) is not int
+            or authorization["revision"] != policy["authority_revision"]
+            or type(authorization.get("credential_revision")) is not int
+            or authorization["credential_revision"] != policy["credential_revision"]
+            or policy["authority_revision"] < original["authority_revision"]
+            or policy["credential_revision"] < original["credential_revision"]):
+        _hold()
+    canonical = ledger.get("canonical")
+    if (type(canonical) is not dict
+            or not _same(canonical, evidence["binding"], _BINDING_FIELDS)
+            or canonical.get("authorization_id") != evidence["authorization_id"]
+            or type(canonical.get("authorization_revision")) is not int
+            or canonical["authorization_revision"] != policy["authority_revision"]
+            or type(canonical.get("credential_revision")) is not int
+            or canonical["credential_revision"] != policy["credential_revision"]
+            or canonical.get("authorization_status") != authorization.get("status")
+            or type(canonical.get("requests")) is not list):
+        _hold()
+    if any(type(row) is not dict for row in canonical["requests"]):
+        _hold()
+    rows = [row for row in canonical["requests"]
+            if row.get("request_id") == transfer["request_id"]]
+    if (len(rows) != 1
+            or not _same(rows[0], transfer, ("delivery_id","credential_revision"))
+            or type(rows[0].get("authorization_revision")) is not int
+            or rows[0]["authorization_revision"] != original["authority_revision"]
+            or rows[0].get("status") not in ("delivered","installed")
+            or ledger.get("request_id") != transfer["request_id"]
+            or ledger.get("delivery_id") != transfer["delivery_id"]):
+        _hold()
+    if kind == "installed":
+        # Re-observation is not a new installation at the current revision.
+        if (authorization.get("status") != "approved"
+                or ledger.get("revoked") is not False
+                or ledger.get("phase") not in ("installing","installed")
+                or policy["credential_revision"] != original["credential_revision"]):
+            _hold()
+    elif (kind != "revoked" or authorization.get("status") != "revoked"
+            or ledger.get("revoked") is not True or ledger.get("phase") != "revoked"
+            or policy["authority_revision"] <= original["authority_revision"]):
+        _hold()
+
+
 def verify_native_signed_ack(ack, *, policy, transfer, expected_kind,
-                             fresh_nonce, minimum_sequence, attester_public_key):
+                             fresh_nonce, minimum_sequence, attester_public_key,
+                             original_evidence=None, current_authorization=None,
+                             owner_ledger=None):
     """Validate separately signed installed-byte or revocation observation.
 
     A signed acknowledgement is NOT authority to retry or move a secret FD.
     Native attester key/sequence must come from protected host-install state.
+    Changed context requires all three protected historical/current inputs.
+    The same-context compatibility path is a synthetic #58 predicate only.
+    Neither path establishes native custody or authorizes receipt promotion.
     """
     validate_policy(policy)
     if (type(ack) is not dict or set(ack) != _ACK_FIELDS
@@ -237,25 +398,21 @@ def verify_native_signed_ack(ack, *, policy, transfer, expected_kind,
             or type(attester_public_key) is not bytes
             or len(attester_public_key) != 32):
         _hold()
-    # Bind the signed observation to the protected policy, including the
-    # Host, registry and exact credential revision of the original delivery.
+    # The signed observation binds CURRENT protected policy, not old boot
+    # or authority. Historical credential continuity is checked separately.
     for key in ("host_id", "registry_id", "scope_id", "installation_id",
                 "state_volume_id", "boot_id", "invocation_id",
                 "credential_revision", "authority_revision", "app_source_sha256"):
         if type(ack[key]) is not type(policy[key]) or ack[key]!=policy[key]:
             _hold()
-    if (type(transfer) is not dict or set(transfer) != _TRANSFER_FIELDS or
-            transfer.get("schema") != TRANSFER_SCHEMA or
-            transfer.get("action") != "deliver" or
-            transfer.get("consumer") != CONSUMER or
-            transfer.get("purpose") != PURPOSE or
-            not _uuid(transfer["request_id"]) or
-            not _uuid(transfer["delivery_id"]) or
-            any(type(transfer[key]) is not type(policy[key]) or
-                transfer[key] != policy[key] for key in
-                ("host_id","registry_id","scope_id","installation_id",
-                 "state_volume_id","boot_id","invocation_id","credential_revision","authority_revision"))):
-        _hold()
+    if original_evidence is None and current_authorization is None and owner_ledger is None:
+        # Retain the exact #58 source regression behavior; never use this
+        # compatibility branch for native acknowledgement reconciliation.
+        _validate_original_transfer(transfer, policy)
+    else:
+        _verify_historical_context(transfer, policy, expected_kind,
+                                   original_evidence, current_authorization,
+                                   owner_ledger)
     for key in ("request_id", "delivery_id"):
         if ack[key]!=transfer[key]:
             _hold()
