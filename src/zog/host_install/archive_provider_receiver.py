@@ -411,7 +411,7 @@ class OfflineArchiveReceiver:
         finally:
             self._close(fd, lock, marker)
 
-    def begin_install_handoff(self, *, request, delivery):
+    def begin_install_handoff(self, *, request, delivery, signed_delivery=None):
         """Irrevocably fence the actual archive consumer call BEFORE invoking it.
 
         A restart in 'installing' may ONLY reconcile with independent installed
@@ -435,6 +435,20 @@ class OfflineArchiveReceiver:
                        if row["request_id"] == request["request_id"]]
             if len(matched) != 1 or matched[0]["status"] != "delivered":
                 _hold("canonical archive delivery not confirmed")
+            evidence = state.get("original_ack_evidence", {}).get(request["request_id"])
+            if evidence is not None:
+                # A historical-evidence operation must enter the one-time
+                # fence with the exact previously authenticated envelope.
+                # No secret or envelope is persisted in the ledger.
+                if (type(signed_delivery) is not dict
+                        or signed_delivery.get("delivery") != delivery
+                        or ipc._sha256(signed_delivery) != evidence["signed_delivery_sha256"]
+                        or not ipc._same(request, evidence["binding"], ipc._BINDING_FIELDS)
+                        or not ipc._same(request, evidence["transfer"], ("request_id","credential_revision"))
+                        or request.get("authorization_id") != evidence["authorization_id"]
+                        or type(request.get("authorization_revision")) is not int
+                        or request["authorization_revision"] != evidence["policy"]["authority_revision"]):
+                    _hold("original signed delivery differs from retained evidence")
             # This MUST commit before the first archive consumer side effect.
             state["phase"] = "installing"
             self._persist(fd, lock, marker, state)
