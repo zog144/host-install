@@ -76,3 +76,15 @@ UID970 key loading and signed loopback TLS. Native manager fencing, filesystem
 inspection and actual station records remain fixture boundaries. Offline
 systemd-analyze verifies unit graphs, not PID1 activation. This is not
 authorization to touch the selected Host.
+
+## Task #37 follow-up — effective installed launch binding
+
+The former retained `beacon-attest-installed --retained` validates selected consumer bytes, not actual service execution. Its report now explicitly has effective_launch_verified=false; do not accept it alone. The retained profile (both backends, not the historical profile) now uses the selected executable directory's python3 with explicit -I -B and the three absolute console scripts. This is a new unit selection, so previous graph/installed acceptance must be rerun.
+
+Before any activation, independently approve the protected full runtime (including interpreter, standard library, native/transitive dependencies, startup .pth files and bytecode policy), selected exact wheel artifacts and installed RECORD hashes. Install separate wheels noneditable with --no-compile, no unrecorded files. Then use the exact selected Python invocation:
+```
+/usr/bin/python3 -I -B -m zog.host_install.retained_launch_attestation --policy /protected/approved-policy.json --policy-sha256 <independently-approved-sha256>
+```
+The policy is root-protected, independently selected rather than derived as approval from current bytes: python (exact lexical path), python_sha256 (resolved binary), python_prefix, sys_path (exact isolated search path), executable_directory, records (host-install, host-discover, host-identify SHA256 of installed RECORD), launchers (three named script SHA256), units (all five exact generated unit SHA256s). No aggregate distribution shortcut. The verifier checks the actual import origins, exact known console wrapper and shebang, unique wheel ownership, entry point metadata, RECORD members/size/hash and no unrecorded companion package members; verifies loaded fragment, exact command argv, user/group, environment and no unreviewed drop-ins or loader environment, re-reads units. It refuses unknown launchers and overrides rather than attempting general systemd syntax interpretation. The attestor itself is not a trust anchor for the already-running interpreter; approve its bytes and full runtime before running it.
+
+Host-discover Regular: rerun joint exact-head test with real noneditable wheels and actual scripts from a protected isolated installation, not renamed/copied test wrappers. Add positive full gate fixture with exact policy (test-only) and effective systemd properties, plus actual mismatched launcher/interpreter/import/companion-wheel cases. Existing disposable graph and source regressions remain; actual systemd 252/STATE/UID and effective execution context still require Work. Verify service-visible paths/mounts, effective manager environment and real process identity/interpreter/imports; no service activation until review of exact revised composition and #35 selected target. This is a strict source candidate, not a native attestation.
