@@ -295,3 +295,122 @@ def test_marker_replacement_during_claim_prevents_receipt(tmp_path, monkeypatch)
         receiver.claim(**args)
     assert changed
     assert not (path / "archive-provider-ledger.json").exists()
+
+
+@pytest.mark.parametrize("case", ["restart", "revocation", "approval-advance"])
+def test_historical_ack_with_current_signed_authority(tmp_path, case):
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    from zog.host_install import archive_provider_protected_ipc as ipc
+    path, receiver, args, auth, authority, req = fixtures(tmp_path)
+    receiver.claim(**args)
+    scope = ac.provider_scope(args["scope"])
+    policy = {
+        "schema":ipc.POLICY_SCHEMA,
+        **{k:scope[k] for k in ("host_id","registry_id","scope_id",
+             "installation_id","state_volume_id","consumer","purpose",
+             "credential_revision")},
+        "authority_revision":auth["revision"], "app_uid":os.getuid(),
+        "app_gid":os.getgid(), "app_pid":os.getpid(),
+        "app_source_sha256":"sha256:"+"c"*64,
+        "boot_id":str(uuid.uuid4()), "invocation_id":str(uuid.uuid4()),
+    }
+    delivery = {
+        "schema":cd.DELIVERY_SCHEMA, "request_id":req["request_id"],
+        "delivery_id":str(uuid.uuid4()), "authorization_id":auth["authorization_id"],
+        "authorization_revision":auth["revision"], "credential_id":auth["credential_id"],
+        "credential_revision":auth["credential_revision"], "consumer":ipc.CONSUMER,
+        "purpose":ipc.PURPOSE, "issued_at":args["now"]-1,
+        "expires_at":args["now"]+60, "secret_format":"base64",
+        "secret":"dGVzdC1zZWNyZXQ=",
+    }
+    transfer = {
+        "schema":ipc.TRANSFER_SCHEMA, "action":"deliver",
+        **{k:policy[k] for k in ipc._TRANSFER_POLICY_FIELDS},
+        "request_id":req["request_id"], "delivery_id":delivery["delivery_id"],
+    }
+    signed = cd.sign_delivery(delivery, authority)
+    dargs = {k:args[k] for k in ("scope","expected_scope","signed_authorization",
+                                "authority_public_key","expected_issuer","now")}
+    receiver.verify_and_record_delivery(**dargs,request=req,signed_delivery=signed,
+        original_policy=policy,original_transfer=transfer)
+    stored = path/"archive-provider-ledger.json"
+    initial = json.loads(stored.read_text())["original_ack_evidence"][req["request_id"]]
+    assert initial["transfer"] == transfer
+    assert initial["verified_at"] == args["now"]
+    assert initial["signed_delivery_sha256"] == hashlib.sha256(ipc._canonical(signed)).hexdigest()
+    assert initial["signed_authorization_sha256"] == hashlib.sha256(ipc._canonical(args["signed_authorization"])).hexdigest()
+    assert delivery["secret"] not in stored.read_text()
+    receiver.begin_install_handoff(request=req,delivery=delivery)
+    # Simulate restart after the original signed delivery has expired.
+    receiver = OfflineArchiveReceiver(path, enabled=True)
+    current = dict(policy,boot_id=str(uuid.uuid4()),invocation_id=str(uuid.uuid4()))
+    newer = dict(auth)
+    oargs = {k:dargs[k] for k in ("scope","expected_scope","authority_public_key",
+                                 "expected_issuer")}
+    oargs["now"] = args["now"] + 120
+    kind = "installed"
+    if case != "restart":
+        newer["revision"] += 1
+        current["authority_revision"] += 1
+    if case == "revocation":
+        kind = "revoked"
+        newer.update(status="revoked",revoked_at=oargs["now"])
+    oargs["signed_authorization"] = cd.sign_authorization(newer,authority)
+    if case == "revocation":
+        receiver.hold_revoked(**oargs)
+    elif case == "approval-advance":
+        assert receiver.refresh_observation_authority(**oargs,policy=current)["native_accepted"] is False
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(serialization.Encoding.Raw,serialization.PublicFormat.Raw)
+    nonce = str(uuid.uuid4())
+    def sign(**changes):
+        body = {"schema":ipc.ACK_SCHEMA,"kind":kind,
+                **{k:current[k] for k in ("host_id","registry_id","scope_id",
+                    "installation_id","state_volume_id","boot_id","invocation_id",
+                    "credential_revision","authority_revision","app_source_sha256")},
+                "request_id":transfer["request_id"],"delivery_id":transfer["delivery_id"],
+                "sequence":3,"fresh_nonce":nonce,
+                "witness":{"status":kind,"installed_bytes_verified":kind=="installed"}}
+        body.update(changes)
+        return {**body,"signature_ed25519":base64.b64encode(
+            key.sign(ipc.ACK_DOMAIN+ipc._canonical(body))).decode("ascii")}
+    opts = dict(**oargs,policy=current,expected_kind=kind,fresh_nonce=nonce,
+                minimum_sequence=3,attester_public_key=public)
+    before = stored.read_bytes()
+    assert receiver.verify_ack_observation(ack=sign(),**opts)=={
+        "status":"verified-"+kind+"-observation-no-redelivery","sequence":3}
+    assert stored.read_bytes() == before
+    state = json.loads(before)
+    assert state["original_ack_evidence"][req["request_id"]] == initial
+    assert state["phase"] == ("revoked" if case=="revocation" else "installing")
+    assert state["receipt_id"] is None
+    assert state["canonical"]["requests"][0]["authorization_revision"] == auth["revision"]
+    for changes in ({"host_id":str(uuid.uuid4())},{"registry_id":"foreign"},
+                    {"credential_revision":current["credential_revision"]+1},
+                    {"boot_id":policy["boot_id"]},{"invocation_id":policy["invocation_id"]},
+                    {"delivery_id":str(uuid.uuid4())},{"sequence":2}):
+        with pytest.raises(ipc.ArchiveIpcHold):
+            receiver.verify_ack_observation(ack=sign(**changes),**opts)
+    with pytest.raises((ReceiverHold,ValueError)):
+        receiver.verify_ack_observation(ack=sign(),**{
+            **opts,"signed_authorization":cd.sign_authorization(newer,Ed25519PrivateKey.generate())})
+    # A current-policy reconstruction cannot replace the original transfer.
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.verify_native_signed_ack(sign(),policy=current,
+            transfer={**transfer,"boot_id":current["boot_id"],
+                      "invocation_id":current["invocation_id"],
+                      "authority_revision":current["authority_revision"]},
+            expected_kind=kind,fresh_nonce=nonce,minimum_sequence=3,
+            attester_public_key=public,original_evidence=initial,
+            current_authorization=newer,owner_ledger=state)
+    with pytest.raises((ReceiverHold,ValueError)):
+        receiver.begin_install_handoff(request=req,delivery=delivery)
+    assert stored.read_bytes() == before
+
+
+def test_historical_ack_requires_all_protected_inputs():
+    from zog.host_install import archive_provider_protected_ipc as ipc
+    with pytest.raises(ipc.ArchiveIpcHold):
+        ipc.validate_original_ack_evidence(None)
