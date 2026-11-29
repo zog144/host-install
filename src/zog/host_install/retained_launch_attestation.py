@@ -10,7 +10,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 import sys
@@ -59,7 +58,15 @@ def verify_launcher(path, python, module, approved_sha):
         "    sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?$', '', sys.argv[0])\n"
         "    sys.exit(main())\n"
     ).encode()
-    check(raw == expected, "launcher interpreter or entry point differs")
+    modern = (
+        "#!" + str(python) + "\n"
+        "import sys\nfrom " + module + " import main\n"
+        "if __name__ == '__main__':\n"
+        "    if sys.argv[0].endswith('.exe'):\n"
+        "        sys.argv[0] = sys.argv[0][:-4]\n"
+        "    sys.exit(main())\n"
+    ).encode()
+    check(raw in (expected, modern), "launcher interpreter or entry point differs")
     return digest(raw)
 
 
@@ -133,6 +140,16 @@ def verify(policy, *, show_unit=show):
     check(digest(protected_file(python.resolve(strict=True))) == policy["python_sha256"],
           "interpreter bytes differ")
     profile._protected_ancestry(python.parent, Path("/"))
+    check(python.lstat().st_uid == 0, "interpreter path not root-owned")
+    check(list(sys.path) == policy["sys_path"], "actual import search path differs from independent selection")
+    check(str(Path(sys.prefix)) == policy["python_prefix"], "interpreter prefix differs")
+    for entry in sys.path:
+        p = Path(entry)
+        check(p.is_absolute(), "relative import search path")
+        if p.exists():
+            profile._protected_ancestry(p, Path("/"))
+        else:
+            profile._protected_ancestry(p.parent, Path("/"))
     check(set(policy["records"]) == COMPANIONS, "exact three companion RECORD approvals required")
     check(set(policy["units"]) == set(SERVICES) | set(SOCKETS), "complete selected unit approval required")
     check(set(policy["launchers"]) == {v[0] for v in SERVICES.values()}, "complete launcher approval required")
@@ -150,6 +167,13 @@ def verify(policy, *, show_unit=show):
     for _, members in installed.values():
         check(not all_paths.intersection(members), "overlapping wheel ownership")
         all_paths.update(members)
+    for name in COMPANIONS:
+        d, members = installed[name]
+        package = Path(d.locate_file("zog/" + name.replace("-", "_")))
+        for file in package.rglob("*"):
+            check(not file.is_symlink(), "redirected companion package member")
+            if file.is_file():
+                check(file in members, "unrecorded companion package member")
     # Compare the actual import origins, not merely distribution-relative paths.
     for module, info in consumer["modules"].items():
         spec = importlib.util.find_spec(module)
@@ -180,6 +204,11 @@ def verify(policy, *, show_unit=show):
         argv = [str(python), "-I", "-B", str(path), *args]
         verify_effective(name, show_unit(name), argv, policy["units"][name], user)
         results[name] = {"argv":argv,"launcher_sha256":launcher_sha,"module_origin":spec.origin}
+    for name in SOCKETS:
+        verify_effective(name, show_unit(name), None, policy["units"][name], None)
+    # Re-read manager state after import/record verification, refusing drift.
+    for name, (launcher, distribution, module, args, user) in SERVICES.items():
+        verify_effective(name, show_unit(name), results[name]["argv"], policy["units"][name], user)
     for name in SOCKETS:
         verify_effective(name, show_unit(name), None, policy["units"][name], None)
     return {"schema":"zog-retained-service-launch-attestation-v1",
