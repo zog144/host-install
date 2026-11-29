@@ -9,14 +9,12 @@ import base64
 import csv
 import hashlib
 import io
-import posixpath
 import zipfile
 from email.parser import BytesParser
-from pathlib import PurePosixPath
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from .resident_b_evidence_handoff import (HandoffDenied, reject, exact, sha,
-    ident, device, canonical, OLD_REJECTED, inspect_protected_host_generation_context)
+    ident, device, canonical, OLD_REJECTED)
 from .resident_b_two_wheel_pins import PRODUCER, CONTROLLERS
 
 SCHEMA = "zog-host-install-resident-b-two-wheel-handoff-v2"
@@ -201,9 +199,10 @@ def _runtime(value, files, *, host):
          and value["isolated"] is True,"wrong selected interpreter/ABI")
     need(resolved in files and files[resolved]["mode"]==0o755,"missing executable interpreter bytes")
     paths=value["sys_path"]
+    allowed={"/usr/lib/python"+abi,"/usr/lib/python"+abi+"/lib-dynload",
+             "/"+prefix.rstrip("/"),"/usr/lib/python"+abi.replace(".","")+".zip"}
     need(type(paths) is list and len(paths)==len(set(paths)) and "/"+prefix.rstrip("/") in paths
-         and all(type(p) is str and p.startswith("/usr/lib/python"+abi) and
-                 ".." not in p.split("/") and opposite not in p for p in paths),"foreign import search path")
+         and set(paths)<=allowed,"foreign import search path")
     imports=value["imports"]
     required=({"zog.host_install","zog.host_identify","zog.host_discover","cryptography"} if host else
               {"zog.box_control.cli","zog.root_control.daemon","zog.image_build","dbus_next","_ssl","_sqlite3","_hashlib"})
@@ -260,17 +259,17 @@ def _runtime(value, files, *, host):
             needed=graph[imports[extname]]["needed"]
             need(all(any(n.startswith(s) for n in needed) for s in sonames),"missing selected native extension libraries")
 
-def verify(handoff, pins, *, wheel_archives, installed_records):
+def verify(handoff, pins, *, wheel_archives, installed_records, package_receipts, canonical_package_receipts):
     """Return source reconciliation only; signed reports are not live measurement."""
     try:
-        return _verify(handoff,pins,wheel_archives,installed_records)
+        return _verify(handoff,pins,wheel_archives,installed_records,package_receipts,canonical_package_receipts)
     except HandoffDenied:
         raise
     except (KeyError,TypeError,ValueError,AttributeError,UnicodeError,zipfile.BadZipFile,
             csv.Error,OverflowError) as exc:
         raise HandoffDenied("malformed or incomplete Resident B successor evidence") from exc
 
-def _verify(handoff,pins,archives,records):
+def _verify(handoff,pins,archives,records,package_receipts,canonical_package_receipts):
     exact(handoff,("schema","authority",*ROLES),"successor handoff")
     need(handoff["schema"]==SCHEMA and handoff["authority"]==AUTHORITY
          and all(v is False for v in handoff["authority"].values()),"not source-only successor")
@@ -290,7 +289,8 @@ def _verify(handoff,pins,archives,records):
          and ctx["state_filesystem_uuid"]!=ctx["applications_filesystem_uuid"],"foreign or aliased storage")
     predecessor=sha(pins["corrected_predecessor"])
     need(predecessor not in (OLD_REJECTED,PREVIOUS,ctx["generation_id"]),"unaccepted historical predecessor")
-    sha(pins["compiler_receipt_sha256"])
+    need(pins["compiler_receipt_sha256"]=="a205c07bde4e6cf61e48061affd9a0b40c3a101e18dff67a9871995a3a2afafc",
+         "wrong original compiler receipt")
     for k in ("compiler_project_id","compiler_operation_id"): ident(pins[k])
     exact(pins["keys"],ROLES,"independent signer keys")
     keys=[bytes.fromhex(pins["keys"][r]) for r in ROLES]
@@ -318,6 +318,28 @@ def _verify(handoff,pins,archives,records):
     exact(receipt["stage_receipts"],sel["stage_graph"],"package stage receipts")
     for h in receipt["stage_receipts"].values(): sha(h)
     need(len(set(receipt["stage_receipts"].values()))==29,"duplicate package receipt")
+    exact(package_receipts,sel["stage_graph"],"signed stage observations")
+    exact(canonical_package_receipts,sel["stage_graph"],"original package receipt bytes")
+    original_hashes=set()
+    for stage,envelope in package_receipts.items():
+        need(commitment(envelope)==receipt["stage_receipts"][stage],"stage receipt commitment differs")
+        row=signed(envelope,pins["keys"]["installed"],"package")
+        exact(row,("context","producer","stage","canonical_receipt_sha256","output_manifest_sha256",
+                   "dependencies","wheel_sha256","status"),"signed package observation")
+        raw=canonical_package_receipts[stage]
+        need(type(raw) is bytes and raw and digest(raw)==sha(row["canonical_receipt_sha256"])
+             and row["canonical_receipt_sha256"] not in original_hashes,
+             "missing, foreign or duplicate original package receipt")
+        original_hashes.add(row["canonical_receipt_sha256"])
+        sha(row["output_manifest_sha256"])
+        expected_edges={kind:{dep:receipt["stage_receipts"][dep] for dep in edges}
+                        for kind,edges in sel["stage_graph"][stage].items()}
+        wheel_names=[n for n,s in STAGES.items() if s==stage]
+        expected_wheel=receipt["wheel_archives"][wheel_names[0]] if wheel_names else None
+        need(row["context"]==ctx and row["producer"]==PRODUCER and row["stage"]==stage
+             and row["dependencies"]==expected_edges and row["wheel_sha256"]==expected_wheel
+             and row["status"]=="observed-package-receipt-no-activation",
+             "foreign, stale or incomplete stage dependency receipt")
     installed=claims["installed"]
     exact(installed,("context","producer_observation","files","wheels","controller_runtime","host_runtime",
                      "stage_receipts","status"),"installed observation")
@@ -327,8 +349,7 @@ def _verify(handoff,pins,archives,records):
     need(type(files) is dict and files,"missing native inventory")
     for path,row in files.items():
         safe(path)
-        need(path.startswith("usr/") and not path.endswith(".pyc") and "__pycache__" not in path.split("/"),
-             "foreign installed path or bytecode")
+        need(path.startswith("usr/"),"foreign installed path")
         exact(row,("sha256","size","mode","uid","gid"),"installed byte inventory")
         sha(row["sha256"])
         need(type(row["size"]) is int and row["size"]>=0 and type(row["mode"]) is int
@@ -348,7 +369,8 @@ def _verify(handoff,pins,archives,records):
     for p in files:
         if p.startswith(PREFIX):
             rel=p[len(PREFIX):]
-            need(not rel.startswith("zog-") and rel not in ("zog/__init__.py","zog.py"),"aggregate/namespace shadow")
+            need(not rel.startswith("zog-") and rel not in ("zog/__init__.py","zog.py")
+                 and not rel.startswith("zog/__pycache__/"),"aggregate/namespace shadow")
             if any(rel.startswith(MODULES[n]+"/") or rel.startswith(n.replace("-","_")+"-") for n in VERSIONS):
                 need(p in ownership,"unrecorded wheel member in installed inventory")
     obs=installed["producer_observation"]
@@ -369,6 +391,11 @@ def _verify(handoff,pins,archives,records):
                  "entrypoint":ENTRIES[n]},"component observation mismatch")
     _runtime(installed["controller_runtime"],files,host=False)
     _runtime(installed["host_runtime"],files,host=True)
+    for module in ("zog.box_control.cli","zog.root_control.daemon","zog.image_build","dbus_next"):
+        name={"zog.box_control.cli":"box-control","zog.root_control.daemon":"root-control",
+              "zog.image_build":"image-build","dbus_next":"dbus-next"}[module]
+        need(ownership.get(installed["controller_runtime"]["imports"][module])==name,
+             "effective import not owned by selected wheel")
     mount=claims["mount"]
     exact(mount,("context","root_read_only","state_mount_verified","applications_mount_verified",
                  "state_mode","state_uid","state_gid","private_state_mode","root_control_unit_sha256",
