@@ -16,6 +16,7 @@ import uuid
 
 from zog.host_identify import archive_credentials as archive
 from zog.host_identify import credential_delivery as cd
+from . import archive_provider_protected_ipc as ipc
 
 CONSUMER = "archive-mirror"
 PURPOSE = "archive-mirror-upstream-fetch"
@@ -105,9 +106,10 @@ def _load(fd):
     value = _read(fd, "archive-provider-ledger.json")
     if value is None:
         return None
-    if type(value) is not dict or set(value) != {
-            "schema", "canonical", "nonces", "phase", "request_id",
-            "delivery_id", "receipt_id", "revoked"} or value["schema"] != SCHEMA:
+    fields = {"schema", "canonical", "nonces", "phase", "request_id",
+              "delivery_id", "receipt_id", "revoked"}
+    if (type(value) is not dict or set(value) not in (fields, fields | {"original_ack_evidence"})
+            or value["schema"] != SCHEMA):
         _hold("invalid receiver ledger")
     cd.validate_ledger(value["canonical"])
     if (type(value["nonces"]) is not list or
@@ -126,6 +128,20 @@ def _load(fd):
                 _hold("invalid identity")
     if value["revoked"] != (value["phase"] == "revoked"):
         _hold("inconsistent revocation")
+    history = value.get("original_ack_evidence", {})
+    if type(history) is not dict or len(history) > cd.MAX_REQUESTS:
+        _hold("invalid original ACK history")
+    for request_id, evidence in history.items():
+        ipc.validate_original_ack_evidence(evidence)
+        transfer = evidence["transfer"]
+        rows = [r for r in value["canonical"]["requests"] if r["request_id"] == request_id]
+        if (request_id != transfer["request_id"] or len(rows) != 1
+                or rows[0]["delivery_id"] != transfer["delivery_id"]
+                or rows[0]["credential_revision"] != transfer["credential_revision"]
+                or rows[0]["authorization_revision"] != transfer["authority_revision"]
+                or evidence["authorization_id"] != value["canonical"]["authorization_id"]
+                or cd.binding(value["canonical"]) != evidence["binding"]):
+            _hold("original ACK history disagrees with canonical owner ledger")
     return value
 
 
@@ -256,7 +272,8 @@ class OfflineArchiveReceiver:
     def verify_and_record_delivery(self, *, scope, expected_scope,
                                    signed_authorization, authority_public_key,
                                    expected_issuer, request,
-                                   signed_delivery, now):
+                                   signed_delivery, now,
+                                   original_policy=None, original_transfer=None):
         """Record a verified one-time delivery, never decode or install secret."""
         self._match(scope, expected_scope)
         auth = self._authority(scope, signed_authorization,
@@ -274,11 +291,110 @@ class OfflineArchiveReceiver:
                 _hold("request identity mismatch")
             canonical = cd.advance_authorization(state["canonical"], auth)
             canonical = cd.record_delivery(canonical, delivered)
+            if original_policy is not None or original_transfer is not None:
+                # The selected original process policy is supplied by the
+                # trusted source-test owner, not by the wire sender. A native
+                # caller must independently authenticate it before this call.
+                if (type(original_policy) is not dict
+                        or original_policy.get("scope_id") != archive.provider_scope(scope)["scope_id"]):
+                    _hold("original ACK scope differs")
+                evidence = ipc.capture_original_ack_evidence(
+                    policy=original_policy, transfer=original_transfer,
+                    verified_authorization=auth, verified_delivery=delivered,
+                    signed_authorization=signed_authorization,
+                    signed_delivery=signed_delivery, verified_at=now)
+                history = state.setdefault("original_ack_evidence", {})
+                if request["request_id"] in history:
+                    _hold("original ACK evidence already retained")
+                history[request["request_id"]] = evidence
             state["canonical"] = canonical
             state["phase"] = "delivered"
             state["delivery_id"] = delivered["delivery_id"]
             self._persist(fd, lock, marker, state)
             return {"status": "delivered", "delivery_id": delivered["delivery_id"]}
+        finally:
+            self._close(fd, lock, marker)
+
+    def _observation_authority(self, state, *, scope, expected_scope,
+                               signed_authorization, authority_public_key,
+                               expected_issuer, now, policy):
+        self._match(scope, expected_scope)
+        selected = archive.provider_scope(scope)
+        ipc.validate_policy(policy)
+        if (policy["scope_id"] != selected["scope_id"]
+                or not ipc._same(policy, selected, ("host_id","registry_id",
+                    "installation_id","state_volume_id","credential_revision"))):
+            _hold("current observation policy differs from selected scope")
+        auth = archive.verify_provider_authorization(
+            signed_authorization, authority_public_key,
+            expected_issuer=expected_issuer, scope=scope, now=now)
+        if (state is None or state["request_id"] is None
+                or auth["revision"] != policy["authority_revision"]):
+            _hold("missing selected current observation authority")
+        history = state.get("original_ack_evidence", {})
+        evidence = history.get(state["request_id"])
+        if evidence is None:
+            _hold("no original ACK evidence; never reconstruct from current policy")
+        return auth, evidence
+
+    def refresh_observation_authority(self, *, scope, expected_scope,
+                                      signed_authorization, authority_public_key,
+                                      expected_issuer, now, policy):
+        """Source-only: persist a newer SAME-credential approval, no delivery.
+
+        Revocation must instead use hold_revoked before app tombstone. No
+        authority for an installation/receipt or resurrection is returned.
+        """
+        fd, lock, marker = self._open()
+        try:
+            state = _load(fd)
+            auth, evidence = self._observation_authority(
+                state, scope=scope, expected_scope=expected_scope,
+                signed_authorization=signed_authorization,
+                authority_public_key=authority_public_key,
+                expected_issuer=expected_issuer, now=now, policy=policy)
+            if (auth["status"] != "approved" or state["revoked"]
+                    or state["phase"] not in ("installing", "installed")
+                    or auth["credential_revision"] != evidence["policy"]["credential_revision"]
+                    or not ipc._same(evidence["policy"], policy, ipc._STABLE_FIELDS)):
+                _hold("not a same-credential observation approval")
+            candidate = cd.advance_authorization(state["canonical"], auth)
+            if candidate != state["canonical"]:
+                state["canonical"] = candidate
+                self._persist(fd, lock, marker, state)
+            self._guard(fd, lock, marker)
+            return {"status":"observation-authority-current-no-redelivery",
+                    "native_accepted":False}
+        finally:
+            self._close(fd, lock, marker)
+
+    def verify_ack_observation(self, *, scope, expected_scope, signed_authorization,
+                               authority_public_key, expected_issuer, now,
+                               policy, ack, expected_kind, fresh_nonce,
+                               minimum_sequence, attester_public_key):
+        """Source-only, locked observation; never commits receipt or sends FD.
+
+        Native caller must separately prove current process policy, protected
+        signer pin/challenge/high-water and held application lock; this method
+        does not establish native custody or promote the observed installation.
+        """
+        fd, lock, marker = self._open()
+        try:
+            state = _load(fd)
+            auth, evidence = self._observation_authority(
+                state, scope=scope, expected_scope=expected_scope,
+                signed_authorization=signed_authorization,
+                authority_public_key=authority_public_key,
+                expected_issuer=expected_issuer, now=now, policy=policy)
+            result = ipc.verify_native_signed_ack(
+                ack, policy=policy, transfer=evidence["transfer"],
+                expected_kind=expected_kind, fresh_nonce=fresh_nonce,
+                minimum_sequence=minimum_sequence,
+                attester_public_key=attester_public_key,
+                original_evidence=evidence, current_authorization=auth,
+                owner_ledger=state)
+            self._guard(fd, lock, marker)
+            return result
         finally:
             self._close(fd, lock, marker)
 
