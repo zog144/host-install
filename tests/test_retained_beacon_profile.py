@@ -34,7 +34,7 @@ def test_retained_profile_graph(tmp_path,backend):
         assert b"beacon-prepare" not in data and b"retained-migration" not in data
         assert (b"state.mount" in data)==(backend=="volume")
     beacon=(units/"host-discover-beacon.service").read_text()
-    assert "ExecStart=/usr/bin/host-discover --managed-approved-beacon\n" in beacon
+    assert "ExecStart=/usr/bin/python3 -I -B /usr/bin/host-discover --managed-approved-beacon\n" in beacon
     assert "Requires=host-install-admission.service host-discover-supervisor.service" in beacon
     for prefix in ("host-install-admission","host-discover-supervisor"):
         socket=(units/(prefix+".socket")).read_text()
@@ -53,7 +53,7 @@ def test_retained_profile_graph(tmp_path,backend):
         "multi-user.target":"Requires=basic.target\nAfter=basic.target\nWants=host-discover-beacon.service\n",
         "shutdown.target":"","local-fs.target":"","local-fs-pre.target":"","network-online.target":""}
     for name,body in targets.items():(units/name).write_text("[Unit]\nDefaultDependencies=no\n"+body)
-    for name in ("host-install","host-discover","host-discover-supervisor"):
+    for name in ("host-install","host-discover","host-discover-supervisor","python3"):
         exe=out/"usr/bin"/name;exe.parent.mkdir(parents=True,exist_ok=True)
         exe.write_text("#!/bin/sh\nexit 0\n");exe.chmod(0o755)
     (out/"etc/passwd").write_text("root:x:0:0::/root:/bin/sh\nhost-discover:x:970:970::/state/host-discover:/usr/sbin/nologin\n")
@@ -67,3 +67,54 @@ def test_retained_installed_candidate_attestation():
     assert result["consumer_commit"]==profile.RETAINED_CONSUMER_COMMIT
     assert set(result["modules"])==set(profile.RETAINED_MODULE_BLOBS)
     assert not result["station_approval_authorized"]
+    assert not result["effective_launch_verified"]
+    assert result["additional_retained_launch_attestation_required"]
+
+
+def test_retained_launch_rejects_mismatched_launcher(tmp_path, monkeypatch):
+    from zog.host_install import retained_launch_attestation as launch
+    script=tmp_path/"host-discover"
+    python=Path("/usr/bin/python3")
+    module="zog.host_discover.daemon"
+    good=(
+        "#!/usr/bin/python3\n"
+        "# -*- coding: utf-8 -*-\n"
+        "import re\nimport sys\nfrom zog.host_discover.daemon import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?$', '', sys.argv[0])\n"
+        "    sys.exit(main())\n"
+    ).encode()
+    # Temporary path only: protected ancestry is covered by existing tests;
+    # this exercises the actual byte/command gate even if the new bytes are
+    # self-consistent with the supplied digest.
+    monkeypatch.setattr(launch,"protected_file",lambda path: Path(path).read_bytes())
+    script.write_bytes(good);script.chmod(0o755)
+    assert launch.verify_launcher(script,python,module,hashlib.sha256(good).hexdigest())
+    for bad in (good.replace(b"/usr/bin/python3",b"/opt/other/bin/python3"),
+                good.replace(b"zog.host_discover.daemon",b"zog.host_discover.supervisor")):
+        script.write_bytes(bad)
+        with pytest.raises(StateError):
+            launch.verify_launcher(script,python,module,hashlib.sha256(bad).hexdigest())
+
+
+def test_retained_effective_command_and_environment(tmp_path, monkeypatch):
+    from zog.host_install import retained_launch_attestation as launch
+    name="host-discover-beacon.service"
+    fragment=tmp_path/name
+    fragment.write_text("approved unit")
+    monkeypatch.setattr(launch,"protected_file",lambda path: Path(path).read_bytes())
+    argv=["/usr/bin/python3","-I","-B","/usr/bin/host-discover","--managed-approved-beacon"]
+    props={"LoadState":"loaded","NeedDaemonReload":"no","DropInPaths":"",
+           "FragmentPath":str(fragment),"User":"host-discover","Group":"host-discover",
+           "Environment":"","EnvironmentFiles":"","PassEnvironment":"",
+           "WorkingDirectory":"/",
+           "ExecStart":"{ path="+argv[0]+" ; argv[]="+" ".join(argv)+" ; ignore_errors=no ; }"}
+    sha=hashlib.sha256(fragment.read_bytes()).hexdigest()
+    launch.verify_effective(name,props,argv,sha,"host-discover")
+    for change in ({"ExecStart":props["ExecStart"].replace("/usr/bin/host-discover","/opt/other/host-discover")},
+                   {"DropInPaths":"/etc/systemd/system/override.conf"},
+                   {"Environment":"PYTHONPATH=/foreign"},
+                   {"NeedDaemonReload":"yes"},
+                   {"RootDirectory":"/foreign"}):
+        with pytest.raises(StateError):
+            launch.verify_effective(name,{**props,**change},argv,sha,"host-discover")
