@@ -1,0 +1,383 @@
+"""Resident B two-wheel successor: signed evidence reader, never an installer.
+
+Caller supplies protected independent pins and exact archive/RECORD bytes.
+Native measurement, signer custody, device inspection and authorization are
+external gates. This module does not mount, execute, install, or grant authority.
+"""
+from __future__ import annotations
+import base64
+import csv
+import hashlib
+import io
+import posixpath
+import zipfile
+from email.parser import BytesParser
+from pathlib import PurePosixPath
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
+from .resident_b_evidence_handoff import (HandoffDenied, reject, exact, sha,
+    ident, device, canonical, OLD_REJECTED, inspect_protected_host_generation_context)
+from .resident_b_two_wheel_pins import PRODUCER, CONTROLLERS
+
+SCHEMA = "zog-host-install-resident-b-two-wheel-handoff-v2"
+PREFIX = "usr/lib/python3.12/site-packages/"
+HOST_PREFIX = "usr/lib/python3.15/site-packages/"
+GRAPH = "65a6101ed5079a6f23490deccd45f9104d58ae2709ddf4e507d9fbccd3c71ecc"
+PREVIOUS = "273de2a04a8a0b8d4db3005bca078639f3c2fdcd6f9e24a9619d2b0ca6947aab"
+VERSIONS = {"box-control":"0.1.0","root-control":"0.1.0",
+            "image-build":"0.2.0.dev5","dbus-next":"0.2.3"}
+MODULES = {"box-control":"zog/box_control","root-control":"zog/root_control",
+           "image-build":"zog/image_build","dbus-next":"dbus_next"}
+ENTRIES = {"box-control":"zog.box_control.cli:main",
+           "root-control":"zog.root_control.daemon:main"}
+DEPS = {"box-control":["dbus-next==0.2.3","image-build==0.2.0.dev5"],
+        "root-control":["box-control==0.1.0","dbus-next==0.2.3","image-build==0.2.0.dev5"],
+        "image-build":[],"dbus-next":[]}
+STAGES = {"box-control":"box-control-final","root-control":"root-control-final",
+          "image-build":"resident312-image-build-final","dbus-next":"resident312-dbus-next-final"}
+ROLES = ("selection","installed","mount","installer")
+CONTEXT = ("host_id","installation_id","operation_id","state_volume_id","selected_slot",
+           "generation_id","source_receipt_sha256","rootfs_manifest_sha256","root_partuuid",
+           "root_devid","state_partuuid","state_filesystem_uuid","state_devid",
+           "applications_partuuid","applications_devid","applications_filesystem_uuid")
+AUTHORITY = {"generation_accepted":False,"installation_accepted":False,
+             "boot_authorized":False,"service_activation_allowed":False,
+             "rollback_authorized":False,"worker_submission_allowed":False}
+OBS = "zog-resident-b-two-component-installed-observation-v1"
+UNIT = "usr/lib/systemd/system/zog-root-control.service"
+REJECTED_WHEELS = {
+    "392dd9347b9542a71dc5bf52307fca2c031d44e0c0ed36707182bcb78b0d444c",
+    "6998879a6b59d01b21f4495539807df326da335ff1a73db065a962b83df8f78d"}
+def need(condition, message):
+    if not condition: reject(message)
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+def commitment(value):
+    return digest(canonical(value))
+
+def safe(path):
+    need(type(path) is str and path and not path.startswith("/") and "\\" not in path
+         and all(p not in ("",".","..") for p in path.split("/")), "unsafe relative path")
+    return path
+
+def signed(envelope, key, role):
+    exact(envelope,("schema","claim","signature"),role)
+    schema=SCHEMA+"-"+role
+    need(envelope["schema"]==schema,"foreign or historical receipt schema")
+    try:
+        signature=base64.b64decode(envelope["signature"],validate=True)
+        need(len(signature)==64 and base64.b64encode(signature).decode()==envelope["signature"],
+             "noncanonical signature")
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(
+            signature,schema.encode()+b"\0"+canonical(envelope["claim"]))
+    except (ValueError,TypeError,InvalidSignature) as exc:
+        raise HandoffDenied("unverified "+role+" signature") from exc
+    need(type(envelope["claim"]) is dict,"missing signed claim")
+    return envelope["claim"]
+
+def _record(raw, own, *, installed=False, script=None):
+    need(type(raw) is bytes and 0<len(raw)<=8*1024*1024,"missing/oversized RECORD bytes")
+    result={}
+    for row in csv.reader(io.StringIO(raw.decode("utf-8")),strict=True):
+        need(len(row)==3,"malformed RECORD row")
+        p,h,n=row
+        if installed and script and p=="../../../bin/"+script:
+            path="usr/bin/"+script
+        else:
+            safe(p)
+            path=PREFIX+p if installed else p
+        need(path not in result,"duplicate RECORD member")
+        if p==own:
+            need(not h and not n,"RECORD self row must be empty")
+            result[path]=None
+        else:
+            need(h.startswith("sha256=") and n.isascii() and n.isdecimal() and str(int(n))==n,
+                 "unhashed RECORD member")
+            rawhash=base64.urlsafe_b64decode(h[7:]+"=")
+            need(len(rawhash)==32 and base64.urlsafe_b64encode(rawhash).decode().rstrip("=")==h[7:],
+                 "invalid RECORD digest")
+            result[path]=(rawhash.hex(),int(n))
+    need((PREFIX+own if installed else own) in result,"missing RECORD self row")
+    return result
+
+def _launcher(entry):
+    return ("#!/usr/bin/python3.12\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom "+
+        entry.split(":")[0]+' import main\nif __name__ == "__main__":\n'
+        '    sys.argv[0] = re.sub(r"(-script\\.pyw|\\.exe)?$", "", sys.argv[0])\n'
+        "    sys.exit(main())\n").encode()
+
+def _wheel(name, raw, installed_record, claim, files):
+    version=VERSIONS[name]
+    dist=name.replace("-","_")+"-"+version+".dist-info/"
+    record=dist+"RECORD"
+    exact(claim,("archive_sha256","record_sha256","metadata_sha256","record_members",
+                 "stage_receipt_sha256"),"wheel receipt")
+    need(type(raw) is bytes and 0<len(raw)<=128*1024*1024,"missing wheel archive")
+    need(digest(raw)==sha(claim["archive_sha256"]) and digest(raw) not in REJECTED_WHEELS,
+         "wrong or known surrogate wheel archive")
+    need(type(installed_record) is bytes and digest(installed_record)==sha(claim["record_sha256"]),
+         "wrong installed RECORD bytes")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        infos=archive.infolist()
+        need(0<len(infos)<=20000 and sum(i.file_size for i in infos)<=256*1024*1024,
+             "wheel archive bounds")
+        names=set()
+        payload={}
+        for i in infos:
+            p=safe(i.filename)
+            need(p not in names and not i.is_dir() and
+                 (i.external_attr>>16)&0o170000 in (0,0o100000),"duplicate or nonregular archive entry")
+            names.add(p)
+            need(p.startswith((MODULES[name]+"/",dist)) or
+                 (name=="dbus-next" and p=="dbus_next.py"),"foreign wheel member")
+            need(not p.endswith(".pyc") and "__pycache__" not in p.split("/"),"unreviewed bytecode")
+            payload[p]=archive.read(i)
+        need({record,dist+"METADATA",dist+"WHEEL"}<=names,"missing wheel metadata")
+        entries=_record(payload[record],record)
+        need(set(entries)==names,"wheel archive RECORD inventory differs")
+        for p,v in entries.items():
+            if v is not None: need(v==(digest(payload[p]),len(payload[p])),"wheel archive RECORD bytes differ")
+        meta=BytesParser().parsebytes(payload[dist+"METADATA"])
+        wheel=BytesParser().parsebytes(payload[dist+"WHEEL"])
+        need(meta.get_all("Name")==[name] or meta.get_all("Name")==[name.replace("-","_")],
+             "wheel distribution name differs")
+        need(meta.get_all("Version")==[version] and wheel.get_all("Tag")==["py3-none-any"]
+             and wheel.get_all("Root-Is-Purelib")==["true"],"wheel version or ABI differs")
+        from packaging.requirements import Requirement
+        requirements=[str(Requirement(r)) for r in meta.get_all("Requires-Dist",[])]
+        expected=DEPS[name]+(['pytest>=8; extra == "test"'] if name in ENTRIES else [])
+        need(sorted(requirements)==sorted(expected),"unselected wheel dependency closure")
+        need(digest(payload[dist+"METADATA"])==sha(claim["metadata_sha256"]),"wheel metadata digest differs")
+        if name in CONTROLLERS:
+            pinned=CONTROLLERS[name]
+            need({p for p in names if p.startswith(MODULES[name]+"/")}==set(pinned["files"]),
+                 "controller source member set differs")
+            for p,pin in pinned["files"].items():
+                b=payload[p]
+                blob=hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest()
+                need(blob==pin["git_blob"] and files[PREFIX+p]["mode"]==int(pin["mode"][-3:],8),
+                     "controller original source bytes/mode differ")
+            for leaf,h in pinned["rights"].items():
+                need(digest(payload[dist+"licenses/"+leaf])==h,"controller rights bytes differ")
+            ep=payload[dist+"entry_points.txt"].decode()
+            import configparser
+            parser=configparser.ConfigParser(interpolation=None,strict=True)
+            parser.read_string(ep)
+            need(parser.sections()==["console_scripts"] and dict(parser["console_scripts"])=={name:ENTRIES[name]},
+                 "controller entrypoint differs")
+        installed=_record(installed_record,record,installed=True,script=name if name in ENTRIES else None)
+        expected_paths={PREFIX+p for p in names}
+        if name in ENTRIES: expected_paths.add("usr/bin/"+name)
+        need(set(installed)==expected_paths and type(claim["record_members"]) is int and
+             claim["record_members"]==len(installed),"installed RECORD ownership differs from archive")
+        for p,v in installed.items():
+            need(p in files,"installed RECORD member absent from signed inventory")
+            row=files[p]
+            if v is None:
+                need(row["sha256"]==digest(installed_record) and row["size"]==len(installed_record),
+                     "installed RECORD self inventory differs")
+            elif p.startswith("usr/bin/"):
+                b=_launcher(ENTRIES[name])
+                need(v==(digest(b),len(b)) and row["mode"]==0o755,"wrong controller launcher")
+            else:
+                b=payload[p[len(PREFIX):]]
+                need(v==(digest(b),len(b)),"installed bytes do not match original wheel")
+            if v is not None: need(v==(row["sha256"],row["size"]),"installed byte inventory differs")
+    return set(installed)
+
+def _runtime(value, files, *, host):
+    exact(value,("version","soabi","executable","resolved_executable","isolated","sys_path",
+                 "imports","launchers","elf_roots","elf"),"runtime observation")
+    abi="3.15" if host else "3.12"
+    opposite="3.12" if host else "3.15"
+    prefix=HOST_PREFIX if host else PREFIX
+    executable="usr/bin/python3" if host else "usr/bin/python3.12"
+    resolved="usr/bin/python3.15" if host else executable
+    need(value["version"]==("3.15.0rc2" if host else "3.12.16")
+         and value["soabi"]=="cpython-"+abi.replace(".","")+"-x86_64-linux-gnu"
+         and value["executable"]==executable and value["resolved_executable"]==resolved
+         and value["isolated"] is True,"wrong selected interpreter/ABI")
+    need(resolved in files and files[resolved]["mode"]==0o755,"missing executable interpreter bytes")
+    paths=value["sys_path"]
+    need(type(paths) is list and len(paths)==len(set(paths)) and "/"+prefix.rstrip("/") in paths
+         and all(type(p) is str and p.startswith("/usr/lib/python"+abi) and
+                 ".." not in p.split("/") and opposite not in p for p in paths),"foreign import search path")
+    imports=value["imports"]
+    required=({"zog.host_install","zog.host_identify","zog.host_discover","cryptography"} if host else
+              {"zog.box_control.cli","zog.root_control.daemon","zog.image_build","dbus_next","_ssl","_sqlite3","_hashlib"})
+    need(type(imports) is dict and required<=set(imports),"missing effective import origins")
+    for module,p in imports.items():
+        safe(p)
+        need(p in files and p.startswith("usr/lib/python"+abi+"/") and not p.endswith(".pyc"),
+             "foreign or missing effective import origin")
+        if module.startswith("_") and module in ("_ssl","_sqlite3","_hashlib"):
+            need(p=="usr/lib/python"+abi+"/lib-dynload/"+module+"."+value["soabi"]+".so",
+                 "wrong extension ABI")
+        elif module in required:
+            stem=prefix+module.replace(".","/")
+            need(p in (stem+".py",stem+"/__init__.py"),"redirected effective module")
+    scripts=({"host-install","host-discover","host-discover-recovery","host-discover-supervisor"} if host else set(ENTRIES))
+    need(type(value["launchers"]) is dict and set(value["launchers"])==scripts,"missing runtime launchers")
+    for name,row in value["launchers"].items():
+        exact(row,("interpreter","sha256"),"launcher observation")
+        need(row["interpreter"]=="/"+executable and row["sha256"]==files["usr/bin/"+name]["sha256"]
+             and files["usr/bin/"+name]["mode"]==0o755,"wrong launcher observation")
+    graph=value["elf"]
+    roots=value["elf_roots"]
+    lib="usr/lib/libpython"+abi+".so.1.0"
+    ext={p for p in imports.values() if p.endswith(".so")}
+    need(type(graph) is dict and type(roots) is list and len(roots)==len(set(roots))
+         and {resolved,lib,*ext}<=set(roots),"missing ELF root/extension evidence")
+    # Each independently measured ELF node carries its full DT_NEEDED list,
+    # SONAME and chosen loader/target edges; no unresolved library or ABI crossing.
+    visited=set()
+    pending=list(roots)
+    while pending:
+        p=pending.pop()
+        if p in visited: continue
+        visited.add(p)
+        safe(p)
+        need(p in graph and p in files and opposite not in p,"unresolved or cross-ABI ELF")
+        row=graph[p]
+        exact(row,("sha256","machine","soname","interpreter","needed"),"ELF node")
+        need(row["sha256"]==files[p]["sha256"] and row["machine"]=="EM_X86_64"
+             and type(row["needed"]) is dict,"wrong ELF byte/architecture evidence")
+        if row["interpreter"] is not None:
+            loader=safe(row["interpreter"])
+            need(loader in graph and loader in files,"missing ELF loader")
+            pending.append(loader)
+        for soname,target in row["needed"].items():
+            need(type(soname) is str and soname and "/" not in soname and target in graph
+                 and graph[target]["soname"]==soname,"unresolved DT_NEEDED/SONAME")
+            pending.append(target)
+    need(visited==set(graph) and graph[resolved]["interpreter"] is not None
+         and "libpython"+abi+".so.1.0" in graph[resolved]["needed"],"incomplete interpreter loader closure")
+    if not host:
+        for extname,sonames in {"_ssl":("libssl.so","libcrypto.so"),"_sqlite3":("libsqlite3.so",),
+                                "_hashlib":("libcrypto.so",)}.items():
+            needed=graph[imports[extname]]["needed"]
+            need(all(any(n.startswith(s) for n in needed) for s in sonames),"missing selected native extension libraries")
+
+def verify(handoff, pins, *, wheel_archives, installed_records):
+    """Return source reconciliation only; signed reports are not live measurement."""
+    try:
+        return _verify(handoff,pins,wheel_archives,installed_records)
+    except HandoffDenied:
+        raise
+    except (KeyError,TypeError,ValueError,AttributeError,UnicodeError,zipfile.BadZipFile,
+            csv.Error,OverflowError) as exc:
+        raise HandoffDenied("malformed or incomplete Resident B successor evidence") from exc
+
+def _verify(handoff,pins,archives,records):
+    exact(handoff,("schema","authority",*ROLES),"successor handoff")
+    need(handoff["schema"]==SCHEMA and handoff["authority"]==AUTHORITY
+         and all(v is False for v in handoff["authority"].values()),"not source-only successor")
+    exact(pins,("schema","context","keys","installer_receipt_sha256","corrected_predecessor",
+                "compiler_receipt_sha256","compiler_project_id","compiler_operation_id"),"protected pins")
+    need(pins["schema"]==SCHEMA+"-external-pins","wrong independent pins schema")
+    ctx=pins["context"]
+    exact(ctx,CONTEXT,"installation context")
+    for k in ("host_id","installation_id","operation_id","state_volume_id","root_partuuid",
+              "state_partuuid","state_filesystem_uuid","applications_partuuid","applications_filesystem_uuid"):
+        ident(ctx[k])
+    for k in ("root_devid","state_devid","applications_devid"): device(ctx[k])
+    for k in ("generation_id","source_receipt_sha256","rootfs_manifest_sha256"): sha(ctx[k])
+    need(ctx["selected_slot"] in ("HOST-A","HOST-B") and ctx["generation_id"] not in (OLD_REJECTED,PREVIOUS)
+         and len({ctx[k] for k in ("root_partuuid","state_partuuid","applications_partuuid")})==3
+         and len({ctx[k] for k in ("root_devid","state_devid","applications_devid")})==3
+         and ctx["state_filesystem_uuid"]!=ctx["applications_filesystem_uuid"],"foreign or aliased storage")
+    predecessor=sha(pins["corrected_predecessor"])
+    need(predecessor not in (OLD_REJECTED,PREVIOUS,ctx["generation_id"]),"unaccepted historical predecessor")
+    sha(pins["compiler_receipt_sha256"])
+    for k in ("compiler_project_id","compiler_operation_id"): ident(pins[k])
+    exact(pins["keys"],ROLES,"independent signer keys")
+    keys=[bytes.fromhex(pins["keys"][r]) for r in ROLES]
+    need(all(len(k)==32 for k in keys) and len(set(keys))==4,"signer custody not distinct")
+    claims={r:signed(handoff[r],pins["keys"][r],r) for r in ROLES}
+    for r,c in claims.items():
+        need(c.get("context")==ctx,"foreign generation, Host, installation, storage or slot in "+r)
+    receipt=claims["installer"]
+    need(commitment(handoff["installer"])==sha(pins["installer_receipt_sha256"]),
+         "installer receipt absent, stale or substituted")
+    exact(receipt,("context","producer","selection_sha256","installed_sha256","mount_sha256",
+                   "wheel_archives","stage_receipts","status"),"installer receipt")
+    need(receipt["producer"]==PRODUCER and receipt["status"]=="observed-no-activation",
+         "wrong installer source or authority")
+    for r in ("selection","installed","mount"):
+        need(receipt[r+"_sha256"]==commitment(handoff[r]),"installer receipt fails to bind "+r)
+    sel=claims["selection"]
+    exact(sel,("context","producer","controller_sources","corrected_predecessor","compiler_receipt_sha256",
+               "compiler_project_id","compiler_operation_id","stage_graph","status"),"selection")
+    need(sel["producer"]==PRODUCER and sel["status"]=="selected-input-no-activation"
+         and sel["controller_sources"]=={n:{k:v[k] for k in ("revision","archive_sha256")} for n,v in CONTROLLERS.items()}
+         and all(sel[k]==pins[k] for k in ("corrected_predecessor","compiler_receipt_sha256","compiler_project_id","compiler_operation_id"))
+         and type(sel["stage_graph"]) is dict and len(sel["stage_graph"])==29
+         and commitment(sel["stage_graph"])==GRAPH,"wrong source or native-input selection")
+    exact(receipt["stage_receipts"],sel["stage_graph"],"package stage receipts")
+    for h in receipt["stage_receipts"].values(): sha(h)
+    need(len(set(receipt["stage_receipts"].values()))==29,"duplicate package receipt")
+    installed=claims["installed"]
+    exact(installed,("context","producer_observation","files","wheels","controller_runtime","host_runtime",
+                     "stage_receipts","status"),"installed observation")
+    need(installed["stage_receipts"]==receipt["stage_receipts"] and installed["status"]=="observed-no-activation",
+         "wrong installed package closure")
+    files=installed["files"]
+    need(type(files) is dict and files,"missing native inventory")
+    for path,row in files.items():
+        safe(path)
+        need(path.startswith("usr/") and not path.endswith(".pyc") and "__pycache__" not in path.split("/"),
+             "foreign installed path or bytecode")
+        exact(row,("sha256","size","mode","uid","gid"),"installed byte inventory")
+        sha(row["sha256"])
+        need(type(row["size"]) is int and row["size"]>=0 and type(row["mode"]) is int
+             and 0<=row["mode"]<=0o777 and not row["mode"]&0o022
+             and type(row["uid"]) is int and row["uid"]==0 and type(row["gid"]) is int and row["gid"]==0,
+             "unprotected installed byte inventory")
+    for obj in (installed["wheels"],receipt["wheel_archives"],archives,records):
+        exact(obj,VERSIONS,"complete separate wheel closure")
+    ownership={}
+    for n,w in installed["wheels"].items():
+        need(w["archive_sha256"]==receipt["wheel_archives"][n] and
+             w["stage_receipt_sha256"]==receipt["stage_receipts"][STAGES[n]],"wheel not bound to installer/package receipt")
+        for p in _wheel(n,archives[n],records[n],w,files):
+            need(p not in ownership,"overlapping installed wheel ownership")
+            ownership[p]=n
+    need(len(set(receipt["wheel_archives"].values()))==4,"duplicate archive receipts")
+    for p in files:
+        if p.startswith(PREFIX):
+            rel=p[len(PREFIX):]
+            need(not rel.startswith("zog-") and rel not in ("zog/__init__.py","zog.py"),"aggregate/namespace shadow")
+            if any(rel.startswith(MODULES[n]+"/") or rel.startswith(n.replace("-","_")+"-") for n in VERSIONS):
+                need(p in ownership,"unrecorded wheel member in installed inventory")
+    obs=installed["producer_observation"]
+    exact(obs,("schema","status","wheel_components","installed_member_owners","source_revisions",
+               "dependency_receipts_verified","effective_import_origins_verified","native_abi_and_loader_verified",
+               "generation_accepted","installation_accepted","root_owned_files_checked"),"producer observation")
+    need(obs["schema"]==OBS and obs["status"]=="SEPARATE_COMPONENT_BYTES_COHERENT_UNAUTHENTICATED"
+         and obs["root_owned_files_checked"] is True and all(obs[k] is False for k in
+         ("dependency_receipts_verified","effective_import_origins_verified","native_abi_and_loader_verified",
+          "generation_accepted","installation_accepted")) and obs["source_revisions"]=={n:v["revision"] for n,v in CONTROLLERS.items()}
+         and obs["installed_member_owners"]=={p:n for p,n in ownership.items() if n in CONTROLLERS},
+         "producer observation differs from signed native inventory")
+    exact(obs["wheel_components"],CONTROLLERS,"two controller observations")
+    for n,c in obs["wheel_components"].items():
+        w=installed["wheels"][n]
+        need(c=={"RECORD_sha256":w["record_sha256"],"RECORD_members":w["record_members"],
+                 "metadata_sha256":w["metadata_sha256"],"dependencies":sorted(DEPS[n]+['pytest>=8; extra == "test"']),
+                 "entrypoint":ENTRIES[n]},"component observation mismatch")
+    _runtime(installed["controller_runtime"],files,host=False)
+    _runtime(installed["host_runtime"],files,host=True)
+    mount=claims["mount"]
+    exact(mount,("context","root_read_only","state_mount_verified","applications_mount_verified",
+                 "state_mode","state_uid","state_gid","private_state_mode","root_control_unit_sha256",
+                 "root_control_enabled","status"),"mount observation")
+    need(mount["root_read_only"] is True and mount["state_mount_verified"] is True
+         and mount["applications_mount_verified"] is True and mount["state_mode"]==0o755
+         and mount["private_state_mode"]==0o700 and mount["state_uid"]==mount["state_gid"]==0
+         and mount["root_control_unit_sha256"]==files[UNIT]["sha256"] and files[UNIT]["mode"]==0o644
+         and mount["root_control_enabled"] is False and mount["status"]=="protected-kernel-observation",
+         "storage or inert unit observation differs")
+    return {"handoff":"TWO_WHEEL_SIGNED_EVIDENCE_CONSISTENT_SOURCE_ONLY",
+            "installer_receipt_sha256":pins["installer_receipt_sha256"],**AUTHORITY}
