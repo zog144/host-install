@@ -18,7 +18,14 @@ PINS = {
     "host-install": "d825240aeb42c655d1a29b4576c16d01d867415e",
 }
 def run(*args, **kw):
-    return subprocess.run([str(a) for a in args], check=True, **kw)
+    try:
+        return subprocess.run([str(a) for a in args], check=True, **kw)
+    except subprocess.CalledProcessError as exc:
+        # Captured child diagnostics must survive a failed staging assertion.
+        for label, value in (("stdout", exc.stdout), ("stderr", exc.stderr)):
+            if value:
+                print("GATEWAY_STAGE_CHILD_" + label.upper(), value, file=sys.stderr, flush=True)
+        raise
 def sha(p):
     with p.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -43,15 +50,15 @@ def inventory(root):
         rows.append(row)
     return rows
 VERIFY = r"""
-import base64,hashlib,importlib.metadata as m,json,pathlib,sys
+import base64,hashlib,importlib.metadata as m,json,pathlib,sys,sysconfig
 p=pathlib.Path(sys.prefix).resolve()
-assert sys.prefix!=sys.base_prefix and sys.flags.isolated and sys.dont_write_bytecode
-assert 'include-system-site-packages = false' in (p/'pyvenv.cfg').read_text().lower()
+assert sys.prefix!=sys.base_prefix and sys.flags.isolated and sys.dont_write_bytecode, (sys.prefix,sys.base_prefix,sys.flags)
+assert 'include-system-site-packages = false' in (p/'pyvenv.cfg').read_text().lower(), 'system site-packages enabled'
 from zog.host_deploy.gateway import consumer,generic_pipeline,trusted_host_submission,graphics_operation_send_intent
 from zog.root_control import task_c_trusted_host as journal
 from zog.host_install import task_c_journal_directory
 modules=(consumer,generic_pipeline,trusted_host_submission,graphics_operation_send_intent,journal,task_c_journal_directory)
-assert all(pathlib.Path(x.__file__).resolve().is_relative_to(p) for x in modules)
+assert all(pathlib.Path(x.__file__).resolve().is_relative_to(p) for x in modules), [(x.__name__,x.__file__) for x in modules]
 assert journal.DEFAULT_DIRECTORY=='/var/lib/zog-task-c/operations'
 assert callable(journal.LocalTaskCJournal.inspect)
 records={}
@@ -62,7 +69,7 @@ for d in m.distributions():
     files=[]
     for e in d.files:
         f=pathlib.Path(d.locate_file(e)).resolve(strict=True)
-        assert f.is_relative_to(p) and f.is_file() and f not in claimed,f
+        assert f.is_relative_to(p) and f.is_file() and f not in claimed,(name,str(e),str(f))
         claimed.add(f)
         b=f.read_bytes()
         digest=hashlib.sha256(b)
@@ -73,8 +80,12 @@ for d in m.distributions():
         files.append({'path':str(f.relative_to(p)),'sha256':digest.hexdigest()})
     records[name]={'version':d.version,'files':sorted(files,key=lambda x:x['path'])}
 assert {'host-install','host-deploy','root-control','box-control','image-build'}<=set(records)
-for site in p.glob('lib/python*/site-packages'):
-    assert all(f.resolve() in claimed for f in site.rglob('*') if f.is_file())
+sites={pathlib.Path(sysconfig.get_path(k)).resolve(strict=True) for k in ('purelib','platlib')}
+assert all(site.is_relative_to(p) for site in sites), sites
+for site in sorted(sites):
+    for f in site.rglob('*'):
+        if f.is_file():
+            assert f.resolve() in claimed, ('unrecorded site-package member',str(f))
 assert all(pathlib.Path(x.__file__).resolve() in claimed for x in modules)
 g=pathlib.Path(consumer.__file__).read_bytes()
 j=pathlib.Path(journal.__file__).read_bytes()
@@ -125,7 +136,10 @@ def main():
         target = venv/"bin/python"
         run(pip,"-I","-m","pip","--isolated","--python",target,"install","--no-index","--no-compile",*wheels)
         run(pip,"-I","-m","pip","--isolated","--python",target,"check")
-        records = json.loads(run(target,"-I","-B","-c",VERIFY,capture_output=True,text=True).stdout)
+        verifier = run(target,"-I","-B","-c",VERIFY,capture_output=True,text=True)
+        if verifier.stderr:
+            print(verifier.stderr,file=sys.stderr,flush=True)
+        records = json.loads(verifier.stdout)
         launcher = venv/"bin/host-deploy-gateway"
         assert launcher.read_bytes().splitlines()[0]==("#!"+str(target)).encode()
     inv = out/"runtime-inventory.json"
