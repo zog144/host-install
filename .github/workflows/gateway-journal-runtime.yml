@@ -1,0 +1,65 @@
+name: Task 31 Gateway isolated runtime candidate
+on:
+  pull_request:
+    paths:
+      - tests/acceptance/al2023_gateway_journal_runtime.py
+      - .github/workflows/gateway-journal-runtime.yml
+      - docs/host-install/GATEWAY-JOURNAL-RUNTIME-2026-11-29.md
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/host-deploy
+          ref: 8c8befca069127006692ab08d25efa7b61b402c9
+          path: companions/host-deploy
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/root-control
+          ref: 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
+          path: companions/root-control
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/box-control
+          ref: b5903779e72ea852a125a268dcd35189339dc4ae
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/image-build
+          ref: 50698663f3ffc7058c85748a455df1531cfd0355
+          path: companions/image-build
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/host-install
+          ref: d825240aeb42c655d1a29b4576c16d01d867415e
+          path: companions/host-install
+          persist-credentials: false
+      - name: Stage only in disposable Amazon Linux 2023
+        run: |
+          docker run --rm -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
+            -e ZOG_DISPOSABLE_GATEWAY_STAGE=yes -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/work" -w /work amazonlinux:2023 bash -euc '
+              dnf -y install python3.12 python3.12-pip git tar
+              git config --global --add safe.directory "*"
+              /usr/bin/python3.12 -I -B /work/tests/acceptance/al2023_gateway_journal_runtime.py
+            '
+      - name: Retain exact unapproved candidate and full wheel closure
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-journal-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gateway-candidate-out/
+          if-no-files-found: error
+          retention-days: 30
