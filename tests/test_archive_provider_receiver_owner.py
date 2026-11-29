@@ -342,7 +342,13 @@ def test_historical_ack_with_current_signed_authority(tmp_path, case):
     assert initial["signed_delivery_sha256"] == hashlib.sha256(ipc._canonical(signed)).hexdigest()
     assert initial["signed_authorization_sha256"] == hashlib.sha256(ipc._canonical(args["signed_authorization"])).hexdigest()
     assert delivery["secret"] not in stored.read_text()
-    receiver.begin_install_handoff(request=req,delivery=delivery)
+    with pytest.raises(ReceiverHold,match="original signed delivery differs"):
+        receiver.begin_install_handoff(request=req,delivery=delivery)
+    changed = dict(delivery, secret="YWx0ZXJlZA==")
+    with pytest.raises(ReceiverHold,match="original signed delivery differs"):
+        receiver.begin_install_handoff(request=req,delivery=changed,
+            signed_delivery=cd.sign_delivery(changed,authority))
+    receiver.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
     # Simulate restart after the original signed delivery has expired.
     receiver = OfflineArchiveReceiver(path, enabled=True)
     current = dict(policy,boot_id=str(uuid.uuid4()),invocation_id=str(uuid.uuid4()))
