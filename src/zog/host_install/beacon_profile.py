@@ -297,6 +297,8 @@ def verify_installed(*, python_executable='/usr/bin/python3',
         'python_executable': str(running),
         'pythonpath_present': False,
         'modules': observed,
+        **({'effective_launch_verified': False,
+            'additional_retained_launch_attestation_required': True} if retained else {}),
         'state_modified': False,
         'station_approval_authorized': False,
     }
@@ -400,6 +402,20 @@ def stage(discover_source, producer_source, output, executable_directory='/usr/b
         require(' --managed-approved-beacon\n' in files['host-discover-beacon.service'],
                 'retained-profile-command', 'Approved-only beacon required')
     files = {name: data.replace('/usr/bin/host-', executable_directory+'/host-').encode() for name,data in files.items()}
+    if retained_backend is not None:
+        # Bind each service to the same explicit isolated Python invocation
+        # used by the separate retained launch attestor. No ambient PATH,
+        # user site or PYTHONPATH may choose its execution interpreter.
+        python = executable_directory + '/python3'
+        for name in ('host-install-admission.service',
+                     'host-discover-supervisor.service',
+                     'host-discover-beacon.service'):
+            data = files[name]
+            prefix = ('ExecStart=' + executable_directory + '/host-').encode()
+            require(data.count(prefix) == 1, 'retained-profile-command',
+                    'Single reviewed retained launch command required')
+            files[name] = data.replace(prefix,
+                ('ExecStart=' + python + ' -I -B ' + executable_directory + '/host-').encode())
     manifest = canonical(dict(
         schema=1,
         kind='zog-managed-beacon-profile',
