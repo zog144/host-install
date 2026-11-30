@@ -439,3 +439,51 @@ def test_exact_earlier_four_runner_archives_refused():
                        metadata_sha256="a"*64,record_members=0,stage_receipt_sha256="b"*64)
             with pytest.raises(h.HandoffDenied,match="known CI/surrogate wheel archive"):
                 h._wheel(name,archive,record,claim,{})
+
+
+@pytest.mark.parametrize("damage",["hook","shim","extra-pth","bytecode","wrong-owner","mode","unrecorded",
+                                    "startup-env","startup-meta"])
+def test_actual_setuptools_policy_rejects_consistently_rehashed_inputs(candidate,damage):
+    b,p,a,_,_=candidate
+    installed=b["installed"]["claim"]
+    files=copy.deepcopy(installed["files"])
+    claim=copy.deepcopy(installed["setuptools"])
+    startup=copy.deepcopy(installed["controller_runtime"]["setuptools_startup"])
+    raw=a["setuptools_archive"];rec=a["setuptools_record"]
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        payload={n:z.read(n) for n in z.namelist() if n!=setup.RECORD}
+    owners={h.PREFIX+n:setup.STAGE for n in (*payload,setup.RECORD)}
+    assert setup.verify_setuptools(raw,rec,claim,files,owners,startup)==set(owners)
+    if damage in ("hook","shim","extra-pth","bytecode"):
+        name={"hook":"distutils-precedence.pth","shim":"_distutils_hack/__init__.py",
+              "extra-pth":"foreign.pth","bytecode":"_distutils_hack/__pycache__/__init__.cpython-312.pyc"}[damage]
+        payload[name]=b"# replacement bytes\n"
+        arc=io.BytesIO()
+        with zipfile.ZipFile(arc,"w") as z:
+            for n,data in payload.items():z.writestr(n,data)
+            z.writestr(setup.RECORD,record(payload,setup.RECORD))
+        raw=arc.getvalue();rec=record(payload,setup.RECORD)
+        for n,data in {**payload,setup.RECORD:rec}.items():
+            path=h.PREFIX+n
+            files[path]={"sha256":h.digest(data),"size":len(data),"mode":0o644,"uid":0,"gid":0}
+            owners[path]=setup.STAGE
+        claim.update(archive_sha256=h.digest(raw),record_sha256=h.digest(rec),record_members=len(owners))
+    elif damage=="wrong-owner":owners[setup.HOOK]="python-resident312-final"
+    elif damage=="mode":files[setup.HOOK]["mode"]=0o755
+    elif damage=="unrecorded":
+        owners[h.PREFIX+"setuptools/foreign.py"]=setup.STAGE
+    elif damage=="startup-env":startup["setuptools_use_distutils"]="stdlib"
+    elif damage=="startup-meta":startup["meta_path"].append(["other","Finder"])
+    with pytest.raises(h.HandoffDenied):setup.verify_setuptools(raw,rec,claim,files,owners,startup)
+
+
+@pytest.mark.parametrize("path",["usr/lib/python3.12/_distutils_hack.py",
+    h.PREFIX+"_distutils_hack.cpython-312-x86_64-linux-gnu.so",
+    h.PREFIX+"_distutils_hack/__pycache__/__init__.cpython-312.pyc",
+    h.PREFIX+"setuptools.py",h.PREFIX+"distutils.py",
+    h.HOST_PREFIX+"distutils-precedence.pth",h.PREFIX+"other.pth"])
+def test_import_inventory_only_allows_verified_setuptools_members(path):
+    row={"sha256":"a"*64,"size":1,"mode":0o644,"uid":0,"gid":0}
+    files={setup.HOOK:row,path:row}
+    with pytest.raises(h.HandoffDenied):h._import_inventory(files,{}, {setup.HOOK})
+    with pytest.raises(h.HandoffDenied):h._import_inventory({setup.HOOK:row},{})
