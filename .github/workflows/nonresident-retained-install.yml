@@ -1,0 +1,61 @@
+name: Nonresident retained STATE installation and key continuity
+on:
+  push:
+    branches: [regular/nonresident-retained-state-install-20261130]
+  pull_request:
+    paths:
+      - src/zog/host_install/nonresident_retained_install.py
+      - tests/test_nonresident_retained_install.py
+      - .github/workflows/nonresident-retained-install.yml
+      - src/zog/host_install/retained_managed_identity.py
+      - src/zog/host_install/retained_migration_executor.py
+      - src/zog/host_install/retained_migration_live.py
+      - src/zog/host_install/state_provision.py
+      - tests/test_retained_migration_executor.py
+      - tests/test_retained_managed_identity.py
+      - .github/workflows/retained-managed-identity.yml
+permissions:
+  contents: read
+jobs:
+  receipt:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-identify
+          ref: 3fd8bd0bf6ae53a2b9f9214b2eac7f2eb2a492f9
+          path: companions/host-identify
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install 'pytest>=8,<10' 'cryptography>=44,<49' 'http-message-signatures>=2.0.1,<3' 'requests>=2.32,<3' 'PyJWT>=2.10,<3' 'typing_extensions>=4.12'
+      - name: Check exact identity companion
+        run: test "$(git -C companions/host-identify rev-parse HEAD)" = 3fd8bd0bf6ae53a2b9f9214b2eac7f2eb2a492f9
+      - name: Real service UID and different filesystem disposable tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/tests:${{ github.workspace }}/companions/host-identify/src
+        run: sudo --preserve-env=PYTHONPATH "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_nonresident_retained_install.py tests/test_state_directory_runtime.py tests/test_retained_migration_executor.py tests/test_retained_managed_identity.py tests/test_state_account_migration_completion.py
+      - name: Verify ordinary packaged command and actual installed RECORD
+        run: |
+          python -m pip wheel --no-deps . -w /tmp/nonresident-wheel
+          python -m venv /tmp/nonresident-install
+          /tmp/nonresident-install/bin/python -m pip install --no-deps /tmp/nonresident-wheel/host_install-*.whl
+          /tmp/nonresident-install/bin/python -I -B - <<'PY'
+          import base64, hashlib, importlib.metadata as m, pathlib
+          d=m.distribution("host-install")
+          assert len([e for e in d.entry_points if e.group=="console_scripts" and e.name=="host-install-nonresident-retained" and e.value=="zog.host_install.nonresident_retained_install:main"])==1
+          for name in ("zog/host_install/nonresident_retained_install.py","zog/host_install/retained_migration_executor.py","zog/host_install/retained_migration_live.py","zog/host_install/state_provision.py"):
+              row=next(r for r in d.files if str(r)==name)
+              raw=pathlib.Path(d.locate_file(row)).read_bytes()
+              assert row.hash.mode=="sha256" and row.hash.value==base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=") and row.size==len(raw)
+          PY
+      - if: always()
+        run: echo 'Actual disposable identity transfer and rollback, receipt/continuity fixtures. No live STATE, station or managed service activated.' >> "$GITHUB_STEP_SUMMARY"

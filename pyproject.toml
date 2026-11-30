@@ -17,6 +17,7 @@ host-install = "zog.host_install.cli:main"
 host-install-registry-migration-admit = "zog.host_install.state_account_migration_issuer:main"
 host-install-registry-migration-execute = "zog.host_install.state_account_migration_execution:main"
 host-install-retained-migration = "zog.host_install.retained_migration_live:main"
+host-install-nonresident-retained = "zog.host_install.nonresident_retained_install:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
