@@ -19,7 +19,7 @@ from .resident_b_evidence_handoff import (HandoffDenied, reject, exact, sha,
     ident, device, canonical, OLD_REJECTED)
 from .resident_b_two_wheel_pins import PRODUCER, CONTROLLERS
 
-SCHEMA = "zog-host-install-resident-b-two-wheel-handoff-v3"
+SCHEMA = "zog-host-install-resident-b-two-wheel-handoff-v4"
 PREFIX = "usr/lib/python3.12/site-packages/"
 HOST_PREFIX = "usr/lib/python3.15/site-packages/"
 GRAPH = "65a6101ed5079a6f23490deccd45f9104d58ae2709ddf4e507d9fbccd3c71ecc"
@@ -51,7 +51,13 @@ RUNNER_WHEELS = {
     "root-control":"83e608250797d0154f4fb05671a72b24f22731b948758473ffa2348a14fb3c3c",
     "image-build":"a3059f87fe06bd5e70340b7a4ada6889fdb8ea6a4ba3b533e2b0276fed0c7754",
     "dbus-next":"d6256e23ee3275ec72cd36aaa7f4cf8c7587cba68892da5b7c9daec4c4e1cbfd"}
-REJECTED_WHEELS = { *RUNNER_WHEELS.values(),
+EARLIER_RUNNER_ARTIFACT_SHA = "1bc233e2c31ac6439c3b039977cceb746fef319dd3848bde2b05ca0e7e7aaebd"
+EARLIER_RUNNER_WHEELS = {
+    "box-control":"436269d642f5b229b766f880c335748ab67e42099b2809280f36657d1f6bbe45",
+    "root-control":"b74239f90e2c793c78f48c2b13bd8212fbb19efe0c0a1024cd57d9fe48147e32",
+    "image-build":"e5ff26e9aab35458c76b66095ba88d658c064c7079c77b1b34f2784d283b2323",
+    "dbus-next":"79318a72e1c66b52e5984dfbf890252cf0f7da13f96a704d3cf5df77837c68a2"}
+REJECTED_WHEELS = { *RUNNER_WHEELS.values(), *EARLIER_RUNNER_WHEELS.values(),
     "392dd9347b9542a71dc5bf52307fca2c031d44e0c0ed36707182bcb78b0d444c",
     "6998879a6b59d01b21f4495539807df326da335ff1a73db065a962b83df8f78d"}
 def need(condition, message):
@@ -203,9 +209,13 @@ def _wheel(name, raw, installed_record, claim, files, *, runner_launcher=None):
             if v is not None: need(v==(row["sha256"],row["size"]),"installed byte inventory differs")
     return set(installed)
 
-def _import_inventory(files, ownership):
+def _import_inventory(files, ownership, setuptools_owners=frozenset()):
     """Reject shadows and import hooks even when re-signed and re-hashed."""
+    from .resident_b_setuptools_hook import HOOK
     for p in files:
+        if p==HOOK:
+            need(p in setuptools_owners, "unverified setuptools startup hook")
+            continue
         for abi, prefix in (("3.12",PREFIX),("3.15",HOST_PREFIX)):
             lib="usr/lib/python"+abi+"/"
             if p=="usr/lib/python"+abi.replace(".","")+".zip":
@@ -221,6 +231,13 @@ def _import_inventory(files, ownership):
                 stem=head.split(".",1)[0]
                 if head.endswith(".pth") or stem in ("sitecustomize","usercustomize"):
                     reject("unselected import-path hook")
+                if stem=="_distutils_hack" or (abi=="3.12" and stem in ("setuptools","distutils")):
+                    need(abi=="3.12" and base=="site-packages/" and head==stem
+                         and p in setuptools_owners, "unselected setuptools or distutils module")
+                    break
+                if abi=="3.12" and base=="site-packages/" and head.startswith("setuptools-"):
+                    need(p in setuptools_owners,"unrecorded setuptools metadata")
+                    break
                 names={"zog","dbus_next"} if abi=="3.12" else {"zog","cryptography"}
                 if stem not in names:
                     continue
@@ -241,7 +258,7 @@ def _import_inventory(files, ownership):
 
 def _runtime(value, files, *, host):
     exact(value,("version","soabi","executable","resolved_executable","isolated","sys_path",
-                 "imports","launchers","elf_roots","elf"),"runtime observation")
+                 "imports","launchers","elf_roots","elf") + (() if host else ("setuptools_startup",)),"runtime observation")
     abi="3.15" if host else "3.12"
     opposite="3.12" if host else "3.15"
     prefix=HOST_PREFIX if host else PREFIX
@@ -328,18 +345,19 @@ def _runtime(value, files, *, host):
     need(len(crypto_targets)==1,"native OpenSSL dependency differs within interpreter")
 
 def verify(handoff, pins, *, wheel_archives, installed_records, package_receipts, canonical_package_receipts,
-           canonical_manifest, canonical_bridge):
+           canonical_manifest, canonical_bridge, setuptools_archive, setuptools_record):
     """Return source reconciliation only; signed reports are not live measurement."""
     try:
         return _verify(handoff,pins,wheel_archives,installed_records,package_receipts,canonical_package_receipts,
-                       canonical_manifest,canonical_bridge)
+                       canonical_manifest,canonical_bridge,setuptools_archive,setuptools_record)
     except HandoffDenied:
         raise
     except (KeyError,TypeError,ValueError,AttributeError,UnicodeError,zipfile.BadZipFile,
             csv.Error,OverflowError) as exc:
         raise HandoffDenied("malformed or incomplete Resident B successor evidence") from exc
 
-def _verify(handoff,pins,archives,records,package_receipts,canonical_package_receipts,manifest_raw,bridge):
+def _verify(handoff,pins,archives,records,package_receipts,canonical_package_receipts,manifest_raw,bridge,
+            setuptools_archive,setuptools_record):
     exact(handoff,("schema","authority",*ROLES),"successor handoff")
     need(handoff["schema"]==SCHEMA and handoff["authority"]==AUTHORITY
          and all(v is False for v in handoff["authority"].values()),"not source-only successor")
@@ -364,6 +382,7 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
          "wrong original compiler receipt")
     for k in ("compiler_project_id","compiler_operation_id"): ident(pins[k])
     from .resident_b_stage_binding import admission, reconcile
+    from .resident_b_setuptools_hook import STAGE as SETUPTOOLS_STAGE, verify_setuptools
     admission(pins)
     exact(pins["keys"],ROLES,"independent signer keys")
     keys=[bytes.fromhex(pins["keys"][r]) for r in ROLES]
@@ -375,7 +394,7 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
     need(commitment(handoff["installer"])==sha(pins["installer_receipt_sha256"]),
          "installer receipt absent, stale or substituted")
     exact(receipt,("context","producer","selection_sha256","installed_sha256","mount_sha256",
-                   "wheel_archives","stage_receipts","bridge_sha256","status"),"installer receipt")
+                   "wheel_archives","stage_receipts","bridge_sha256","setuptools_archive_sha256","status"),"installer receipt")
     need(receipt["producer"]==PRODUCER and receipt["status"]=="observed-no-activation"
          and receipt["bridge_sha256"]==pins["bridge_sha256"],
          "wrong installer source or authority")
@@ -411,7 +430,8 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
         expected_edges={kind:{dep:receipt["stage_receipts"][dep] for dep in edges}
                         for kind,edges in sel["stage_graph"][stage].items()}
         wheel_names=[n for n,s in STAGES.items() if s==stage]
-        expected_wheel=receipt["wheel_archives"][wheel_names[0]] if wheel_names else None
+        expected_wheel=receipt["wheel_archives"][wheel_names[0]] if wheel_names else (
+            receipt["setuptools_archive_sha256"] if stage==SETUPTOOLS_STAGE else None)
         need(row["bridge_sha256"]==pins["bridge_sha256"] and row["canonical_stage"]==bridge["stages"][stage]
              and row["canonical_receipt_sha256"]==row["canonical_stage"]["canonical_receipt_sha256"]
              and row["output_manifest_sha256"]==row["canonical_stage"]["output_manifest_sha256"],"foreign canonical stage claim")
@@ -421,7 +441,7 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
              "foreign, stale or incomplete stage dependency receipt")
     installed=claims["installed"]
     exact(installed,("context","producer_observation","files","wheels","controller_runtime","host_runtime",
-                     "stage_receipts","status"),"installed observation")
+                     "stage_receipts","setuptools","status"),"installed observation")
     need(installed["stage_receipts"]==receipt["stage_receipts"] and installed["status"]=="observed-no-activation",
          "wrong installed package closure")
     files=installed["files"]
@@ -445,8 +465,15 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
             need(p not in ownership,"overlapping installed wheel ownership")
             ownership[p]=n
     need(len(set(receipt["wheel_archives"].values()))==4,"duplicate archive receipts")
-    _import_inventory(files,ownership)
     stage_owners=reconcile(pins,bridge,manifest_raw,sel["stage_graph"],canonical_package_receipts,files,ownership)
+    setup=installed["setuptools"]
+    need(setup["archive_sha256"]==receipt["setuptools_archive_sha256"] and
+         setup["stage_receipt_sha256"]==receipt["stage_receipts"][SETUPTOOLS_STAGE],
+         "setuptools archive not bound to selected stage and installer")
+    setup_owners=verify_setuptools(setuptools_archive,setuptools_record,setup,files,stage_owners,
+                                   installed["controller_runtime"]["setuptools_startup"])
+    need(not(setup_owners & set(ownership)),"setuptools overlaps selected controller wheel")
+    _import_inventory(files,ownership,setup_owners)
     obs=installed["producer_observation"]
     exact(obs,("schema","status","wheel_components","installed_member_owners","source_revisions",
                "dependency_receipts_verified","effective_import_origins_verified","native_abi_and_loader_verified",
