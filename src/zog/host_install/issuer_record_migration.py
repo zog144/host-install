@@ -212,6 +212,19 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
             st=os.stat(name,dir_fd=parent,follow_symlinks=False)
             check(stat.S_ISDIR(st.st_mode) and inode(st)==inode(os.fstat(fd)),
                   "selected directory replaced")
+        def sync_directories():
+            # A visible name can survive a process interruption before its
+            # containing directory was synced. Reestablish every barrier,
+            # including A/records, which is not a record-rename endpoint.
+            fence()
+            scan()
+            for child, parent in ((records,record_parent),(receipts,old_receipts),
+                                  (record_parent,authority),(old_receipts,authority)):
+                if child is not None:
+                    os.fsync(child)
+                    os.fsync(parent)
+            fence()
+            scan()
         def scan():
             named(authority,"https-receipts",old_receipts)
             named(authority,"records",record_parent)
@@ -281,7 +294,9 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
         verify_quiescent(plan,data)
         committed=raw(journal,"epoch.json")
         reversed_epoch=raw(journal,"rollback.json")
-        check(not (committed and reversed_epoch),"conflicting epoch directions")
+        direction=raw(journal,"rollback-intent.json")
+        check(committed is None or (reversed_epoch is None and direction is None),
+              "conflicting epoch directions")
         if committed:
             target={"records":inode(os.fstat(records)) if records is not None else None,
                     "receipts":inode(os.fstat(receipts)) if receipts is not None else None}
@@ -290,6 +305,7 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
                   "committed destination identities differ")
             check(not rollback and committed==canonical({**intent,"epoch":"per-project"})
                   and "old" not in where.values(),"committed epoch cannot be rolled back")
+            sync_directories()
             os.fsync(journal)
             return {"status":"per-project-epoch-committed","activation_authorized":False}
         if reversed_epoch:
@@ -297,11 +313,12 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
                     "receipts":inode(os.fstat(receipts)) if receipts is not None else None}
             recorded=raw(journal,"destinations.json")
             check(recorded is None or recorded==canonical(target),"rollback destination identities differ")
+            check(direction==canonical(intent),"missing or conflicting rollback intent")
             check(rollback and reversed_epoch==canonical({**intent,"epoch":"legacy"})
                   and "new" not in where.values(),"rolled back epoch cannot be reapplied")
+            sync_directories()
             os.fsync(journal)
             return {"status":"legacy-epoch-restored","activation_authorized":False}
-        direction=raw(journal,"rollback-intent.json")
         check(direction is None or (rollback and direction==canonical(intent)),
               "rollback direction is durable")
         _journal(journal,"intent.json",intent,checkpoint)
@@ -314,6 +331,7 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
                 records=track(ensure_directory(record_parent,k,0,0,0o700,checkpoint))
             if receipts is None:
                 receipts=track(ensure_directory(old_receipts,k,0,0,0o700,checkpoint))
+        sync_directories()
         # Pin the newly provisioned directories before moving any original.
         target={"records":inode(os.fstat(records)) if records is not None else None,
                 "receipts":inode(os.fstat(receipts)) if receipts is not None else None}
@@ -334,6 +352,7 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
         where,_=scan()
         check(("new" if rollback else "old") not in where.values(),"incomplete path migration")
         name,epoch=("rollback.json","legacy") if rollback else ("epoch.json","per-project")
+        sync_directories()
         _journal(journal,name,{**intent,"epoch":epoch},checkpoint)
         return {"status":"legacy-epoch-restored" if rollback else "per-project-epoch-committed",
                 "activation_authorized":False}
