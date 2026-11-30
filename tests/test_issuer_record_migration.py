@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -66,6 +67,12 @@ def target():
                    receiver_lock=k+".operation.json.lock",ledger=k+".credential-ledger.json",
                    operation=k+".operation.json")
         a,ledger,op=op_records()
+        local_approval = dict(schema=receiver.credentials.SCHEMA,state="approved",
+            project=str(project),certificate_id="station-web",assignment_id=str(uuid.uuid4()),
+            assignment_revision=3,credential_id=str(uuid.uuid4()),credential_revision=4,
+            zone_id="cloudflare_zone_01",zone_name="example.org",grant_id="b"*32,
+            storage_id="c"*32,policy_sha256="d"*64,receipt_sha256="e"*64,
+            expires_at=int(time.time())+3600)
         old={role:(authority if role in ("provision_lock","installed") else old_receipts)/name
              for role,name in names.items()}
         put(old["provision_lock"],b"original-provision")
@@ -92,14 +99,17 @@ def target():
             m.check(gates["quiescent"],"fixture owner did not establish quiescence")
             if data["ledger"] is not None:cd.validate_ledger(data["ledger"])
             if data["operation"] is not None:receiver._validate_operation(data["operation"])
-            assert data["installed"] is None
+            if data["installed"] is not None:
+                receiver.credentials._check_revision(data["installed"],local_approval)
+                assert data["installed"]["status"]=="installed"
+                assert receiver.credentials._matching(data["installed"],local_approval)
         def run(**kw):
             return m.execute(*fds,plan,digest(plan),verify_backing=backing,
                              verify_fenced=fenced,verify_quiescent=quiet,**kw)
         try:
             yield SimpleNamespace(root=root,authority=authority,journal=journal,project=project,
                 lock=project_lock,k=k,plan=plan,old=old,new=new,refresh=refresh,run=run,
-                gates=gates,authorization=a,operation=op,ledger=ledger)
+                gates=gates,authorization=a,operation=op,ledger=ledger,local_approval=local_approval)
         finally:
             for fd in fds:os.close(fd)
 
@@ -259,3 +269,17 @@ def test_selected_receiver_consumes_migrated_lock_identities_and_live_authority(
                              authorization=json.loads(scope.read_protected(authority_file)))
     assert selection.read_bytes()==scope.canonical(value)
     check_side(t,"new")
+
+
+@pytest.mark.parametrize("rollback",[False,True])
+def test_retained_local_install_receipt_is_moved_not_rewritten(target,rollback):
+    t=target
+    original=receiver.credentials._receipt(t.local_approval,status="installed")
+    put(t.old["installed"],canonical(original)+b"\n")
+    t.refresh()
+    interrupt(t,"moved:installed")
+    result=t.run(rollback=rollback)
+    assert result["activation_authorized"] is False
+    check_side(t,"old" if rollback else "new")
+    actual=(t.old if rollback else t.new)["installed"]
+    assert json.loads(actual.read_bytes())==original
