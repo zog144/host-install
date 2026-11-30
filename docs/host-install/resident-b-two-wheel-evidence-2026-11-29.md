@@ -84,3 +84,67 @@ ELF, symlink/physical ownership, installed Host launchers, service and
 storage evidence must be acquired under independent custody. CI bridge/
 manifest/receipt/ELF and signer inputs remain synthetic. No native build,
 install, boot, rollback, service or submission authorized.
+
+## #44 narrow setuptools startup policy and earlier runner refusal (v4)
+
+The independently reviewed v3 draft is superseded by v4, not the historical
+v1 reader. The producer's exact selected resident312-setuptools-final
+stage remains 82.0.1 with source SHA256 7d872682c5d01cfde07da7bccc7b65469d3dca203318515ada1de5eda35efbf9.
+Published reference wheel SHA256 a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb
+is a CI/reference input, not native source provenance. Its 151-byte
+distutils-precedence.pth, _distutils_hack/__init__.py and override.py
+bytes are independently pinned in resident_b_setuptools_hook.py. The
+sole exception is CP312 site-packages/distutils-precedence.pth, root
+owned 0644, with exact reviewed bytes, both exact shim files, and
+complete selected setuptools archive and installed RECORD reconciliation.
+No other .pth, shadow module, extra shim, bytecode or alternate origin is
+accepted. Require the canonical resident312-setuptools-final stage to own
+all the selected wheel RECORD paths and no unrecorded site members.
+The v4 installer separately commits the setuptools archive digest, and
+the selected signed stage and installed observation commit the same
+digest and installed RECORD hash; the four controller/dependency wheels
+and their original observation remain distinct.
+
+Require an independently observed controller startup probe from the
+selected interpreter with -I -B, normal site processing, no
+SETUPTOOLS_USE_DISTUTILS override, selected shim already loaded, exactly
+one DistutilsMetaFinder ahead of the three standard finders, and
+distutils resolving to the selected setuptools/_distutils origin.
+This comparison does not execute the hook or prove physical startup:
+the native protected observer must verify actual wheel/RECORD, complete
+import ancestry, exact bytes and effective launch environment before
+executing the selected probe. Do not infer safe service launch from
+-I alone. No change to native launcher or service activation authority.
+
+The producer's present setuptools installer command omits
+--no-compile-bytecode. Proposed explicit joint policy: retain the
+original source-built wheel and hook, add --no-compile-bytecode to the
+selected setuptools install recipe (as for the two earlier dependencies).
+Do not remove the hook, rewrite RECORD, substitute published PyPI wheel
+for native source output, allow all .pth or trust stale compiled shim
+bytecode. Image-build owns that recipe correction and re-review; until
+then the existing producer may produce an inventory that the reader
+properly refuses. The CI-only tool runs the exact producer build/test
+commands on the SHA-pinned original source with runner interpreter;
+install compares the original recipe and the explicitly proposed
+no-compile variant, with adapted runner prefix. It probes an empty venv
+using the actual selected installed bytes and normal fresh startup.
+The 29-stage signed fixtures incorporate the actual source-built
+setuptools archive, RECORD and measured runner startup; other native
+stage, mount, ELF and signer evidence remains synthetic. Native
+admission still requires actual original source-built wheel custody,
+canonical Build Record, actual full runtime and independently observed
+startup on the destination. Producer review and recipe adjustment
+are outstanding.
+
+Earlier four-wheel artifact 15412682978 (61de99b6), ZIP SHA256
+1bc233e2c31ac6439c3b039977cceb746fef319dd3848bde2b05ca0e7e7aaebd,
+also independently retrieved. All four known archive hashes are now
+explicitly refused by the native predicate before RECORD/launcher
+validation; the dedicated actual artifact job tests the original bytes
+for each. Latest four and older original two denial unchanged.
+The denial list is conservative, not a proof of provenance: deterministic
+native builds might match runner bytes, in which case hold for reviewed
+provenance-based handling, never silently promote CI outputs.
+Both artifact jobs depend on original seven-day retained bytes, with
+explicit repin/retirement required on expiry. No binaries committed.
