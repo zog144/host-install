@@ -15,7 +15,7 @@ import stat
 import uuid
 
 from .state_contract import canonical, digest, fields, identifier, require, sha
-from .state_inspect import metadata
+from .state_inspect import directory, metadata
 from .state_io import ensure_directory, lock, raw, rename_new
 
 SCHEMA = "zog-issuer-record-migration-v1"
@@ -185,6 +185,12 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
         st=os.fstat(project_lock_fd)
         check(_same(st,plan["project_lock"]) and stat.S_ISREG(st.st_mode)
               and st.st_nlink==1 and not st.st_mode & 0o022,"ProjectLock differs")
+        parent=directory(str(Path(plan["project"])/"state"))
+        try:
+            named=os.stat("box-control.lock",dir_fd=parent,follow_symlinks=False)
+            check(_same(named,plan["project_lock"]) and stat.S_ISREG(named.st_mode)
+                  and named.st_nlink==1,"named ProjectLock replaced")
+        finally:os.close(parent)
     with ExitStack() as stack:
         stack.enter_context(lock(journal,"migration.lock"))
         def track(fd):
@@ -200,7 +206,18 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
              for role in ROLES}
         def new(role):
             return records if role in ("provision_lock","installed") else receipts
+        def named(parent,name,fd):
+            if fd is None:
+                return
+            st=os.stat(name,dir_fd=parent,follow_symlinks=False)
+            check(stat.S_ISDIR(st.st_mode) and inode(st)==inode(os.fstat(fd)),
+                  "selected directory replaced")
         def scan():
+            named(authority,"https-receipts",old_receipts)
+            named(authority,"records",record_parent)
+            if record_parent is not None:
+                named(record_parent,k,records)
+            named(old_receipts,k,receipts)
             for parent in (authority,old_receipts):
                 for name in os.listdir(parent):
                     # Refuse pending provisioning/atomic publications for
@@ -266,11 +283,20 @@ def execute(authority, journal, project_lock_fd, plan, approved, *,
         reversed_epoch=raw(journal,"rollback.json")
         check(not (committed and reversed_epoch),"conflicting epoch directions")
         if committed:
+            target={"records":inode(os.fstat(records)) if records is not None else None,
+                    "receipts":inode(os.fstat(receipts)) if receipts is not None else None}
+            check(records is not None and receipts is not None and
+                  raw(journal,"destinations.json")==canonical(target),
+                  "committed destination identities differ")
             check(not rollback and committed==canonical({**intent,"epoch":"per-project"})
                   and "old" not in where.values(),"committed epoch cannot be rolled back")
             os.fsync(journal)
             return {"status":"per-project-epoch-committed","activation_authorized":False}
         if reversed_epoch:
+            target={"records":inode(os.fstat(records)) if records is not None else None,
+                    "receipts":inode(os.fstat(receipts)) if receipts is not None else None}
+            recorded=raw(journal,"destinations.json")
+            check(recorded is None or recorded==canonical(target),"rollback destination identities differ")
             check(rollback and reversed_epoch==canonical({**intent,"epoch":"legacy"})
                   and "new" not in where.values(),"rolled back epoch cannot be reapplied")
             os.fsync(journal)
