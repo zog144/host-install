@@ -47,8 +47,32 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: ${{ matrix.python }}
-      - name: Synthetic test dependencies
-        run: python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' packaging
+      - name: Synthetic test dependencies and exact setuptools reference
+        run: |
+          python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' packaging
+          mkdir -p "$RUNNER_TEMP/setuptools-reference"
+          printf '%s\n' 'setuptools==82.0.1 --hash=sha256:a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb' > "$RUNNER_TEMP/setuptools-requirements.txt"
+          python -m pip download --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/setuptools-requirements.txt" -d "$RUNNER_TEMP/setuptools-reference"
+          python - <<'PY'
+          import hashlib, os, zipfile
+          from pathlib import Path
+          path=Path(os.environ["RUNNER_TEMP"])/"setuptools-reference/setuptools-82.0.1-py3-none-any.whl"
+          with zipfile.ZipFile(path) as z:
+              for n in z.namelist():
+                  if n.endswith(".pth") or n.startswith("_distutils_hack/"):
+                      b=z.read(n)
+                      print(n, len(b), hashlib.sha256(b).hexdigest(), repr(b) if n.endswith(".pth") else "")
+              print("archive members",len(z.namelist()))
+          PY
+          python -m venv --without-pip "$RUNNER_TEMP/setuptools-probe"
+          python -m pip --python "$RUNNER_TEMP/setuptools-probe/bin/python" install --no-index --no-deps --no-compile "$RUNNER_TEMP/setuptools-reference/setuptools-82.0.1-py3-none-any.whl"
+          env -u SETUPTOOLS_USE_DISTUTILS "$RUNNER_TEMP/setuptools-probe/bin/python" -I -B - <<'PY'
+          import sys, _distutils_hack
+          print("startup", [(getattr(f,"__module__",type(f).__module__),getattr(f,"__name__",type(f).__name__)) for f in sys.meta_path])
+          print("shim",_distutils_hack.__file__)
+          import distutils
+          print("distutils",distutils.__file__)
+          PY
       - name: Verify selected source identities and signed reader
         env:
           PYTHONPATH: src
