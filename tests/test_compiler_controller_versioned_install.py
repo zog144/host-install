@@ -1651,12 +1651,12 @@ def test_versioned_sibling_preservation_abrupt_exit_retry_and_restore(setup, bou
                     real_atomic(path, body, mode)
                     os._exit(73)
             return real_atomic(path, body, mode)
-        def interrupted_copy(source, dest, **kwargs):
+        def interrupted_copy(source, dest, *args, **kwargs):
             if boundary == "partial-copy" and Path(source) == sibling:
                 Path(dest).mkdir()
                 (Path(dest) / "partial").write_bytes(b"incomplete")
                 os._exit(73)
-            return real_copy(source, dest, **kwargs)
+            return real_copy(source, dest, *args, **kwargs)
         installer._atomic = interrupted_atomic
         installer.shutil.copytree = interrupted_copy
         try:
