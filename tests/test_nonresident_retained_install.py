@@ -167,3 +167,50 @@ def test_completed_state_configuration_or_selection_drift_holds(target):
     with pytest.raises(StateError):t["apply"]()
     assert b.read_bytes()==b"foreign"
     assert (t["sel"]/install.INTENT).read_bytes()==raw
+
+
+def test_exact_allocated_bundle_feeds_reviewed_migration_without_reissuing_ids(target):
+    t=target
+    if not t["s"]["registries"]:
+        pytest.skip("managed migration requires separately selected registry configuration")
+    from test_retained_managed_identity import Context, record
+    result=t["apply"]()
+    saved=json.loads((t["sel"]/install.INTENT).read_bytes())
+    b=saved["bundle"]
+    pin={"schema":1,"kind":"zog-managed-station-binding","host_id":t["s"]["host_id"],
+         "fingerprint":t["s"]["fingerprint"],"installation_id":result["installation_id"],
+         "state_volume_id":result["state_volume_id"],
+         "authority_id":t["s"]["control_authority"]["authority_id"],
+         "registry_id":t["s"]["registries"][0]["registry_id"],
+         "origin":t["s"]["registries"][0]["origin"],"station_key_id":"a"*64}
+    key=serialization.load_pem_private_key(t["pem"],password=None)
+    plan={"schema":1,"kind":r.PLAN,"migration_id":str(uuid.uuid4()),
+          "binding":r._binding(b,pin),"source":saved["source_witness"],"move":"rename",
+          "public_key":signatures.public_text(key.public_key())}
+    ctx=Context(t["root"]/"state",b)
+    custody=t["root"]/"migration-custody";custody.mkdir(mode=0o700)
+    fds=[directory(str(t["src"])),directory(str(custody)),
+         record(custody,"plan.json",plan),record(custody,"station.json",pin,0o444)]
+    config_before={n:(t["config"]/n).read_bytes() for n in install.NAMES}
+    def installed():
+        assert all((t["config"]/n).read_bytes()==v for n,v in config_before.items())
+        install.prepared_layout(ctx)
+    def fenced():assert t["guards"]["fence"]
+    def apply(**kw):
+        return e.execute(ctx,*fds,approved_plan_sha256=digest(plan),
+                         verify_fenced=fenced,verify_installation=installed,**kw)
+    try:
+        # Precommit interruption and supported rollback keep the local
+        # installation/STATE allocation, restore the original key path.
+        class Stop(BaseException):pass
+        def interrupt(p):
+            if p=="original-renamed":raise Stop()
+        with pytest.raises(Stop):apply(checkpoint=interrupt)
+        assert apply(rollback=True)["status"]=="rolled-back"
+        restored=t["src"]/"identity"
+        assert [restored.stat().st_dev,restored.stat().st_ino]==saved["source_witness"]["identity_inode"]
+        assert (restored/"identity.pem").read_bytes()==t["pem"]
+        assert t["apply"]()==result
+        installed()
+    finally:
+        for fd in [*fds,ctx.fd]:os.close(fd)
