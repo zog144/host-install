@@ -171,13 +171,14 @@ def reconcile(pins,bridge,manifest_raw,graph,receipt_bytes,files,ownership):
     for p,r in root.items():
         if r["kind"]=="symlink":
             need(not p.startswith(("usr/lib/python3.12/","usr/lib/python3.15/"))
-                 and p not in ("usr/lib/python312.zip","usr/lib/python315.zip"),
+                 and p not in ("usr","usr/lib","usr/bin","usr/lib/python3.12","usr/lib/python3.15",
+                               "usr/lib/python312.zip","usr/lib/python315.zip"),
                  "unverified import-path alias")
     alias=root.get("usr/bin/python3")
     need(alias is not None and alias["kind"]=="symlink" and alias["target"]=="python3.15",
          "wrong canonical Host interpreter alias")
     receipts={n:json_object(raw,canonical_required=True) for n,raw in receipt_bytes.items()}
-    output_ids=set();result_ids=set();stage_outputs={}
+    output_ids=set();result_ids=set();stage_outputs={};runtime_file_owners={}
     for stage,receipt in receipts.items():
         observation=bridge["stages"][stage]
         exact(observation,STAGE_FIELDS,"canonical stage observation")
@@ -213,6 +214,9 @@ def reconcile(pins,bridge,manifest_raw,graph,receipt_bytes,files,ownership):
                          "missing verified composed Info index")
                 else:
                     need(root.get(p)==r,"package inventory differs from canonical generation")
+                    if r["kind"]=="file":
+                        need(p not in runtime_file_owners,"overlapping canonical runtime file ownership")
+                        runtime_file_owners[p]=stage
     for p,owner in ownership.items():
         stage=STAGES[owner]
         need(stage in runtime and p in stage_outputs[stage]
@@ -233,6 +237,11 @@ def reconcile(pins,bridge,manifest_raw,graph,receipt_bytes,files,ownership):
             if p.startswith("usr/lib/python"+abi+"/lib-dynload/") or p in (
                 "usr/bin/python"+abi,"usr/lib/libpython"+abi+".so.1.0"):
                 expected=stage
+        if p=="usr/bin/host-install":expected="host-install-final"
+        elif p in ("usr/bin/host-discover","usr/bin/host-discover-recovery","usr/bin/host-discover-supervisor"):
+            expected="host-discover-final"
+        elif p=="usr/lib/systemd/system/zog-root-control.service":expected="root-control-final"
         if expected is not None:
             need(expected in runtime and stage_outputs[expected].get(p)==root[p],
                  "selected runtime bytes not in canonical package output")
+    return runtime_file_owners
