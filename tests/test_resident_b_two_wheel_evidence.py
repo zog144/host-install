@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from zog.host_install import resident_b_two_wheel_evidence as h
 from zog.host_install import resident_b_stage_binding as binding
+from zog.host_install import resident_b_setuptools_hook as setup
 
 def load(path,name):
     spec=importlib.util.spec_from_file_location(name,path)
@@ -148,6 +149,24 @@ def candidate(tmp_path):
             "sys_path":["/usr/lib/python"+abi,"/usr/lib/python"+abi+"/lib-dynload","/"+prefix.rstrip("/")],"imports":imports,
             "launchers":scripts,"elf_roots":roots,"elf":elf}
     controller=runtime(False); host=runtime(True); put(h.UNIT)
+    selected_setup=os.environ.get("ZOG_RESIDENT_B_SETUPTOOLS")
+    if not selected_setup:
+        if os.environ.get("REQUIRE_RESIDENT_AGGREGATE_SOURCES")=="1":
+            pytest.fail("dedicated successor gate requires actual selected setuptools wheel")
+        pytest.skip("selected setuptools wheel exercised in dedicated gate")
+    setup_root=Path(selected_setup)
+    setup_site=Path((setup_root/"site-path.txt").read_text())
+    setup_raw=(setup_root/"setuptools-82.0.1-py3-none-any.whl").read_bytes()
+    setup_record=(setup_site/setup.RECORD).read_bytes()
+    setup_owners=set()
+    for p in setup_site.rglob("*"):
+        if p.is_file():
+            member=h.PREFIX+p.relative_to(setup_site).as_posix()
+            put(member,p.read_bytes(),p.stat().st_mode&0o777)
+            setup_owners.add(member)
+    controller["setuptools_startup"]=json.loads((setup_root/"startup.json").read_text())
+    setup_claim={"archive_sha256":h.digest(setup_raw),"record_sha256":h.digest(setup_record),
+                 "record_members":len(setup_owners)}
     # Construct a strictly synthetic canonical generation. The independent
     # producer bridge is modelled here; no real Build Record store is present.
     runtime_stages=binding.closure(graph,binding.ROOT_STAGES,runtime_only=True)
@@ -158,7 +177,8 @@ def candidate(tmp_path):
         for p in h._record(records[n],dist,installed=True,script=n if n in h.ENTRIES else None):
             owners[p]=n
     for p,v in files.items():
-        if p in owners: stage=h.STAGES[owners[p]]
+        if p in setup_owners: stage=setup.STAGE
+        elif p in owners: stage=h.STAGES[owners[p]]
         elif p.startswith(h.HOST_PREFIX+"cryptography/"):stage="python-cryptography-final"
         elif p.startswith(h.HOST_PREFIX+"zog/host_install/") or p=="usr/bin/host-install":stage="host-install-final"
         elif p.startswith(h.HOST_PREFIX+"zog/host_identify/"):stage="host-identify-final"
@@ -230,20 +250,23 @@ def candidate(tmp_path):
         row={"context":ctx,"producer":h.PRODUCER,"stage":n,
              "canonical_receipt_sha256":bridge_stages[n]["canonical_receipt_sha256"],
              "output_manifest_sha256":bridge_stages[n]["output_manifest_sha256"],"dependencies":edges,
-             "wheel_sha256":wheels[matching[0]]["archive_sha256"] if matching else None,
+             "wheel_sha256":wheels[matching[0]]["archive_sha256"] if matching else (
+                 setup_claim["archive_sha256"] if n==setup.STAGE else None),
              "bridge_sha256":pins["bridge_sha256"],"canonical_stage":bridge_stages[n],
              "status":"observed-package-receipt-no-activation"}
         stage_envelopes[n]=sign("package",row)
         return h.commitment(stage_envelopes[n])
     stage_hashes={n:stage(n) for n in graph}
     for n,w in wheels.items(): w["stage_receipt_sha256"]=stage_hashes[h.STAGES[n]]
+    setup_claim["stage_receipt_sha256"]=stage_hashes[setup.STAGE]
     selection={"context":ctx,"producer":h.PRODUCER,"controller_sources":{
         n:{k:v[k] for k in ("revision","archive_sha256")} for n,v in h.CONTROLLERS.items()},
         **{k:pins[k] for k in ("corrected_predecessor","compiler_receipt_sha256","compiler_project_id","compiler_operation_id",
            "native_admission","bridge_sha256","generation_record","generation_project_id","generation_host_id")},
         "stage_graph":graph,"status":"selected-input-no-activation"}
     installed={"context":ctx,"producer_observation":observation,"files":files,"wheels":wheels,
-        "controller_runtime":controller,"host_runtime":host,"stage_receipts":stage_hashes,"status":"observed-no-activation"}
+        "controller_runtime":controller,"host_runtime":host,"stage_receipts":stage_hashes,
+        "setuptools":setup_claim,"status":"observed-no-activation"}
     mount={"context":ctx,"root_read_only":True,"state_mount_verified":True,
         "applications_mount_verified":True,"state_mode":0o755,"state_uid":0,"state_gid":0,
         "private_state_mode":0o700,"root_control_unit_sha256":files[h.UNIT]["sha256"],
@@ -255,13 +278,15 @@ def candidate(tmp_path):
         claim={"context":ctx,"producer":h.PRODUCER,
             **{r+"_sha256":h.commitment(bundle[r]) for r in ("selection","installed","mount")},
             "wheel_archives":{n:w["archive_sha256"] for n,w in wheels.items()},
-            "stage_receipts":stage_hashes,"bridge_sha256":pins["bridge_sha256"],"status":"observed-no-activation"}
+            "stage_receipts":stage_hashes,"bridge_sha256":pins["bridge_sha256"],
+            "setuptools_archive_sha256":setup_claim["archive_sha256"],"status":"observed-no-activation"}
         bundle["installer"]=sign("installer",claim)
         pins["installer_receipt_sha256"]=h.commitment(bundle["installer"])
     reseal()
     args={"wheel_archives":archives,"installed_records":records,
           "package_receipts":stage_envelopes,"canonical_package_receipts":raw_receipts,
-          "canonical_manifest":manifest_raw,"canonical_bridge":bridge}
+          "canonical_manifest":manifest_raw,"canonical_bridge":bridge,
+          "setuptools_archive":setup_raw,"setuptools_record":setup_record}
     return bundle,pins,args,sign,reseal
 
 def test_successor_accepts_only_consistency(candidate):
@@ -371,3 +396,46 @@ def test_exact_four_wheel_runner_artifact():
     assert out["installed_member_count"]==227
     assert all(out[k] is False for k in h.AUTHORITY)
     with pytest.raises(h.HandoffDenied):runner.audit(raw+b"foreign")
+
+
+@pytest.mark.parametrize("case",["hook-mode","hook-hash","shim-hash","shim-shadow","foreign-pth",
+                                  "host-hook","startup-meta","startup-env","startup-origin","archive","record","stage"])
+def test_setuptools_hook_is_exact_and_stage_bound(candidate,case):
+    b,p,a,sign,reseal=candidate
+    claim=copy.deepcopy(b["installed"]["claim"])
+    if case=="hook-mode":claim["files"][setup.HOOK]["mode"]=0o755
+    elif case=="hook-hash":claim["files"][setup.HOOK]["sha256"]="a"*64
+    elif case=="shim-hash":claim["files"][h.PREFIX+"_distutils_hack/__init__.py"]["sha256"]="a"*64
+    elif case in ("shim-shadow","foreign-pth","host-hook"):
+        path={"shim-shadow":"usr/lib/python3.12/_distutils_hack.py",
+              "foreign-pth":h.PREFIX+"other.pth","host-hook":h.HOST_PREFIX+"distutils-precedence.pth"}[case]
+        claim["files"][path]={"sha256":"a"*64,"size":1,"mode":0o644,"uid":0,"gid":0}
+    elif case=="startup-meta":claim["controller_runtime"]["setuptools_startup"]["meta_path"].append(["foreign","Finder"])
+    elif case=="startup-env":claim["controller_runtime"]["setuptools_startup"]["setuptools_use_distutils"]="stdlib"
+    elif case=="startup-origin":claim["controller_runtime"]["setuptools_startup"]["shim_origin"]="usr/lib/python3.12/_distutils_hack.py"
+    elif case=="archive":a["setuptools_archive"]+=b"foreign"
+    elif case=="record":a["setuptools_record"]+=b"foreign"
+    elif case=="stage":claim["setuptools"]["stage_receipt_sha256"]="f"*64
+    b["installed"]=sign("installed",claim);reseal()
+    with pytest.raises(h.HandoffDenied):h.verify(b,p,**a)
+
+
+def test_exact_earlier_four_runner_archives_refused():
+    selected=os.environ.get("ZOG_RESIDENT_B_EARLIER_ARTIFACT")
+    if not selected:
+        if os.environ.get("REQUIRE_RESIDENT_B_ARTIFACT")=="1":
+            pytest.fail("exact earlier artifact required")
+        pytest.skip("earlier artifact exercised in dedicated short-retention lane")
+    raw=Path(selected).read_bytes()
+    assert h.digest(raw)==h.EARLIER_RUNNER_ARTIFACT_SHA
+    with zipfile.ZipFile(io.BytesIO(raw)) as artifact:
+        for name,expected in h.EARLIER_RUNNER_WHEELS.items():
+            version=h.VERSIONS[name]
+            basename=name.replace("-","_")+"-"+version+"-py3-none-any.whl"
+            archive=artifact.read(basename)
+            record=artifact.read(name+".installed.RECORD")
+            assert h.digest(archive)==expected
+            claim=dict(archive_sha256=expected,record_sha256=h.digest(record),
+                       metadata_sha256="a"*64,record_members=0,stage_receipt_sha256="b"*64)
+            with pytest.raises(h.HandoffDenied,match="known CI/surrogate wheel archive"):
+                h._wheel(name,archive,record,claim,{})
