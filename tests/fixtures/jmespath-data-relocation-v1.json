@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "policy_id": "zog.receiver-wheel.data-relocation.jmespath-1.1.0.v1",
+  "status": "PROPOSED_FOR_HOST_INSTALL_REVIEW_NOT_ACCEPTED_CAPSULE",
+  "scope": "EXACT_WHEEL_AND_ONE_MEMBER_ONLY",
+  "wheel": {
+    "distribution": "jmespath",
+    "version": "1.1.0",
+    "filename": "jmespath-1.1.0-py3-none-any.whl",
+    "sha256": "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64"
+  },
+  "member": {
+    "source": "jmespath-1.1.0.data/scripts/jp.py",
+    "sha256": "3c33be32db89ef63e1efceabd80c34e70679ab6d86260b9ebfd1b4c415e8388f",
+    "size": 1685,
+    "wheel_zip_mode": "100755",
+    "record_hash": "sha256=PDO-MtuJ72Ph786r2Aw05wZ5q22GJguev9G0xBXoOI8"
+  },
+  "handling": {
+    "destination": "evidence/noninstalled-wheel-scripts/jmespath-1.1.0/jp.py",
+    "destination_mode": "0444",
+    "runtime_path": "NOT_INSTALLED",
+    "import_path": "FORBIDDEN",
+    "executable_search_path": "FORBIDDEN",
+    "preserve_original_wheel": true,
+    "record_signed_receipt": true,
+    "allow_other_data_members": false,
+    "extracted_copy": "exact bytes of the archived member; no patching or repacking"
+  },
+  "constraints": [
+    "No generic .data policy exemption",
+    "Original RECORD and all ZIP members remain independently verified",
+    "Version/file/sha/mode changes are hard failures",
+    "Host-install must accept versioned policy explicitly before receiver installation",
+    "Relocated content remains evidence only and is never executable",
+    "No unsigned / omitted file may be silently treated as successfully installed"
+  ],
+  "approval": {
+    "host_install": "PENDING",
+    "root_control": "PENDING",
+    "original_compiler_provenance": "PENDING",
+    "native_install": "NO_GO"
+  }
+}
