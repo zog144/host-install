@@ -145,7 +145,7 @@ def candidate(tmp_path):
             scripts[n]={"interpreter":"/"+exe,"sha256":files[p]["sha256"]}
         return {"version":"3.15.0rc2" if host else "3.12.16","soabi":soabi,
             "executable":exe,"resolved_executable":resolved,"isolated":True,
-            "sys_path":["/usr/lib/python"+abi,"/"+prefix.rstrip("/")],"imports":imports,
+            "sys_path":["/usr/lib/python"+abi,"/usr/lib/python"+abi+"/lib-dynload","/"+prefix.rstrip("/")],"imports":imports,
             "launchers":scripts,"elf_roots":roots,"elf":elf}
     controller=runtime(False); host=runtime(True); put(h.UNIT)
     # Construct a strictly synthetic canonical generation. The independent
@@ -286,7 +286,7 @@ def test_unbound_evidence_denied(candidate,case):
     with pytest.raises(h.HandoffDenied): h.verify(b,p,**a)
 
 @pytest.mark.parametrize("case",["wrong-python","import","loader","shadow","owner","record-map","foreign-host","unit","stage-graph",
-    "dbus-shadow","zog-sibling","extension-shadow","stdlib-shadow","pth","zip-shadow","host-rust","host-rust-edge","host-ssl","native-root","compiler","foreign-generation-record","foreign-producer"])
+    "dbus-shadow","zog-sibling","extension-shadow","stdlib-shadow","pth","zip-shadow","host-rust","host-rust-file","host-rust-edge","host-ssl","native-root","import-path-order","compiler","foreign-generation-record","foreign-producer"])
 def test_even_resigned_inconsistent_evidence_denied(candidate,case):
     b,p,a,sign,reseal=candidate
     role="installed"
@@ -302,6 +302,8 @@ def test_even_resigned_inconsistent_evidence_denied(candidate,case):
               "zip-shadow":"usr/lib/python312.zip"}[case]
         claim["files"][path]={"sha256":"a"*64,"size":1,"mode":0o644,"uid":0,"gid":0}
     elif case=="host-rust":del claim["host_runtime"]["imports"]["cryptography.hazmat.bindings._rust"]
+    elif case=="host-rust-file":del claim["files"][claim["host_runtime"]["imports"]["cryptography.hazmat.bindings._rust"]]
+    elif case=="import-path-order":claim["controller_runtime"]["sys_path"].reverse()
     elif case=="host-rust-edge":
         rt=claim["host_runtime"];rt["elf"][rt["imports"]["cryptography.hazmat.bindings._rust"]]["needed"]={}
     elif case=="host-ssl":del claim["host_runtime"]["imports"]["_ssl"]
