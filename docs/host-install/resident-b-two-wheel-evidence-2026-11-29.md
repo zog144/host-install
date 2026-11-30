@@ -5,3 +5,82 @@ Source-only candidate stacked on historical PR25. The original resident_b_eviden
 The reader consumes archive bytes and installed RECORD bytes for box-control, root-control, image-build and dbus-next. It checks exact source blob/mode and rights bytes for the two controllers, distinct RECORD ownership, archive RECORD hashes/sizes, installed RECORD hashes/sizes against archive members and the signed root-owned installed inventory, exact selected controller script and entrypoint, metadata dependencies, no aggregate/overlapping or unrecorded controller files. It reconciles the actual producer observation schema with its two RECORD inventories and ownership map. Separate signed stage observations bind original canonical package receipt bytes and dependency-edge receipt hashes to the 29-node reviewed graph; stage output-manifest digest is a signed reference, not independently parsed canonical Build Record evidence. The runtime claims bind the two interpreter paths, versions, SOABI, isolated sys.path, effective import origins, selected launcher digests and the measured ELF interpreter/SONAME/DT_NEEDED graph to the same installed inventory. Mount observation must preserve root read-only, distinct STATE/APPLICATIONS and inert unit. No result authorizes installation, generation, boot, service, rollback or submission.
 
 The native observer must independently measure full inventory including alias/symlink and physical ownership, ELF loader closure and actual import origins, canonical package receipt provenance and immutable rootfs manifest relationship, Host launcher bytes and service-visible runtime, live kernel storage and STATE/APPLICATIONS, and authenticate protected pins and signer custody. This reader is a source reconciliation predicate, not that observer. It does not accept opaque receipt hashes as proof of native provenance. The exact producer source CI fixture is used for controller source bytes and observation; dependency wheels, ELF, storage, receipt bytes and signatures are synthetic. No actual native wheels or corrected Boot A generation available. The dependency recipes currently still use installer without --no-compile-bytecode; any unrecorded dependency namespace bytecode is rejected here, so producer must reconcile before native installation. New strict archive/member format and stage-claim envelope need cross-owner review against actual native outputs. Historical input reader remains available. Native HOLD.
+
+## #44 follow-up — canonical stage binding v3 (2026-11-30)
+
+Supersedes the draft v2 successor above, not the historical
+resident_b_evidence_handoff.py v1. Exact image-build producer
+3312bbbdd30f8302ee67d1a7065360b4dc05d253. The four reviewed source pins and
+29-stage DAG remain distinct from any native acceptance.
+
+Actual CI artifact 15412063174, run 46493042874, ZIP SHA256
+5065b00c797fee9fa110ef6cbd9f01681151da4c1c69b791def91539e50ba4b7
+was downloaded independently. The new runner-only audit exercises the
+same wheel/RECORD verification predicate on the four original ZIP
+archives, 227 raw installed RECORD members (62 box, 36 root, 99
+image-build, 30 dbus-next), unmodified runner launchers, normalized
+metadata and the exact ownership map. It verifies exact archive hashes,
+source blobs/rights, original RECORD hashes/sizes, archive member bytes,
+entry points and raw installed RECORD relationships. It does not rewrite
+runner script or RECORD bytes. Archive evidence reconstructs a member
+byte map; full actual installed mode/uid/gid evidence is absent, so modes
+are source/expected fixture values, not physical observation. All four
+known artifact archives are refused by the native wheel predicate; no
+signed native handoff is built from this fixture. The short-retention
+artifact CI lane is separate from durable synthetic regression jobs;
+after expiry it must be explicitly repinned or retired, never silently
+replaced with rebuilt/repacked bytes. No compiled artifacts committed.
+
+The v3 signed selection and installer claim now carry a separate
+independently pinned canonical bridge commitment. The selection also
+carries original generation record/project/host pins and the corrected
+Boot A and original compiler/operation admission pins. Each signed
+package claim carries the identical bridge commitment and exact stage
+observation (membership, receipt/output-inventory digests, recipe
+fingerprint, package identity, canonical output/result references and
+transitive dependency identities/bindings) in addition to the original
+direct signed receipt DAG and actual wheel archive commitment. The
+consumer additionally requires the original canonical manifest bytes
+and all 29 original canonical package receipt bytes. It recomputes
+generation ID from manifest inputs; matches manifest raw digest, record
+and producer identities; verifies exact source targets and runtime vs
+reachable-build-only membership; compares every canonical receipt and
+output inventory, provenance uniqueness, identities and dependency
+closure. It matches runtime receipts to manifest packages, regular usr
+file digests and modes to the complete signed installed file map,
+exclusive canonical stage ownership to each of the 227 wheel RECORD
+paths, Host package outputs to their stage, and native OpenSSL/SQLite
+dependency targets to their canonical stage. Composed Info index is
+handled as producer contract specifies. No build-only stage is fabricated
+as an installed package. The destination signed context remains the same
+Host/installation/operation/generation/STATE/APPLICATIONS/slot across
+all claims; producer Project/Host, original compiler Project/Host and
+destination Host are different roles and never inferred equal.
+
+Namespace checks now reject module siblings, ABI-extension shadows,
+stdlib shadows, unrecorded selected package members, aggregate and
+import-path hooks, uninspected import ZIPs and import ancestry symlinks.
+Require ordered isolated sys.path, the canonical python3 alias, both
+Python versions' _ssl/_sqlite3/_hashlib origins, Host cryptography's
+_rust native extension, complete observed extension roots and resolved
+ELF graph, shared selected OpenSSL linkage and canonical native library
+ownership. The negative fixtures re-sign incorrect stage/record/recipe/
+dependency/producer/compiler claims, add shadow paths and remove native
+extension/file/root/edge evidence. The reader compares signed reports
+and canonical bytes: it does not execute imports, parse actual ELF bytes
+or authenticate physical mounts.
+
+Native prerequisites are still HOLD. Protected caller must run the
+exact independently reviewed producer bridge observe() against reopened
+canonical Build Record, actual original recipe directory and independently
+selected generation/manifest digest (not a submitted JSON shape), and
+independently authenticate the original compiler signed receipt and
+protected original operation evidence, plus corrected Boot A manifest/
+archive/package receipts using native admission. The consumer pins
+those readback commitments; it does not substitute for the producer's
+canonical store verifier or prove an operation by its UUID. Native
+original wheel archives must be retained at build time; actual native
+ELF, symlink/physical ownership, installed Host launchers, service and
+storage evidence must be acquired under independent custody. CI bridge/
+manifest/receipt/ELF and signer inputs remain synthetic. No native build,
+install, boot, rollback, service or submission authorized.
