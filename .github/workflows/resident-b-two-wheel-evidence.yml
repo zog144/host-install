@@ -5,11 +5,14 @@ on:
   pull_request:
     paths:
       - 'src/zog/host_install/resident_b_two_wheel*.py'
+      - 'src/zog/host_install/resident_b_stage_binding.py'
+      - 'src/zog/host_install/resident_b_runner_artifact.py'
       - 'tests/test_resident_b_two_wheel_evidence.py'
       - '.github/workflows/resident-b-two-wheel-evidence.yml'
       - 'docs/host-install/resident-b-two-wheel-evidence-2026-11-29.md'
 permissions:
   contents: read
+  actions: read
 jobs:
   signed-successor:
     runs-on: ubuntu-latest
@@ -26,7 +29,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: b148edfe81932fc22e8be8c6f7d966e8cf9330a2
+          ref: 3312bbbdd30f8302ee67d1a7065360b4dc05d253
           path: producer
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -52,10 +55,44 @@ jobs:
           ZOG_RESIDENT_B_PRODUCER: producer
           REQUIRE_RESIDENT_AGGREGATE_SOURCES: '1'
         run: |
-          test "$(git -C producer rev-parse HEAD)" = b148edfe81932fc22e8be8c6f7d966e8cf9330a2
+          test "$(git -C producer rev-parse HEAD)" = 3312bbbdd30f8302ee67d1a7065360b4dc05d253
           test "$(git -C producer/companions/resident-b-selected-box rev-parse HEAD)" = b5903779e72ea852a125a268dcd35189339dc4ae
           test "$(git -C producer/companions/resident-b-selected-root rev-parse HEAD)" = 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
           python -m pytest -q tests/test_resident_b_two_wheel_evidence.py tests/test_resident_b_evidence_handoff.py
       - name: Source-only result
         if: always()
         run: echo 'Synthetic keys, receipt bytes, dependency wheels, mount and ELF observations; no native authority or physical inspection.' >> "$GITHUB_STEP_SUMMARY"
+
+  retained-artifact-readback:
+    # The producer artifact has seven-day retention. This lane is deliberately
+    # separate from the durable synthetic schema regression lane.
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' packaging
+      - name: Download exact unmodified producer ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/zog144/image-build/actions/artifacts/15412063174/zip > "$RUNNER_TEMP/resident-b-runner.zip"
+          echo "5065b00c797fee9fa110ef6cbd9f01681151da4c1c69b791def91539e50ba4b7  $RUNNER_TEMP/resident-b-runner.zip" | sha256sum -c -
+      - name: Shared wheel predicate on four genuine archives and raw RECORDs
+        env:
+          PYTHONPATH: src
+          REQUIRE_RESIDENT_B_ARTIFACT: '1'
+        run: |
+          export ZOG_RESIDENT_B_ARTIFACT="$RUNNER_TEMP/resident-b-runner.zip"
+          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py -k exact_four_wheel_runner_artifact
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from zog.host_install.resident_b_runner_artifact import audit
+          print(json.dumps(audit(Path(os.environ['ZOG_RESIDENT_B_ARTIFACT']).read_bytes()), sort_keys=True))
+          PY
