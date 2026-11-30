@@ -7,6 +7,8 @@ on:
       - 'src/zog/host_install/resident_b_two_wheel*.py'
       - 'src/zog/host_install/resident_b_stage_binding.py'
       - 'src/zog/host_install/resident_b_runner_artifact.py'
+      - 'src/zog/host_install/resident_b_setuptools_hook.py'
+      - 'tools/test_resident_b_setuptools_hook.py'
       - 'tests/test_resident_b_two_wheel_evidence.py'
       - '.github/workflows/resident-b-two-wheel-evidence.yml'
       - 'docs/host-install/resident-b-two-wheel-evidence-2026-11-29.md'
@@ -49,7 +51,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Synthetic test dependencies and exact setuptools reference
         run: |
-          python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' packaging
+          python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' 'packaging==26.3' 'installer==1.0.1' 'wheel==0.48.0'
           mkdir -p "$RUNNER_TEMP/setuptools-reference"
           printf '%s\n' 'setuptools==82.0.1 --hash=sha256:a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb' > "$RUNNER_TEMP/setuptools-requirements.txt"
           python -m pip download --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/setuptools-requirements.txt" -d "$RUNNER_TEMP/setuptools-reference"
@@ -73,12 +75,15 @@ jobs:
           import distutils
           print("distutils",distutils.__file__)
           PY
+      - name: Build selected setuptools source and measure exact installed startup
+        run: python tools/test_resident_b_setuptools_hook.py producer "$RUNNER_TEMP/setuptools-source" "$RUNNER_TEMP/setuptools-reference/setuptools-82.0.1-py3-none-any.whl"
       - name: Verify selected source identities and signed reader
         env:
           PYTHONPATH: src
           ZOG_RESIDENT_B_PRODUCER: producer
           REQUIRE_RESIDENT_AGGREGATE_SOURCES: '1'
         run: |
+          export ZOG_RESIDENT_B_SETUPTOOLS="$RUNNER_TEMP/setuptools-source"
           test "$(git -C producer rev-parse HEAD)" = 3312bbbdd30f8302ee67d1a7065360b4dc05d253
           test "$(git -C producer/companions/resident-b-selected-box rev-parse HEAD)" = b5903779e72ea852a125a268dcd35189339dc4ae
           test "$(git -C producer/companions/resident-b-selected-root rev-parse HEAD)" = 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
@@ -107,13 +112,16 @@ jobs:
         run: |
           gh api repos/zog144/image-build/actions/artifacts/15412063174/zip > "$RUNNER_TEMP/resident-b-runner.zip"
           echo "5065b00c797fee9fa110ef6cbd9f01681151da4c1c69b791def91539e50ba4b7  $RUNNER_TEMP/resident-b-runner.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15412682978/zip > "$RUNNER_TEMP/resident-b-earlier.zip"
+          echo "1bc233e2c31ac6439c3b039977cceb746fef319dd3848bde2b05ca0e7e7aaebd  $RUNNER_TEMP/resident-b-earlier.zip" | sha256sum -c -
       - name: Shared wheel predicate on four genuine archives and raw RECORDs
         env:
           PYTHONPATH: src
           REQUIRE_RESIDENT_B_ARTIFACT: '1'
         run: |
           export ZOG_RESIDENT_B_ARTIFACT="$RUNNER_TEMP/resident-b-runner.zip"
-          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py -k exact_four_wheel_runner_artifact
+          export ZOG_RESIDENT_B_EARLIER_ARTIFACT="$RUNNER_TEMP/resident-b-earlier.zip"
+          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py -k "exact_four_wheel_runner_artifact or exact_earlier_four_runner_archives_refused"
           python - <<'PY'
           import json, os
           from pathlib import Path
