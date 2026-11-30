@@ -279,6 +279,8 @@ def ingress(root,fd):
          "ingress must be unprivileged")
     from http.server import BaseHTTPRequestHandler,HTTPServer
     from zog.station_access import credential_v1_https_ingress as app
+    for protected in ("station/authority-key.pem","receiver/host-key.pem","station/authorization.json"):
+        need(not os.access(root/protected,os.R_OK),"ingress has access to private role data")
     need(app.ENABLED not in os.environ,"ambient ingress activation")
     os.environ[app.ENABLED]="1"
     os.environ[app.SOCKET_PATH]=str(root/"socket/broker.sock")
@@ -467,12 +469,27 @@ def run_case(case):
             return load(paths[0])
         try:
             b=start_broker();i=start_ingress()
-            # Non-selected Unix peer is rejected by actual SO_PEERCRED.
+            # A valid signed delivery request from the wrong Unix UID
+            # must never reach the real authority handler or reserve a row.
+            from zog.host_identify import credential_delivery as cd
+            from zog.root_control import issuer_https_receiver as r
+            from zog.station_access import credential_v1_https_ingress as app
+            probe=r._new_request(original,cd.new_ledger(original))
+            signed=cd.prepare_request(original["issuer"]+PATH,probe,original,
+                                      key(root/"receiver/host-key.pem"))
+            frame=app._frame(PATH,signed.body,
+                             {h:signed.headers[h] for h in app.HEADERS})
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as other:
                 other.settimeout(5)
                 other.connect(str(root/"socket/broker.sock"))
-                other.shutdown(socket.SHUT_WR)
-                need(other.recv(1)==b"","root peer incorrectly admitted")
+                try:
+                    other.sendall(frame)
+                    other.shutdown(socket.SHUT_WR)
+                    need(other.recv(1)==b"","root peer incorrectly admitted")
+                except (BrokenPipeError,ConnectionResetError):
+                    pass  # broker may close before reading the forbidden frame
+            need(count(root/"station/post-count")==count(root/"station/vault-count")==0,
+                 "wrong UID reached authority handler")
             first=call("receiver","receive")
             need(first["status"]=="hold","fault did not interrupt receiver")
             if case.startswith("cancel"):
@@ -529,7 +546,7 @@ def run_case(case):
                     "receiver_pids":[terminal["pid"],recovery["pid"]],
                     "vault_reads":1,"delivery_emissions":1,"installs":installs,
                     "posts":posts,"station_status":want,"nonce_after_commit":case.endswith("after-commit"),
-                    "fresh_recovery_nonce":True,"real_tls":True,"real_unix_peer":True,
+                    "fresh_recovery_nonce":True,"real_tls":True,"real_unix_peer":True,"valid_wrong_peer_rejected":True,
                     "reboot":"NOT_RUN","native_admission":"SIMULATED","production_activation_authorized":False}
         finally:
             for p in reversed(children):stop(p)
