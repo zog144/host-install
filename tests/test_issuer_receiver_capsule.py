@@ -44,7 +44,7 @@ def rows(root):
 def build_wheel(root, name, modules, dependencies, *, corrupt_record=False):
     stem = name.replace("-", "_") + "-1.0.dist-info"
     files = dict(modules)
-    requirements = [dep + "==1.0" for dep in dependencies]
+    requirements = [dep + ("==1.1.0" if dep == "jmespath" else "==1.0") for dep in dependencies]
     files[stem + "/METADATA"] = (
         "Metadata-Version: 2.1\nName: " + name + "\nVersion: 1.0\n"
         "Requires-Python: >=3.12\n" +
@@ -69,11 +69,11 @@ def build_wheel(root, name, modules, dependencies, *, corrupt_record=False):
     return {"distribution": name, "version": "1.0", "archive": archive,
             "sha256": v.sha((root / archive).read_bytes()),
             "requires_python": ">=3.12", "requires_dist": requirements,
-            "active_dependencies": {n: "1.0" for n in dependencies},
+            "active_dependencies": {n: ("1.1.0" if n == "jmespath" else "1.0") for n in dependencies},
             "build_evidence_sha256": v.sha(evidence.read_bytes())}
 
 
-def fixture(root, *, bad_record=False, hook=False, missing_dep=False):
+def fixture(root, *, bad_record=False, hook=False, missing_dep=False, relocate=False):
     checkout = Path(os.environ["ROOT_CONTROL_CROSS_HOST_SOURCE"])
     source = checkout / "src/zog/root_control"
     critical = {path: (source / Path(path).name).read_bytes() for path in v.CRITICAL}
@@ -95,14 +95,18 @@ def fixture(root, *, bad_record=False, hook=False, missing_dep=False):
                                   ["synthetic-dep"] if name == "root-control" else [],
                                   corrupt_record=bad_record and name == "root-control"))
     if not missing_dep:
-        wheels.append(build_wheel(root, "synthetic-dep", {"synthetic_dep.py":trap}, []))
+        wheels.append(build_wheel(root, "synthetic-dep", {"synthetic_dep.py":trap}, ["jmespath"] if relocate else []))
+    if relocate:
+        wheels.append(actual_jmespath(root))
     res = {"schema":"zog-issuer-receiver-reviewed-dependency-resolution-v1",
            "python":"3.12","platform":"linux-x86_64",
            "wheels": {w["distribution"]:{k:w[k] for k in (
                "version","sha256","requires_python","requires_dist","active_dependencies",
                "build_evidence_sha256")} for w in wheels}}
     record = put(root, "evidence/dependency-resolution.json", v.canonical(res))
-    return {"schema":v.SCHEMA,"source_revisions":v.SOURCE,
+    return {"schema":v.RELOCATION_SCHEMA if relocate else v.SCHEMA,
+            **({"relocation_receipt_sha256":v.RELOCATION_RECEIPT_SHA} if relocate else {}),
+            "source_revisions":v.SOURCE,
             "dependency_resolution_sha256":v.sha(record.read_bytes()),
             "interpreter":v.INTERPRETER,"import_paths":v.PATHS,
             "wheels":wheels,"files":rows(root)}
@@ -182,4 +186,111 @@ def test_rehashed_invalid_wheel_or_dependency_lock_still_holds(mode):
         m = fixture(root, bad_record=mode=="bad-record", hook=mode=="pth",
                     missing_dep=mode=="missing-dep")
         with pytest.raises(v.Hold):
+            verify(root, m)
+
+
+def actual_jmespath(root):
+    from email.parser import BytesParser
+    wheel_path = os.environ.get("ZOG_JMESPATH_WHEEL")
+    if not wheel_path:
+        if os.environ.get("REQUIRE_JMESPATH_FIXTURE") == "1":
+            pytest.fail("exact upstream wheel required in dedicated gate")
+        pytest.skip("exact upstream wheel exercised by dedicated gate")
+    archive = Path(wheel_path).read_bytes()
+    assert v.sha(archive) == v.RELOCATION_ARCHIVE_SHA
+    put(root, v.RELOCATION_ARCHIVE, archive)
+    with zipfile.ZipFile(io.BytesIO(archive)) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            data = z.read(info)
+            if info.filename == v.RELOCATION_MEMBER:
+                put(root, v.RELOCATION_DEST, data, 0o444)
+            else:
+                put(root, v.SITE + "/" + info.filename, data)
+        record = z.read("jmespath-1.1.0.dist-info/RECORD")
+        msg = BytesParser().parsebytes(z.read("jmespath-1.1.0.dist-info/METADATA"))
+    policy_path = Path(__file__).parent / "fixtures/jmespath-data-relocation-v1.json"
+    policy_raw = policy_path.read_bytes()
+    policy = json.loads(policy_raw)
+    receipt = {
+        "schema": 1,
+        "status": "NONINSTALLED_EVIDENCE_ONLY_NOT_RECEIVER_ACCEPTANCE",
+        "source_policy_sha256": v.sha(policy_raw),
+        "original_wheel": policy["wheel"],
+        "original_record_sha256": v.sha(record),
+        "original_member": policy["member"],
+        "noninstalled_evidence_path": v.RELOCATION_DEST,
+        "noninstalled_sha256": v.RELOCATION_MEMBER_SHA,
+        "noninstalled_mode": "0444",
+        "all_other_data_members_allowed": False,
+        "verified_data_member_count": 1,
+        "original_wheel_repacked": False,
+        "host_install_policy_accepted": False,
+        "installation_authorized": False,
+    }
+    raw = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode()
+    assert v.sha(raw) == v.RELOCATION_RECEIPT_SHA
+    put(root, v.RELOCATION_RECEIPT, raw)
+    evidence = put(root, "evidence/jmespath.json", v.canonical({"fixture_only": True}))
+    assert not msg.get_all("Requires-Dist")
+    return {"distribution": "jmespath", "version":"1.1.0",
+            "archive":v.RELOCATION_ARCHIVE,"sha256":v.RELOCATION_ARCHIVE_SHA,
+            "requires_python":msg.get("Requires-Python"),"requires_dist":[],
+            "active_dependencies":{},"build_evidence_sha256":v.sha(evidence.read_bytes())}
+
+
+def test_actual_exact_jmespath_archive_relocation():
+    with tempfile.TemporaryDirectory(prefix="zog-preimport-", dir="/root") as t:
+        root = Path(t)
+        m = fixture(root, relocate=True)
+        out = verify(root, m)
+        assert out["schema"] == v.RELOCATION_SCHEMA
+        assert out["relocation_policy"] == v.RELOCATION_POLICY
+        assert out["noninstalled_member_count"] == 1
+        assert out["receiver_imported"] is False
+        assert out["production_activation_authorized"] is False
+        assert rows(root) == m["files"]
+
+
+@pytest.mark.parametrize("damage", ["v1", "missing-copy", "mode", "bytes", "receipt",
+    "receipt-pin", "runtime-script", "renamed-runtime-script", "site-script",
+    "extra-evidence", "repack", "archive-version", "unrelated-data"])
+def test_exact_relocation_refuses_rehashed_damage(damage):
+    with tempfile.TemporaryDirectory(prefix="zog-preimport-", dir="/root") as t:
+        root = Path(t)
+        m = fixture(root, relocate=True)
+        p = root / v.RELOCATION_DEST
+        if damage == "v1":
+            m["schema"] = v.SCHEMA
+            del m["relocation_receipt_sha256"]
+        elif damage == "missing-copy":
+            p.unlink()
+        elif damage == "mode":
+            p.chmod(0o555)
+        elif damage == "bytes":
+            p.chmod(0o644); p.write_bytes(b"changed"); p.chmod(0o444)
+        elif damage == "receipt":
+            (root / v.RELOCATION_RECEIPT).write_bytes(b"{}")
+        elif damage == "receipt-pin":
+            m["relocation_receipt_sha256"] = "f"*64
+        elif damage in ("runtime-script","renamed-runtime-script","site-script","extra-evidence"):
+            dest = {"runtime-script":"rootfs/usr/bin/jp.py",
+                    "renamed-runtime-script":"rootfs/usr/bin/other",
+                    "site-script":v.SITE+"/"+v.RELOCATION_MEMBER,
+                    "extra-evidence":"evidence/noninstalled-wheel-scripts/other/jp.py"}[damage]
+            put(root,dest,p.read_bytes(),0o444)
+        elif damage == "repack":
+            with zipfile.ZipFile(root / v.RELOCATION_ARCHIVE,"a") as z:
+                z.comment=b"changed archive"
+            next(w for w in m["wheels"] if w["distribution"]=="jmespath")["sha256"]=v.sha((root/v.RELOCATION_ARCHIVE).read_bytes())
+        elif damage == "archive-version":
+            next(w for w in m["wheels"] if w["distribution"]=="jmespath")["version"]="1.1.1"
+        else:
+            w = next(w for w in m["wheels"] if w["distribution"]=="synthetic-dep")
+            with zipfile.ZipFile(root/w["archive"],"a") as z:
+                z.writestr("synthetic_dep-1.0.data/scripts/other.py",b"foreign")
+            w["sha256"]=v.sha((root/w["archive"]).read_bytes())
+        m["files"] = rows(root)
+        with pytest.raises((v.Hold, OSError)):
             verify(root, m)
