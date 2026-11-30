@@ -33,6 +33,12 @@ PREFIX = "zog-credential-v1-test-"
 PATH = "/.well-known/zog/credential-delivery/v1"
 ROUTES = (PATH, PATH+"/receipt", PATH+"/cancel")
 PIN = {
+    "zog/station_access/credential_v1_https_ingress.py":("station-access","32d57b5d938dac1f7fd86c506484088a0b03c2ca"),
+    "zog/station_access/host_registry/credential_v1_broker.py":("station-access","7006913ef91a6be7dd35c0e3f11030b7c45f4a4b"),
+    "zog/station_access/host_registry/credential_v1_authority.py":("station-access","13d29847719bc5ef528145a2fb6ed4e1dc7c602e"),
+    "zog/station_access/host_registry/credential_v1_state.py":("station-access","9dbacfd4e3052fae13fc2674edda36d5049755fc"),
+    "zog/host_install/issuer_cross_host_adoption.py":("host-install","7b3124909fd37df4ea724f0beb8f1c689c864614"),
+    "zog/root_control/issuer_credentials.py":("root-control","c874b1112e1c0673fce2a6bdbab65d6d3d122751"),
     "zog/root_control/issuer_https_receiver.py":("root-control","d68af4e4b1f182f1c2eef6fc2dce785f8a0d7e98"),
     "zog/root_control/issuer_receipt_common.py":("root-control","4c1fe6b37c95d3cd038aba0c8a0df3b71a55d13f"),
     "zog/host_identify/credential_delivery.py":("host-identify","02332127defe565e00e398b71ada50d5c2bdd4d6"),
@@ -47,12 +53,10 @@ def need(ok, why):
 
 def check_network():
     need(sys.flags.isolated and sys.dont_write_bytecode,"use python -I -B")
-    need(os.readlink("/proc/self/ns/net")!=os.readlink("/proc/1/ns/net"),
-         "fresh private network namespace required")
-    need({p.name for p in Path("/sys/class/net").iterdir()}=={"lo"},
-         "loopback-only namespace required")
-    # /sys may reflect the original namespace on some systems. The kernel's
-    # /proc/net/dev is independently checked, and no external route is used.
+    if os.geteuid()==0:
+        need(os.readlink("/proc/self/ns/net")!=os.readlink("/proc/1/ns/net"),
+             "fresh private network namespace required")
+    # /sys may reflect the original namespace. /proc/net/dev is per-netns.
     lines=Path("/proc/net/dev").read_text().splitlines()[2:]
     need([s.split(":")[0].strip() for s in lines]==["lo"],"external interface present")
 
@@ -405,6 +409,7 @@ def run_case(case):
     check_installed()
     with tempfile.TemporaryDirectory(prefix=PREFIX,dir="/run") as name:
         root=Path(name);root.chmod(0o711)
+        save(root/"network.json",{"net":os.readlink("/proc/self/ns/net")},0o444)
         script=root/"launcher.py";save(script,Path(__file__).read_bytes(),0o444)
         # Keep one selected listening endpoint through ingress restart.
         listener=socket.socket()
@@ -536,6 +541,7 @@ def main():
         need(root.parent==Path("/run") and root.name.startswith(PREFIX) and
              Path(__file__).resolve()==root/"launcher.py","not selected fresh fixture")
         secure_parent(root)
+        need(load(root/"network.json")=={"net":os.readlink("/proc/self/ns/net")},"foreign child network namespace")
         if role=="ingress":ingress(root,int(extra[0]))
         elif role=="broker":broker(root)
         elif role=="receiver":receiver(root,extra[0])
