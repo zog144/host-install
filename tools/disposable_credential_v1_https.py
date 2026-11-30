@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 import time
 import uuid
 
@@ -92,7 +93,7 @@ def secure_parent(path):
     for p in (path,*path.parents):
         s=p.lstat()
         need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
-             "unprotected directory ancestry")
+             "unprotected directory ancestry: "+str(p))
 
 def check_installed():
     # Read selected component bytes BEFORE importing their code. This is
@@ -419,8 +420,10 @@ def run_case(case):
         def command(role,*args):
             return [sys.executable,"-I","-B",str(script),"--child",role,str(root),*args]
         def start(role,*args,**kw):
-            proc=subprocess.Popen(command(role,*args),env=child_env(),cwd=root,
-                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**kw)
+            log=root/("child-"+role+"-"+uuid.uuid4().hex+".log")
+            with log.open("xb") as stream:
+                proc=subprocess.Popen(command(role,*args),env=child_env(),cwd=root,
+                        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=stream,**kw)
             children.append(proc);return proc
         def stop(proc):
             if proc.poll() is None:
@@ -430,7 +433,10 @@ def run_case(case):
         def call(role,*args):
             cp=subprocess.run(command(role,*args),env=child_env(),cwd=root,
                               stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
-            need(cp.returncode==0,role+" child failed (diagnostics withheld; inspect synthetic fixture in reviewed development)")
+            if cp.returncode:
+                for line in cp.stderr.decode("ascii",errors="replace").splitlines():
+                    if line.startswith("TEST_CHILD_FAILURE "):print(line,file=sys.stderr)
+                need(False,role+" child failed")
             return json.loads(cp.stdout)
         def start_broker():
             ready=root/"station/broker-ready";sock=root/"socket/broker.sock"
@@ -463,6 +469,7 @@ def run_case(case):
             b=start_broker();i=start_ingress()
             # Non-selected Unix peer is rejected by actual SO_PEERCRED.
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as other:
+                other.settimeout(5)
                 other.connect(str(root/"socket/broker.sock"))
                 other.shutdown(socket.SHUT_WR)
                 need(other.recv(1)==b"","root peer incorrectly admitted")
@@ -526,6 +533,11 @@ def run_case(case):
                     "reboot":"NOT_RUN","native_admission":"SIMULATED","production_activation_authorized":False}
         finally:
             for p in reversed(children):stop(p)
+            # Never forward raw child logs or exception values. Only the
+            # bounded sanitized frame summary emitted by this launcher.
+            for log in root.glob("child-*.log"):
+                for line in log.read_bytes()[:65536].decode("ascii",errors="replace").splitlines():
+                    if line.startswith("TEST_CHILD_FAILURE "):print(line,file=sys.stderr)
             listener.close()
 
 def main():
@@ -555,4 +567,15 @@ def main():
     print(json.dumps(run_case(args.case),sort_keys=True))
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # No exception arguments, request bodies, local variables or token
+        # text are emitted by children, including on failed startup.
+        frames=traceback.extract_tb(exc.__traceback__)
+        print("TEST_CHILD_FAILURE "+type(exc).__name__+" "+
+              " ".join(Path(f.filename).name+":"+str(f.lineno)+":"+f.name
+                       for f in frames[-6:]),file=sys.stderr)
+        if "--child" not in sys.argv and type(exc) is RuntimeError:
+            print(str(exc),file=sys.stderr)
+        sys.exit(1)
