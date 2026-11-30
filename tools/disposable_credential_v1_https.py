@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""#47 disposable credential-v1 process launcher. NEVER a production command.
+
+Run in a new private loopback-only network namespace on a disposable machine,
+using independently selected noneditable installed wheels. This test deliberately
+simulates local owner/managed admission and a vault. It does not approve them.
+No caller-supplied identity, URL, database, token, project or approval is accepted.
+"""
+import argparse
+import base64
+import hashlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+CASES = ("receipt-before-commit", "receipt-after-commit",
+         "cancel-before-commit", "cancel-after-commit")
+UID = GID = 65534
+TOKEN = b"SYNTHETIC_TEST_ONLY_" + b"A"*32
+PREFIX = "zog-credential-v1-test-"
+PATH = "/.well-known/zog/credential-delivery/v1"
+ROUTES = (PATH, PATH+"/receipt", PATH+"/cancel")
+PIN = {
+    "zog/root_control/issuer_https_receiver.py":("root-control","d68af4e4b1f182f1c2eef6fc2dce785f8a0d7e98"),
+    "zog/root_control/issuer_receipt_common.py":("root-control","4c1fe6b37c95d3cd038aba0c8a0df3b71a55d13f"),
+    "zog/host_identify/credential_delivery.py":("host-identify","02332127defe565e00e398b71ada50d5c2bdd4d6"),
+    "zog/host_deploy/certificate_cross_host_admission.py":("host-deploy","592983a3d299aaf1228248157fdea3908680f097"),
+    "zog/host_deploy/certificate_cloudflare_canonical.py":("host-deploy","62084be726e3678184e2319cbe75acc1d482877e"),
+    "zog/host_deploy/certificate_cloudflare_https_consumer.py":("host-deploy","607372e25c860e18f8581e2dde2291dc2d074850"),
+}
+
+def need(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+def check_network():
+    need(sys.flags.isolated and sys.dont_write_bytecode,"use python -I -B")
+    need(os.readlink("/proc/self/ns/net")!=os.readlink("/proc/1/ns/net"),
+         "fresh private network namespace required")
+    need({p.name for p in Path("/sys/class/net").iterdir()}=={"lo"},
+         "loopback-only namespace required")
+    # /sys may reflect the original namespace on some systems. The kernel's
+    # /proc/net/dev is independently checked, and no external route is used.
+    lines=Path("/proc/net/dev").read_text().splitlines()[2:]
+    need([s.split(":")[0].strip() for s in lines]==["lo"],"external interface present")
+
+def canonical(v):
+    return json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode()
+
+def save(path, value, mode=0o600):
+    data=value if type(value) is bytes else canonical(value)
+    fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,mode)
+    with os.fdopen(fd,"wb") as f:
+        f.write(data);f.flush();os.fsync(f.fileno())
+    path.chmod(mode)
+
+def replace(path,value):
+    temp=path.with_name("."+path.name+"-"+uuid.uuid4().hex)
+    save(temp,value,stat.S_IMODE(path.stat().st_mode))
+    os.replace(temp,path)
+    fd=os.open(path.parent,os.O_DIRECTORY|os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+def count(path):
+    return int(path.read_text()) if path.exists() else 0
+
+def bump(path):
+    if path.exists():replace(path,str(count(path)+1).encode())
+    else:save(path,b"1")
+
+def secure_parent(path):
+    for p in (path,*path.parents):
+        s=p.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
+             "unprotected directory ancestry")
+
+def check_installed():
+    # Read selected component bytes BEFORE importing their code. This is
+    # intentionally not a full dependency or native runtime attestation.
+    import importlib.metadata as md
+    for relative,(name,blob) in PIN.items():
+        d=md.distribution(name)
+        entry=[r for r in d.files or () if str(r)==relative]
+        need(len(entry)==1 and entry[0].hash is not None,"missing pinned installed RECORD")
+        p=Path(d.locate_file(entry[0]))
+        secure_parent(p.parent)
+        s=p.lstat()
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1
+             and not s.st_mode&0o022,"unprotected selected module")
+        raw=p.read_bytes()
+        need(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()==blob,
+             "wrong selected source blob")
+        need(entry[0].hash.mode=="sha256" and
+             entry[0].hash.value==base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+             and entry[0].size==len(raw),"wrong installed RECORD bytes")
+
+def key(path):
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    return load_pem_private_key(path.read_bytes(),password=None)
+
+def private_bytes(k):
+    from cryptography.hazmat.primitives.serialization import Encoding,PrivateFormat,NoEncryption
+    return k.private_bytes(Encoding.PEM,PrivateFormat.PKCS8,NoEncryption())
+
+def tls(root):
+    from datetime import datetime,timedelta,timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import hashes,serialization
+    now=datetime.now(timezone.utc)
+    ca=ec.generate_private_key(ec.SECP256R1())
+    server=ec.generate_private_key(ec.SECP256R1())
+    def name(n):return x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME,n)])
+    issuer=name("disposable credential v1 CA")
+    def cert(subject, signer, public, is_ca):
+        b=(x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+           .public_key(public).serial_number(x509.random_serial_number())
+           .not_valid_before(now-timedelta(minutes=1)).not_valid_after(now+timedelta(hours=2))
+           .add_extension(x509.BasicConstraints(ca=is_ca,path_length=0 if is_ca else None),critical=True))
+        if not is_ca:
+            b=b.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),critical=False)
+        return b.sign(signer,hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+    save(root/"receiver/ca.pem",cert(issuer,ca,ca.public_key(),True),0o444)
+    save(root/"ingress/cert.pem",cert(name("loopback"),ca,server.public_key(),False),0o444)
+    p=root/"ingress/key.pem"
+    save(p,private_bytes(server))
+    os.chown(p,UID,GID)
+
+def prepare(root,port,case):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from zog.host_identify import credential_delivery as cd, signatures
+    from zog.root_control import issuer_credentials as credentials
+    for n in ("station","receiver","ingress","socket"):
+        (root/n).mkdir(mode=0o700)
+    for n in ("ingress","socket"):
+        os.chown(root/n,0,GID);(root/n).chmod(0o750)
+    tls(root)
+    host,authority=Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate()
+    now=int(time.time())
+    guid=lambda:str(uuid.uuid4())
+    origin="https://127.0.0.1:"+str(port)
+    a={"schema":cd.AUTHORIZATION_SCHEMA,"issuer":origin,"host_id":guid(),
+       "host_fingerprint":signatures.fingerprint(host.public_key()),"installation_id":guid(),
+       "state_volume_id":guid(),"registry_id":"primary","consumer":"certify-manage",
+       "purpose":"issuer-cloudflare-dns01","credential_id":"cloudflare-test-"+uuid.uuid4().hex,
+       "credential_revision":4,"authorization_id":guid(),"revision":2,"status":"approved",
+       "approved_at":now-10,"revoked_at":None,"expires_at":now+3600}
+    # Signed canonical authorization is separately retained on both sides.
+    envelope=cd.sign_authorization(a,authority)
+    save(root/"station/authority-key.pem",private_bytes(authority))
+    save(root/"station/host-public.json",{"public":signatures.public_text(host.public_key())})
+    save(root/"station/authorization.json",envelope)
+    save(root/"station/original.json",a)
+    save(root/"receiver/host-key.pem",private_bytes(host))
+    save(root/"receiver/authority-public.json",{"public":signatures.public_text(authority.public_key())})
+    save(root/"receiver/authorization.json",envelope)
+    save(root/"receiver/original.json",a)
+    project=root/"receiver/project"
+    parent=project/"state/mounts/persistent"/("2"*32)/"certificate-data"
+    parent.mkdir(parents=True,mode=0o700)
+    os.chown(parent,UID,GID)
+    for n in ("runtime","application-request","application-request-result"):
+        (project/"state"/n).mkdir(mode=0o700)
+    records=root/"receiver/records"
+    records.mkdir(mode=0o700);(records/"https-receipts").mkdir(mode=0o700)
+    local={"schema":credentials.SCHEMA,"state":"approved","project":str(project),
+           "certificate_id":"station-web","assignment_id":guid(),"assignment_revision":3,
+           "credential_id":guid(),"credential_revision":4,"zone_id":"synthetic_zone",
+           "zone_name":"example.test","grant_id":"1"*32,"storage_id":"2"*32,
+           "policy_sha256":"3"*64,"receipt_sha256":"4"*64,"expires_at":now+3600}
+    save(root/"receiver/local-approval.json",local)
+    save(root/"station/local-id.json",{"id":credentials._authorization_id(local)})
+    # Fixed scenario control, contains no credentials.
+    save(root/"station/fault.json",{"terminal":case.split("-before")[0].split("-after")[0],
+                                  "before":case.endswith("before-commit")})
+    save(root/"ingress/fault.json",{"drop_delivery":case.startswith("cancel"),
+        "drop_terminal":case.endswith("after-commit")},0o444)
+    save(root/"ingress/origin.json",{"origin":origin},0o444)
+    return a
+
+def django(root):
+    # Clean process environment and a fresh, isolated SQLite database.
+    os.environ["DJANGO_SETTINGS_MODULE"]="zog.station_access.project.settings"
+    os.environ["STATION_ACCESS_STATE_DIRECTORY"]=str(root/"station")
+    import django
+    django.setup()
+    from django.conf import settings
+    need(Path(settings.DATABASES["default"]["NAME"]).parent==root/"station",
+         "foreign database")
+    need(settings.HOST_CREDENTIAL_V1_BROKER_ENABLED is False
+         and settings.HOST_CREDENTIAL_V1_LIVE_ENABLED is False,"shipped gates changed")
+
+def broker(root):
+    need(os.geteuid()==0,"broker must run as root")
+    django(root)
+    from django.core.management import call_command
+    from django.conf import settings
+    from zog.station_access.host_registry import credential_v1_authority as authority
+    from zog.station_access.host_registry import credential_v1_broker as broker_module
+    from zog.station_access.host_registry.models import SecurityGate
+    from zog.host_identify import credential_delivery as cd,signatures
+    station=root/"station"
+    call_command("migrate",verbosity=0,interactive=False)
+    SecurityGate.objects.get_or_create(pk=1)
+    signer=key(station/"authority-key.pem")
+    host=signatures.public_key(load(station/"host-public.json")["public"])
+    original=load(station/"original.json")
+    local_id=load(station/"local-id.json")["id"]
+    settings.HOST_IDENTITY_ORIGIN=original["issuer"]
+    settings.HOST_CREDENTIAL_HTTPS_INGRESS_UID=UID
+    # Explicit synthetic only, in this child process. No durable flag edits.
+    settings.HOST_CREDENTIAL_V1_BROKER_ENABLED=True
+    settings.HOST_CREDENTIAL_V1_LIVE_ENABLED=True
+    def selected(*,permit_revoked=False):
+        current=cd.verify_authorization(load(station/"authorization.json"),signer.public_key(),
+                    expected_issuer=original["issuer"],expected_binding=cd.binding(original))
+        need(current["status"]=="approved" or permit_revoked,"synthetic authority revoked")
+        return {"authorization_id":local_id},current,signer
+    def current(grant,auth):
+        need(selected()[:2]==(grant,auth),"synthetic authority changed")
+        return host
+    def vault(identifier):
+        need(identifier==local_id,"foreign synthetic vault selection")
+        bump(station/"vault-count")
+        return TOKEN
+    authority._identity_and_authorization=selected
+    authority._current=current
+    authority.legacy._read_local_token=vault
+    real_handle=authority.handle
+    real_save=authority.store._save
+    def save_fault(row,auth,state):
+        result=real_save(row,auth,state)
+        fault=load(station/"fault.json")
+        terminal="installed" if fault["terminal"]=="receipt" else "cancelled-after-delivery"
+        if fault["before"] and state["requests"] and state["requests"][-1]["status"]==terminal:
+            raise OSError("test-only rollback after ledger save")
+        return result
+    authority.store._save=save_fault
+    def handle(route,headers,body):
+        bump(station/"post-count")
+        # Persist only validated public nonce for evidence, not request body.
+        value=json.loads(body)
+        nonce,_=signatures.verify(original["issuer"]+route,"POST",headers,body,host,value["host_id"])
+        save(station/("nonce-"+str(count(station/"post-count"))),{"nonce":nonce,"route":route})
+        status,data=real_handle(route,headers,body)
+        if status==200:bump(station/"delivery-count")
+        return status,data
+    authority.handle=handle
+    path=root/"socket/broker.sock"
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+        listener.bind(str(path));os.chown(path,0,GID);path.chmod(0o660)
+        listener.listen(4);broker_module.check_listener(listener,str(path))
+        save(station/"broker-ready",{"pid":os.getpid()})
+        while True:broker_module.serve_once(listener)
+
+def ingress(root,fd):
+    need(os.geteuid()==UID and os.getegid()==GID and not os.getgroups(),
+         "ingress must be unprivileged")
+    from http.server import BaseHTTPRequestHandler,HTTPServer
+    from zog.station_access import credential_v1_https_ingress as app
+    need(app.ENABLED not in os.environ,"ambient ingress activation")
+    os.environ[app.ENABLED]="1"
+    os.environ[app.SOCKET_PATH]=str(root/"socket/broker.sock")
+    data=root/"ingress"
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version="HTTP/1.0"
+        def log_message(self,*_):pass
+        def do_POST(self):
+            try:
+                need(self.path in ROUTES,"unselected route")
+                need(not self.headers.get("Transfer-Encoding"),"unsupported framing")
+                n=int(self.headers["Content-Length"])
+                need(0<n<=app.MAX_BODY and len(self.headers.get_all("Content-Length"))==1,
+                     "invalid frame")
+                raw=self.rfile.read(n)
+                need(len(raw)==n,"short frame")
+                env={"REQUEST_METHOD":"POST","PATH_INFO":self.path,"QUERY_STRING":"",
+                     "wsgi.url_scheme":"https","wsgi.input":io.BytesIO(raw),
+                     "CONTENT_LENGTH":str(n),"CONTENT_TYPE":self.headers.get("Content-Type")}
+                for h in app.HEADERS:
+                    need(len(self.headers.get_all(h) or [])==1,"missing or duplicate signed header")
+                    if h!="Content-Type":env["HTTP_"+h.upper().replace("-","_")]=self.headers[h]
+                for h in ("Cookie","Authorization"):
+                    if self.headers.get(h):env["HTTP_"+h.upper()]=self.headers[h]
+                response=[]
+                result=b"".join(app.application(env,lambda status,headers:response.append((status,headers))))
+                status,headers=response[0]
+                fault=load(data/"fault.json")
+                if ((self.path==PATH and status.startswith("200") and fault["drop_delivery"])
+                    or (self.path!=PATH and status.startswith("204") and fault["drop_terminal"])):
+                    self.close_connection=True
+                    return  # real successful broker result lost before HTTPS response
+                self.send_response(int(status.split()[0]))
+                for h,v in headers:self.send_header(h,v)
+                self.end_headers();self.wfile.write(result)
+            except Exception:
+                self.close_connection=True
+        def do_GET(self):
+            self.send_error(403)
+    server=HTTPServer(("127.0.0.1",0),Handler,bind_and_activate=False)
+    server.socket.close()
+    listener=socket.socket(fileno=fd)
+    need(listener.getsockname()[0]=="127.0.0.1","foreign listener")
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version=ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(data/"cert.pem",data/"key.pem")
+    server.socket=context.wrap_socket(listener,server_side=True)
+    server.serve_forever(poll_interval=0.1)
+
+def receiver(root,action):
+    need(os.geteuid()==0,"receiver must be root")
+    from zog.root_control import issuer_https_receiver as r
+    from zog.root_control.issuer_receipt_common import CredentialReceiptDenied
+    from zog.host_identify import credential_delivery as cd,signatures
+    data=root/"receiver"
+    original=load(data/"original.json")
+    local=load(data/"local-approval.json")
+    project=r.Project(data/"project")
+    need(project.path==data/"project" and r.LIVE_NETWORK_ACTIVATION is False,"wrong receiver fixture")
+    host=key(data/"host-key.pem")
+    ca=signatures.public_key(load(data/"authority-public.json")["public"])
+    r.credentials.AUTH_ROOT=data/"records"
+    local_id=r.credentials._authorization_id(local)
+    profile={"schema":r.PROFILE_SCHEMA,"project":str(project.path),
+             "https_origin":original["issuer"],"tls_authority_pin_sha256":"a"*64,
+             "station_signer_pin_sha256":"b"*64,"credential_authority_pin_sha256":"c"*64,
+             "owner_authority_sha256":"d"*64,
+             **{k:original[k] for k in ("host_id","host_fingerprint","installation_id","state_volume_id",
+                                        "registry_id","credential_revision")},
+             "authorization_id":local_id,"assignment_id":local["assignment_id"],
+             "assignment_revision":3,"receipt_sha256":local["receipt_sha256"],"purpose":r.PURPOSE,
+             "delivery_credential_id":original["credential_id"],
+             "credential_authorization_id":original["authorization_id"],
+             "credential_authorization_revision":original["revision"],
+             "grant_id":local["grant_id"],"storage_id":local["storage_id"],"consumer_uid":UID}
+    # Synthetic owner admission only: no real grant or protected admission
+    # is fabricated. Leave the shipped global activation flag unchanged.
+    sentinel=object()
+    def native(value):
+        need(value is sentinel and r.LIVE_NETWORK_ACTIVATION is False,"not synthetic admission")
+    r._native=native
+    r._profile=lambda p:dict(profile) if p.path==project.path else r._deny()
+    def local_approval(p,_path):
+        need(p.path==project.path and load(data/"local-approval.json")==local,
+             "synthetic local approval changed")
+        return local,{"uid":UID,"gid":GID,"grant_id":local["grant_id"]}
+    r.credentials._authorization=local_approval
+    r.credentials._policy=lambda:({"challenge":"dns-01"},local["policy_sha256"])
+    r._approval=lambda p,prof:(local_id,{"credential_id":local["credential_id"],
+                            "policy_sha256":local["policy_sha256"]}) if p.path==project.path else r._deny()
+    r._authority_key=lambda p:ca
+    r._signed_authorization_path=lambda p:data/"authorization.json"
+    r._TLS_CA=data/"ca.pem"
+    actual=r.credentials.install_from_fd
+    def install(p,fd,**kw):
+        need(Path(p)==project.path and stat.S_ISFIFO(os.fstat(fd).st_mode),"not private pipe fixture")
+        result=actual(p,fd,**kw)
+        if result["replayed"] is False:bump(data/"install-count")
+        return result
+    r.credentials.install_from_fd=install
+    opts={"private_identity":host,"admission":sentinel}
+    try:
+        if action=="receive":result=r.receive_and_install(project.path,**opts)
+        elif action=="cancel":result=r.cancel_pending(project.path,**opts)
+        else:
+            op=r._operation(project)
+            result=r.recover_acknowledgement(project.path,request_id=op["request"]["request_id"],**opts)
+        print(json.dumps({"status":result["status"],"pid":os.getpid()}))
+    except CredentialReceiptDenied:
+        print(json.dumps({"status":"hold","pid":os.getpid()}))
+
+def snapshot(root):
+    django(root)
+    from zog.station_access.host_registry.models import HttpsCredentialV1Ledger,HttpsCredentialV1Operation,ReplayRecord
+    from django.db import connections
+    row=HttpsCredentialV1Ledger.objects.get()
+    op=HttpsCredentialV1Operation.objects.get()
+    stored=canonical([row.state,op.request,op.delivery_metadata])
+    need(TOKEN not in stored and base64.b64encode(TOKEN) not in stored,"secret persisted in station")
+    nonces=list(ReplayRecord.objects.values_list("nonce",flat=True))
+    print(json.dumps({"state":row.state,"operation_count":HttpsCredentialV1Operation.objects.count(),
+                      "nonces":nonces,"pid":os.getpid()}))
+    connections.close_all()
+
+def child_env():
+    return {"PATH":"/usr/bin:/bin","HOME":"/nonexistent","LANG":"C.UTF-8"}
+
+def run_case(case):
+    check_installed()
+    with tempfile.TemporaryDirectory(prefix=PREFIX,dir="/run") as name:
+        root=Path(name);root.chmod(0o711)
+        script=root/"launcher.py";save(script,Path(__file__).read_bytes(),0o444)
+        # Keep one selected listening endpoint through ingress restart.
+        listener=socket.socket()
+        listener.bind(("127.0.0.1",0));listener.listen(8)
+        original=prepare(root,listener.getsockname()[1],case)
+        children=[]
+        def command(role,*args):
+            return [sys.executable,"-I","-B",str(script),"--child",role,str(root),*args]
+        def start(role,*args,**kw):
+            proc=subprocess.Popen(command(role,*args),env=child_env(),cwd=root,
+                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**kw)
+            children.append(proc);return proc
+        def stop(proc):
+            if proc.poll() is None:
+                proc.terminate()
+                try:proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        def call(role,*args):
+            cp=subprocess.run(command(role,*args),env=child_env(),cwd=root,
+                              stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+            need(cp.returncode==0,role+" child failed (diagnostics withheld; inspect synthetic fixture in reviewed development)")
+            return json.loads(cp.stdout)
+        def start_broker():
+            ready=root/"station/broker-ready";sock=root/"socket/broker.sock"
+            need(not ready.exists() and not sock.exists(),"unexpected broker state")
+            p=start("broker")
+            end=time.monotonic()+45
+            while not ready.exists():
+                need(p.poll() is None and time.monotonic()<end,"broker startup failed")
+                time.sleep(0.05)
+            need(load(ready)["pid"]==p.pid,"foreign broker")
+            return p
+        def start_ingress():
+            p=start("ingress",str(listener.fileno()),pass_fds=(listener.fileno(),),
+                    user=UID,group=GID,extra_groups=[])
+            # Real TLS handshake readiness, no credential request.
+            ctx=ssl.create_default_context(cafile=str(root/"receiver/ca.pem"))
+            end=time.monotonic()+10
+            while True:
+                try:
+                    with socket.create_connection(listener.getsockname(),timeout=0.5) as client:
+                        with ctx.wrap_socket(client,server_hostname="127.0.0.1"):pass
+                    return p
+                except (OSError,ssl.SSLError):
+                    need(p.poll() is None and time.monotonic()<end,"ingress startup failed")
+        def operation():
+            paths=list((root/"receiver/records/https-receipts").glob("*.operation.json"))
+            need(len(paths)==1,"missing exact receiver operation")
+            return load(paths[0])
+        try:
+            b=start_broker();i=start_ingress()
+            # Non-selected Unix peer is rejected by actual SO_PEERCRED.
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as other:
+                other.connect(str(root/"socket/broker.sock"))
+                other.shutdown(socket.SHUT_WR)
+                need(other.recv(1)==b"","root peer incorrectly admitted")
+            first=call("receiver","receive")
+            need(first["status"]=="hold","fault did not interrupt receiver")
+            if case.startswith("cancel"):
+                need(operation()["phase"]=="pending","lost delivery not uncertain")
+                terminal=call("receiver","cancel")
+                need(terminal["status"]=="hold","cancellation fault not exercised")
+            else:terminal=first
+            op=operation()
+            expect="cancelled" if case.startswith("cancel") else "installed"
+            need(op["phase"]==expect and not op["acknowledged"],"wrong retained terminal")
+            before=call("snapshot")
+            first_nonce=load(root/"station/nonce-2")["nonce"]
+            need((first_nonce in before["nonces"])==case.endswith("after-commit"),
+                 "nonce durability does not match injected fault")
+            want="cancelled-after-delivery" if expect=="cancelled" else "installed"
+            need(before["state"]["requests"][0]["status"]==(want if case.endswith("after-commit") else "delivered"),
+                 "station commit boundary differs")
+            # Restart all roles without deleting DB, WAL, operation or ledger.
+            stop(i);stop(b)
+            (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+            replace(root/"station/fault.json",{"terminal":"receipt","before":False})
+            replace(root/"ingress/fault.json",{"drop_delivery":False,"drop_terminal":False})
+            b2=start_broker();i2=start_ingress()
+            recovery=call("receiver","recover")
+            need(recovery["status"]==expect,"fresh-process recovery failed")
+            final=operation()
+            need(final["acknowledged"] and final["ack_payload"]==op["ack_payload"],"original terminal changed")
+            snap=call("snapshot")
+            need(snap["operation_count"]==1 and snap["state"]["requests"][0]["status"]==want,
+                 "wrong durable station result")
+            nonce=load(root/"station/nonce-3")["nonce"]
+            need(nonce!=first_nonce and nonce in snap["nonces"],"fresh nonce missing")
+            posts=count(root/"station/post-count")
+            need(call("receiver","recover")["status"]==expect and
+                 count(root/"station/post-count")==posts,"confirmed recovery sent another POST")
+            installs=int(expect=="installed")
+            need(count(root/"station/vault-count")==count(root/"station/delivery-count")==1
+                 and count(root/"receiver/install-count")==installs,"duplicate or missing transfer/install")
+            target=root/"receiver/project/state/mounts/persistent"/("2"*32)/"certificate-data/dns/cloudflare.ini"
+            if installs:
+                need(target.read_bytes()==b"dns_cloudflare_api_token = "+TOKEN+b"\n"
+                     and stat.S_IMODE(target.stat().st_mode)==0o600
+                     and (target.stat().st_uid,target.stat().st_gid)==(UID,GID),"private target differs")
+            else:need(not target.exists(),"unexpected installed credential")
+            for path in (root/"receiver/records").rglob("*"):
+                if path.is_file():
+                    raw=path.read_bytes()
+                    need(TOKEN not in raw and base64.b64encode(TOKEN) not in raw,"secret in receiver records")
+            return {"case":case,"status":"PASS_DISPOSABLE_SYNTHETIC_ONLY",
+                    "host_id":original["host_id"],"installation_id":original["installation_id"],
+                    "state_volume_id":original["state_volume_id"],"request_id":op["request"]["request_id"],
+                    "terminal_id":op["ack_payload"].get("receipt_id",op["ack_payload"].get("cancel_id")),
+                    "sender_pids":[i.pid,i2.pid],"broker_pids":[b.pid,b2.pid],
+                    "receiver_pids":[terminal["pid"],recovery["pid"]],
+                    "vault_reads":1,"delivery_emissions":1,"installs":installs,
+                    "posts":posts,"station_status":want,"nonce_after_commit":case.endswith("after-commit"),
+                    "fresh_recovery_nonce":True,"real_tls":True,"real_unix_peer":True,
+                    "reboot":"NOT_RUN","native_admission":"SIMULATED","production_activation_authorized":False}
+        finally:
+            for p in reversed(children):stop(p)
+            listener.close()
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disposable",action="store_true")
+    parser.add_argument("--case",choices=CASES)
+    parser.add_argument("--child",nargs="+",help=argparse.SUPPRESS)
+    args=parser.parse_args()
+    check_network()
+    if args.child:
+        role,name,*extra=args.child
+        root=Path(name)
+        need(root.parent==Path("/run") and root.name.startswith(PREFIX) and
+             Path(__file__).resolve()==root/"launcher.py","not selected fresh fixture")
+        secure_parent(root)
+        if role=="ingress":ingress(root,int(extra[0]))
+        elif role=="broker":broker(root)
+        elif role=="receiver":receiver(root,extra[0])
+        elif role=="snapshot":snapshot(root)
+        else:need(False,"unknown role")
+        return
+    need(args.disposable and args.case and os.geteuid()==0,"explicit disposable root case required")
+    os.umask(0o077)
+    # Never inherit host configuration, credentials, proxies or Django settings.
+    os.environ.clear();os.environ.update(child_env())
+    print(json.dumps(run_case(args.case),sort_keys=True))
+
+if __name__=="__main__":
+    main()
