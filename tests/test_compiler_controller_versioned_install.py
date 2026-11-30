@@ -1426,9 +1426,9 @@ def test_guard_removal_refuses_mutation_when_loaded_state_gate_holds(
 def test_corrected_0_0_peer_pair_and_boot_a_revision_are_exact():
     """No older daemon/client/R5 producer can enter this staged tuple."""
     assert {role: revision for role, (revision, _) in installer.SOURCES.items()} == {
-        "root-control": "35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb",
+        "root-control": "4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
         "box-control": "b5903779e72ea852a125a268dcd35189339dc4ae",
-        "image-build": "d42703b9e4f7aedce2b9959aab855485add2795a",
+        "image-build": "3451012aa81f0630b2326035613f2e55df0a2c7d",
     }
     assert all(len(digest) == 64
                and set(digest) <= set("0123456789abcdef")
@@ -1605,3 +1605,149 @@ def test_reselection_refuses_drifted_original_fragment_mode(setup):
     assert unit.read_bytes() == original
     assert not installer.host_path(root, installer.BACKUPS / release /
                                    "selection-transaction.json").exists()
+
+
+def sibling_predecessor(setup):
+    """Model the actual compiler: obsolete fragment, effective sibling path."""
+    root, release, service, unit, original, staged, old, data, inspector = (
+        with_realistic_dropins(setup))
+    predecessor = installer.VERSIONS / ("7f3df2dec4bb46d480754c58aa4c5113")
+    sibling = installer.host_path(root, predecessor)
+    old.rename(sibling)
+    (sibling / "bin/root-control").chmod(0o755)
+    original_dir = unit.with_name(service + ".d")
+    effective = original_dir / "70-fonts-combined-runtime.conf"
+    effective.write_bytes(
+        b"[Service]\nExecStart=\nExecStart=" + str(predecessor).encode()
+        + b"/bin/root-control\nReadOnlyPaths=" + str(predecessor).encode() + b"\n")
+    data["composition"]["original_dropins"] = installer._dropins(root, original_dir)
+    data["rollback"]["original_runtime"] = str(predecessor)
+    return root, release, service, unit, original, staged, sibling, data, inspector
+
+
+@pytest.mark.parametrize("boundary", ["partial-copy", "before-receipt", "after-receipt"])
+def test_versioned_sibling_preservation_abrupt_exit_retry_and_restore(setup, boundary):
+    root, release, service, unit, original, staged, sibling, data, inspector = (
+        sibling_predecessor(setup))
+    predecessor = data["rollback"]["original_runtime"]
+    base = installer.host_path(root, installer.BACKUPS)
+    final = base / release
+    candidate = installer.host_path(root, installer.VERSIONS / release)
+    old_evidence = installer.legacy_rollback.inventory(root, sibling)
+    new_digest = installer._inventory(root, candidate)
+    active_dir = unit.with_name(service + ".d")
+    originals = installer._dropins(root, active_dir)
+    # Real child process exit bypasses Python finally/exception cleanup and
+    # releases the process-held flock. Only this disposable root is used.
+    pid = os.fork()
+    if pid == 0:
+        real_atomic = installer._atomic
+        real_copy = installer.shutil.copytree
+        def interrupted_atomic(path, body, mode=0o600):
+            if path.name == "preservation.json":
+                if boundary == "before-receipt":
+                    os._exit(73)
+                if boundary == "after-receipt":
+                    real_atomic(path, body, mode)
+                    os._exit(73)
+            return real_atomic(path, body, mode)
+        def interrupted_copy(source, dest, *args, **kwargs):
+            if boundary == "partial-copy" and Path(source) == sibling:
+                Path(dest).mkdir()
+                (Path(dest) / "partial").write_bytes(b"incomplete")
+                os._exit(73)
+            return real_copy(source, dest, *args, **kwargs)
+        installer._atomic = interrupted_atomic
+        installer.shutil.copytree = interrupted_copy
+        try:
+            installer.preserve(release, service=service,
+                               original_runtime=predecessor, root=root)
+        except BaseException:
+            os._exit(74)
+        os._exit(75)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 73
+    assert not final.exists()
+    attempts = list(base.glob("." + release + ".preserve-*"))
+    assert len(attempts) == 1
+    abandoned = attempts[0]
+    assert stat.S_IMODE(abandoned.stat().st_mode) == 0o700
+    assert (abandoned / "preservation.json").exists() == (boundary == "after-receipt")
+    abandoned_inode = abandoned.stat().st_ino
+    assert unit.read_bytes() == original
+    assert installer._dropins(root, active_dir) == originals
+    assert installer.legacy_rollback.inventory(root, sibling) == old_evidence
+    assert installer._inventory(root, candidate) == new_digest
+
+    # Same supported operation, no manual deletion, reuse or promotion of
+    # the abandoned attempt, including an attempt containing a receipt.
+    receipt = installer.preserve(release, service=service,
+                                 original_runtime=predecessor, root=root)
+    assert abandoned.stat().st_ino == abandoned_inode
+    assert final.stat().st_ino != abandoned_inode
+    receipt_path = final / "preservation.json"
+    receipt_bytes = receipt_path.read_bytes()
+    receipt_inode = receipt_path.stat().st_ino
+    assert json.loads(receipt_bytes) == receipt
+    assert receipt["original_runtime"] == predecessor
+    assert installer.legacy_rollback.assert_copy(
+        root, sibling, final / "previous-runtime") == old_evidence
+    assert installer._dropins(root, final / (service + ".d")) == originals
+    # A completed receipt is create-once, not rewritten or replaced by retry.
+    with pytest.raises(installer.CompilerInstallerHold, match="already exists"):
+        installer.preserve(release, service=service,
+                           original_runtime=predecessor, root=root)
+    assert receipt_path.read_bytes() == receipt_bytes
+    assert receipt_path.stat().st_ino == receipt_inode
+    data["rollback"].update({k:receipt[k] for k in (
+        "runtime_tree_sha256", "legacy_inventory_sha256",
+        "python_interpreter_chain")})
+    assert installer.select("reviewed.json", "f"*64, root=root)["state"] == "selected"
+    assert unit.read_bytes() == staged
+    assert installer.restore("reviewed.json", "f"*64, root=root)["state"] == "restored"
+    assert unit.read_bytes() == original
+    assert installer._dropins(root, active_dir) == originals
+    assert (b"ExecStart=" + predecessor.encode() + b"/bin/root-control\n"
+            in (active_dir / "70-fonts-combined-runtime.conf").read_bytes())
+    assert installer.legacy_rollback.inventory(root, sibling) == old_evidence
+    assert installer._inventory(root, candidate) == new_digest
+    assert receipt_path.read_bytes() == receipt_bytes
+    assert receipt_path.stat().st_ino == receipt_inode
+
+
+@pytest.mark.parametrize("target", ["versions", "candidate", "nested", "backup",
+                                    "parent", "linked-sibling", "legacy-link"])
+def test_sibling_preservation_rejects_unsafe_aliases(setup, target):
+    root, release, service, unit, original, staged, sibling, data, inspector = (
+        sibling_predecessor(setup))
+    if target == "linked-sibling":
+        p = installer.VERSIONS / ("b"*32)
+        installer.host_path(root, p).symlink_to(sibling, target_is_directory=True)
+    elif target == "legacy-link":
+        p = Path("/opt/alias")
+        installer.host_path(root, p).symlink_to(sibling, target_is_directory=True)
+    else:
+        p = {"versions":installer.VERSIONS, "candidate":installer.VERSIONS/release,
+             "nested":installer.VERSIONS/sibling.name/"bin",
+             "backup":installer.BACKUPS/release,
+             "parent":installer.VERSIONS.parent}[target]
+    with pytest.raises(installer.CompilerInstallerHold, match="aliases selected|unsafe runtime directory"):
+        installer.preserve(release, service=service, original_runtime=str(p), root=root)
+    assert not installer.host_path(root, installer.BACKUPS/release).exists()
+    assert unit.read_bytes() == original
+
+
+def test_preexisting_unknown_final_preservation_is_not_deleted(setup):
+    root, release, service, unit, original, staged, sibling, data, inspector = (
+        sibling_predecessor(setup))
+    final = installer.host_path(root, installer.BACKUPS/release)
+    final.mkdir(parents=True, mode=0o700)
+    unknown = final / "unknown"
+    unknown.write_bytes(b"legacy partial or foreign evidence")
+    inode = final.stat().st_ino
+    with pytest.raises(installer.CompilerInstallerHold, match="already exists"):
+        installer.preserve(release, service=service,
+                           original_runtime=data["rollback"]["original_runtime"], root=root)
+    assert final.stat().st_ino == inode
+    assert unknown.read_bytes() == b"legacy partial or foreign evidence"
+    assert not (final / "preservation.json").exists()

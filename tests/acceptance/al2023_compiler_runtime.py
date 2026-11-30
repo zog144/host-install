@@ -25,7 +25,7 @@ checkouts = {
     "box-control": box_control,
     "image-build": image_build,
 }
-for path in [*checkouts.values(), Path("/work/companions/host-deploy")]:
+for path in [Path("/work"), *checkouts.values(), Path("/work/companions/host-deploy")]:
     subprocess.run(["git", "config", "--global", "--add",
                     "safe.directory", str(path)], check=True)
 installer.verify_sources(checkouts)
@@ -38,16 +38,36 @@ assert SELECTED_SOURCES == {
 verifier_revision = subprocess.check_output(
     ["git", "-C", "/work/companions/host-deploy", "rev-parse", "HEAD"],
     text=True).strip()
-assert verifier_revision == "7aa80b41b5a7698a455e42f24114b04202c53f3b"
-# Stable identity of the three exact producer/source commits PLUS the
-# separately selected inspected host-deploy verifier revision, not of any
-# historical compiler generation. The candidate remains unapproved.
+# Bind each candidate to the exact completed selection and to its own
+# installer revision and Actions attempt. Never reuse a staged path for
+# a rebuilt archive with different runtime bytes.
+selection = json.loads(Path("/work/tests/acceptance/compiler_successor_selection.json").read_text())
+assert selection["status"] == "selected", "task 21 verifier not supplied"
 revisions = {role: pin[0] for role, pin in installer.SOURCES.items()}
-revisions["host-deploy-verifier"] = verifier_revision
+assert revisions == {
+    "root-control": selection["root_control_revision"],
+    "box-control": selection["box_control_revision"],
+    "image-build": selection["image_build_revision"],
+}
+assert selection["source_inventory_sha256"] == {
+    role: pin[1] for role, pin in installer.SOURCES.items()
+}
+assert verifier_revision == selection["host_deploy_verifier_revision"]
+installer_revision = subprocess.check_output(
+    ["git", "-C", "/work", "rev-parse", "HEAD"], text=True).strip()
+assert installer_revision == os.environ["SELECTED_INSTALLER_SHA"], "checked-out installer identity differs"
+run_id = os.environ["GITHUB_RUN_ID"]
+run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+assert len(installer_revision) == 40 and run_id.isdecimal() and run_attempt.isdecimal()
+candidate_identity = {
+    "sources": revisions, "host_deploy_verifier_revision": verifier_revision,
+    "installer_revision": installer_revision, "run_id": run_id,
+    "run_attempt": run_attempt,
+}
 release = hashlib.sha256(json.dumps(
-    revisions, sort_keys=True, separators=(",", ":")).encode("ascii")
+    candidate_identity, sort_keys=True, separators=(",", ":")).encode("ascii")
 ).hexdigest()[:32]
-assert release == "0d3aa81c09f4ea132886f0f538678bf9"
+assert release != "0d3aa81c09f4ea132886f0f538678bf9"
 service = "zog-certbot-seed-root.service"
 unit = (f"[Service]\nExecStart=/opt/zog/compiler-runtime/versions/"
         f"{release}/bin/root-control\n").encode()
@@ -145,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix="compiler-al2023-") as tmp:
     # Store a distinct, unapproved source-built candidate in the Actions
     # artifact store. No Host unit, rollback tree or historical record is used.
     artifact_dir = Path("/work/candidate-out")
-    artifact_dir.mkdir(exist_ok=True)
+    artifact_dir.mkdir(exist_ok=False)
     candidate = artifact_dir / ("compiler-runtime-" + release + ".tar.gz")
     with tarfile.open(candidate, mode="w:gz", dereference=False) as archive:
         archive.add(selected, arcname="versions/" + release)
@@ -153,6 +173,8 @@ with tempfile.TemporaryDirectory(prefix="compiler-al2023-") as tmp:
     manifest = {
         "schema": "zog-compiler-disposable-candidate-v1",
         "release_id": release,
+        "candidate_identity": candidate_identity,
+        "verifier_handoff": selection["verifier_handoff"],
         "native_installed": False,
         "selection_approved": False,
         "execution_authorized": False,
