@@ -11,6 +11,11 @@ import uuid
 
 import pytest
 
+# Companion imports are mandatory in the dedicated lane, not in unrelated
+# host-install-only CI collection.
+if not os.environ.get("ZOG_ROOT_CONTROL_SUCCESSOR"):
+    pytest.skip("exact successor checked in dedicated migration lane",allow_module_level=True)
+
 from zog.host_install import issuer_record_migration as m
 from zog.host_install.state_contract import canonical,digest,StateError
 from zog.host_identify import credential_delivery as cd
