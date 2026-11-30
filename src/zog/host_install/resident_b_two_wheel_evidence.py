@@ -253,10 +253,11 @@ def _runtime(value, files, *, host):
          and value["isolated"] is True,"wrong selected interpreter/ABI")
     need(resolved in files and files[resolved]["mode"]==0o755,"missing executable interpreter bytes")
     paths=value["sys_path"]
-    allowed={"/usr/lib/python"+abi,"/usr/lib/python"+abi+"/lib-dynload",
-             "/"+prefix.rstrip("/"),"/usr/lib/python"+abi.replace(".","")+".zip"}
-    need(type(paths) is list and len(paths)==len(set(paths)) and "/"+prefix.rstrip("/") in paths
-         and set(paths)<=allowed,"foreign import search path")
+    required_paths=["/usr/lib/python"+abi,"/usr/lib/python"+abi+"/lib-dynload",
+                    "/"+prefix.rstrip("/")]
+    zip_placeholder="/usr/lib/python"+abi.replace(".","")+".zip"
+    need(type(paths) is list and paths in (required_paths,[zip_placeholder,*required_paths]),
+         "foreign or incomplete isolated import search path")
     imports=value["imports"]
     stdlib={"_ssl","_sqlite3","_hashlib"}
     rust="cryptography.hazmat.bindings._rust"
@@ -445,7 +446,7 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
             ownership[p]=n
     need(len(set(receipt["wheel_archives"].values()))==4,"duplicate archive receipts")
     _import_inventory(files,ownership)
-    reconcile(pins,bridge,manifest_raw,sel["stage_graph"],canonical_package_receipts,files,ownership)
+    stage_owners=reconcile(pins,bridge,manifest_raw,sel["stage_graph"],canonical_package_receipts,files,ownership)
     obs=installed["producer_observation"]
     exact(obs,("schema","status","wheel_components","installed_member_owners","source_revisions",
                "dependency_receipts_verified","effective_import_origins_verified","native_abi_and_loader_verified",
@@ -473,6 +474,14 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
         return {p for n,p in runtime["elf"][runtime["imports"]["_hashlib"]]["needed"].items() if n.startswith("libcrypto.so.")}
     need(crypto(installed["controller_runtime"])==crypto(installed["host_runtime"]),
          "controller and Host OpenSSL closure differs")
+    for rt in (installed["controller_runtime"],installed["host_runtime"]):
+        for row in rt["elf"].values():
+            for soname,target in row["needed"].items():
+                expected=("openssl-final" if soname.startswith(("libcrypto.so.","libssl.so."))
+                          else "sqlite-final" if soname.startswith("libsqlite3.so.") else None)
+                if expected is not None:
+                    need(stage_owners.get(target)==expected,
+                         "selected native library is not owned by its canonical stage")
     mount=claims["mount"]
     exact(mount,("context","root_read_only","state_mount_verified","applications_mount_verified",
                  "state_mode","state_uid","state_gid","private_state_mode","root_control_unit_sha256",
