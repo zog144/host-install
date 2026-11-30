@@ -470,6 +470,24 @@ def stage(release, checkouts, *, python, service, executable, unit_template,
             "installed_selection_reviewed": False, "execution_authorized": False}
 
 
+def _sync_preservation_tree(path):
+    """Flush copied regular bytes and directories, never dereference links."""
+    for folder, dirs, files in os.walk(path, topdown=False, followlinks=False):
+        directory = Path(folder)
+        for name in files:
+            member = directory / name
+            if member.is_symlink():
+                continue  # literal legacy links were validated by assert_copy
+            fd = os.open(member, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                require(stat.S_ISREG(os.fstat(fd).st_mode),
+                        "nonregular preservation file")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        _fsync_directory(directory)
+
+
 def preserve(release, *, service, original_runtime, root=Path("/"),
              runner=subprocess.run):
     """Copy complete existing runtime and unit before any selection.
@@ -481,14 +499,27 @@ def preserve(release, *, service, original_runtime, root=Path("/"),
     _check_id(release)
     _check_service(service)
     old = host_path(root, original_runtime)
+    versions = host_path(root, VERSIONS)
+    backups = host_path(root, BACKUPS)
+    candidate = versions / release
+    # A predecessor may be a complete sibling release, never a child of a
+    # release, the versions container itself, or any rollback location.
     require(Path(original_runtime).is_absolute()
+            and str(Path(original_runtime)) == str(original_runtime)
             and ".." not in Path(original_runtime).parts
             and not any(old == area or old in area.parents or area in old.parents
-                        for area in (host_path(root, VERSIONS),
-                                     host_path(root, BACKUPS))),
+                        for area in (candidate, backups))
+            and old != versions and old not in versions.parents
+            and (versions not in old.parents or
+                 (old.parent == versions and RELEASE_ID.fullmatch(old.name))),
             "old runtime aliases selected or rollback location")
     with _lock(root):
         _inactive(root, service, runner)
+        _safe_directory(root, old)
+        _safe_directory(root, candidate)
+        # Refuse a physical alias even when the lexical paths differ.
+        require(not old.samefile(candidate) and not old.samefile(backups),
+                "old runtime aliases selected or rollback location")
         legacy_evidence = legacy_rollback.inventory(root, old)
         digest = legacy_evidence["tree_sha256"]
         unit = host_path(root, UNIT_DIR / service)
@@ -502,16 +533,10 @@ def preserve(release, *, service, original_runtime, root=Path("/"),
                          "gid": info.st_gid if root == Path("/") else 0}
         # The main fragment may name an obsolete command; ordered drop-ins
         # (notably 60/70) determine the *effective* current ExecStart.
-        backup = host_path(root, BACKUPS / release)
-        require(not backup.exists() and not backup.is_symlink(),
+        final = backups / release
+        require(not final.exists() and not final.is_symlink(),
                 "rollback snapshot already exists")
-        backup.mkdir(mode=0o700)
-        retained = backup / "previous-runtime"
-        shutil.copytree(old, retained, symlinks=True)
-        legacy_rollback.assert_copy(root, old, retained, expected=legacy_evidence)
-        _atomic(backup / service, unit_body, unit_metadata["mode"])
         active_dropins = host_path(root, UNIT_DIR / (service + ".d"))
-        preserved_dropins = backup / (service + ".d")
         selected_dropins = _dropins(root, active_dropins)
         loaded_properties = _current_manager_composition(
             root, service, unit, selected_dropins, runner)
@@ -556,6 +581,17 @@ def preserve(release, *, service, original_runtime, root=Path("/"),
                     arg.startswith(str(original_runtime).rstrip("/") + "/")
                     for arg in parsed_argv),
                 "original effective ExecStart does not name retained runtime")
+        # No final rollback name is created before all evidence is ready.
+        # A process death may leave a private, uniquely named attempt; it
+        # is never consumed, renamed by a later attempt or deleted by name.
+        backup = Path(tempfile.mkdtemp(prefix="." + release + ".preserve-",
+                                      dir=backups))
+        _safe_directory(root, backup)
+        retained = backup / "previous-runtime"
+        shutil.copytree(old, retained, symlinks=True)
+        legacy_rollback.assert_copy(root, old, retained, expected=legacy_evidence)
+        _atomic(backup / service, unit_body, unit_metadata["mode"])
+        preserved_dropins = backup / (service + ".d")
         _safe_directory(root, preserved_dropins, create=True)
         _copy_dropins(root, active_dropins, preserved_dropins,
                       selected_dropins)
@@ -572,8 +608,24 @@ def preserve(release, *, service, original_runtime, root=Path("/"),
                        loaded_properties[0] if loaded_properties is not None else None,
                    "original_loaded_process_metadata":
                        loaded_properties[1] if loaded_properties is not None else None}
+        # Recheck the original and copied evidence after all copies. The
+        # manager must still be inactive; no selection or restart occurs.
+        _inactive(root, service, runner)
+        _verify_original_fragment(root, unit, unit_body, unit_metadata)
+        require(_dropins(root, active_dropins) == selected_dropins,
+                "original drop-ins changed during preservation")
+        require(_dropins(root, preserved_dropins) == selected_dropins,
+                "preserved drop-ins differ")
+        legacy_rollback.assert_copy(root, old, retained, expected=legacy_evidence)
         _atomic(backup / "preservation.json", _json(receipt))
-        _fsync_directory(backup)
+        _sync_preservation_tree(backup)
+        # Serialize with every installer operation using the existing lock.
+        # A completed snapshot (or an unknown legacy partial final name)
+        # is never reused or overwritten.
+        require(not final.exists() and not final.is_symlink(),
+                "rollback snapshot already exists")
+        os.rename(backup, final)
+        _fsync_directory(backups)
         return receipt
 
 
