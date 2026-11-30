@@ -21,6 +21,16 @@ import sys
 import zipfile
 
 SCHEMA = "zog-issuer-receiver-preimport-capsule-v1"
+RELOCATION_SCHEMA = "zog-issuer-receiver-preimport-capsule-v2"
+RELOCATION_POLICY = "zog.receiver-wheel.data-relocation.jmespath-1.1.0.v1"
+RELOCATION_ARCHIVE = "wheelhouse/jmespath-1.1.0-py3-none-any.whl"
+RELOCATION_ARCHIVE_SHA = "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64"
+RELOCATION_MEMBER = "jmespath-1.1.0.data/scripts/jp.py"
+RELOCATION_MEMBER_SHA = "3c33be32db89ef63e1efceabd80c34e70679ab6d86260b9ebfd1b4c415e8388f"
+RELOCATION_DEST = "evidence/noninstalled-wheel-scripts/jmespath-1.1.0/jp.py"
+RELOCATION_RECEIPT = "evidence/wheel-data-relocation-receipt.json"
+# Exact diagnostic receipt, not a signature or installation approval.
+RELOCATION_RECEIPT_SHA = "01abf9e9873652e98b4a046d6954cccf37415103d5c96a840f1275d52d1d47ad"
 SOURCE = {
     "root-control": "7cea07336aacee09449597ac208ba5207ed2e51f",
     "host-identify": "4a176373ff4cb47a66a8ab1b5fd3d6ff01ff2a3b",
@@ -208,7 +218,7 @@ def open_member(root, path):
         os.close(fd)
 
 
-def wheel_members(root, wheel, inventory_rows):
+def wheel_members(root, wheel, inventory_rows, *, relocation=None):
     exact(wheel, "distribution version archive sha256 requires_python requires_dist active_dependencies build_evidence_sha256")
     distribution = name_of(wheel["distribution"])
     archive = relative(wheel["archive"])
@@ -227,6 +237,7 @@ def wheel_members(root, wheel, inventory_rows):
             members = {}
             seen_names = set()
             total = 0
+            relocated = False
             for info in z.infolist():
                 name = relative(info.filename.rstrip("/"))
                 need(name not in seen_names, "duplicate wheel member")
@@ -234,7 +245,11 @@ def wheel_members(root, wheel, inventory_rows):
                 # This candidate uses a directly expanded flat wheel scheme.
                 # Unsupported .data relocation and generated scripts must be
                 # separately reviewed rather than omitted from verification.
-                need(not any(p.endswith(".data") for p in name.split("/"))
+                special = (relocation is not None and distribution == "jmespath"
+                           and wheel["distribution"] == "jmespath" and wheel["version"] == "1.1.0"
+                           and archive == RELOCATION_ARCHIVE and h == RELOCATION_ARCHIVE_SHA
+                           and name == RELOCATION_MEMBER and not info.is_dir())
+                need((special or not any(p.endswith(".data") for p in name.split("/")))
                      and not any(p == "__pycache__" for p in name.split("/"))
                      and not name.endswith((".pth", ".pyc", ".pyo"))
                      and PurePosixPath(name).name not in ("sitecustomize.py", "usercustomize.py"),
@@ -242,6 +257,9 @@ def wheel_members(root, wheel, inventory_rows):
                 mode = (info.external_attr >> 16) & 0xffff
                 need(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR)
                      and not info.flag_bits & 1, "linked or encrypted wheel member")
+                if special:
+                    need(mode == 0o100755 and info.file_size == 1685,
+                         "relocated script ZIP mode or size differs")
                 if info.is_dir():
                     continue
                 total += info.file_size
@@ -249,6 +267,9 @@ def wheel_members(root, wheel, inventory_rows):
                      "wheel expansion exceeds bound")
                 with z.open(info) as payload:
                     digest = hashlib.file_digest(payload, "sha256").hexdigest()
+                if special:
+                    need(digest == RELOCATION_MEMBER_SHA, "relocated script digest differs")
+                    relocated = True
                 members[name] = {"size": info.file_size, "sha256": digest}
             metadata = [n for n in members if n.endswith(".dist-info/METADATA")]
             need(len(metadata) == 1, "wheel metadata ambiguous")
@@ -278,13 +299,24 @@ def wheel_members(root, wheel, inventory_rows):
                     need(value == expected and size == str(members[path]["size"]),
                          "wheel RECORD member differs")
             need(seen == set(members), "wheel RECORD does not cover complete archive")
+            if relocated:
+                need(record == "jmespath-1.1.0.dist-info/RECORD"
+                     and relocation["original_record_sha256"] == members[record]["sha256"],
+                     "relocation receipt original RECORD differs")
             for path, expected in members.items():
+                if relocated and path == RELOCATION_MEMBER:
+                    row = inventory_rows.get(RELOCATION_DEST)
+                    need(row == {"kind": "file", "mode": 0o444, **expected},
+                         "noninstalled evidence bytes or mode differ")
+                    continue
                 row = inventory_rows.get(SITE + "/" + path)
                 need(row and row["kind"] == "file"
                      and all(row[k] == v for k, v in expected.items()),
                      "expanded installed wheel bytes differ: " + path)
         need(identity(before) == identity(os.fstat(stream.fileno())), "opened wheel changed")
-    return distribution, members
+    if relocated:
+        del members[RELOCATION_MEMBER]
+    return distribution, members, relocated
 
 
 def verify(capsule, manifest_raw, approved_sha):
@@ -292,8 +324,11 @@ def verify(capsule, manifest_raw, approved_sha):
          and sha(manifest_raw) == approved_sha, "independently approved manifest SHA required")
     manifest = json.loads(manifest_raw, object_pairs_hook=unique)
     need(canonical(manifest) == manifest_raw, "manifest is not canonical")
-    exact(manifest, "schema source_revisions dependency_resolution_sha256 interpreter import_paths files wheels")
-    need(manifest["schema"] == SCHEMA and manifest["source_revisions"] == SOURCE
+    schema = manifest.get("schema")
+    relocating = schema == RELOCATION_SCHEMA
+    fields = "schema source_revisions dependency_resolution_sha256 interpreter import_paths files wheels"
+    exact(manifest, fields + (" relocation_receipt_sha256" if relocating else ""))
+    need(schema in (SCHEMA, RELOCATION_SCHEMA) and manifest["source_revisions"] == SOURCE
          and type(manifest["dependency_resolution_sha256"]) is str
          and HEX.fullmatch(manifest["dependency_resolution_sha256"])
          and manifest["interpreter"] == INTERPRETER and manifest["import_paths"] == PATHS,
@@ -310,16 +345,57 @@ def verify(capsule, manifest_raw, approved_sha):
              "target interpreter/stdlib closure missing")
         need("rootfs/usr/lib/python312.zip" not in observed,
              "unexpected implicit interpreter zip")
+        relocation = None
+        if relocating:
+            need(manifest["relocation_receipt_sha256"] == RELOCATION_RECEIPT_SHA
+                 and observed.get(RELOCATION_RECEIPT, {}).get("sha256") == RELOCATION_RECEIPT_SHA,
+                 "exact independently reviewed diagnostic relocation receipt required")
+            fd = open_member(root, RELOCATION_RECEIPT)
+            with os.fdopen(fd, "rb") as stream:
+                receipt_raw = stream.read(MAX_METADATA + 1)
+            need(len(receipt_raw) <= MAX_METADATA and sha(receipt_raw) == RELOCATION_RECEIPT_SHA,
+                 "opened relocation receipt differs")
+            relocation = json.loads(receipt_raw, object_pairs_hook=unique)
+            exact(relocation, "schema status source_policy_sha256 original_wheel original_record_sha256 original_member noninstalled_evidence_path noninstalled_sha256 noninstalled_mode all_other_data_members_allowed verified_data_member_count original_wheel_repacked host_install_policy_accepted installation_authorized")
+            need(relocation["schema"] == 1
+                 and relocation["status"] == "NONINSTALLED_EVIDENCE_ONLY_NOT_RECEIVER_ACCEPTANCE"
+                 and relocation["original_wheel"] == {"distribution":"jmespath","version":"1.1.0",
+                     "filename":RELOCATION_ARCHIVE.split("/")[-1],"sha256":RELOCATION_ARCHIVE_SHA}
+                 and relocation["original_member"] == {"source":RELOCATION_MEMBER,"sha256":RELOCATION_MEMBER_SHA,
+                     "size":1685,"wheel_zip_mode":"100755",
+                     "record_hash":"sha256=PDO-MtuJ72Ph786r2Aw05wZ5q22GJguev9G0xBXoOI8"}
+                 and relocation["noninstalled_evidence_path"] == RELOCATION_DEST
+                 and relocation["noninstalled_sha256"] == RELOCATION_MEMBER_SHA
+                 and relocation["noninstalled_mode"] == "0444"
+                 and relocation["verified_data_member_count"] == 1
+                 and all(relocation[k] is False for k in ("all_other_data_members_allowed",
+                     "original_wheel_repacked","host_install_policy_accepted","installation_authorized")),
+                 "relocation receipt scope differs")
+        else:
+            need(RELOCATION_RECEIPT not in observed and RELOCATION_DEST not in observed,
+                 "historical manifest cannot select relocation")
         wheels = {}
+        relocated_count = 0
         installed = set()
         archives = set()
         for wheel in manifest["wheels"]:
-            name, members = wheel_members(root, wheel, observed)
+            name, members, relocated = wheel_members(root, wheel, observed, relocation=relocation)
+            relocated_count += int(relocated)
             need(name not in wheels and wheel["archive"] not in archives
                  and not installed.intersection(members), "duplicate wheel or installed member")
             wheels[name] = wheel
             archives.add(wheel["archive"])
             installed.update(members)
+        need(relocated_count == int(relocating), "relocation must account for exactly one selected archive member")
+        if relocating:
+            need({p for p, row in observed.items()
+                  if p.startswith("evidence/noninstalled-wheel-scripts/") and row["kind"] == "file"}
+                 == {RELOCATION_DEST}, "unexpected relocated evidence owner")
+            need(not any(p.startswith("rootfs/") and
+                         (row.get("sha256") == RELOCATION_MEMBER_SHA
+                          or PurePosixPath(p).name == "jp.py"
+                          or any(part.endswith(".data") for part in p.split("/")))
+                         for p, row in observed.items()), "noninstalled script or wheel data in runtime")
         need(set(SOURCE) <= set(wheels), "required selected components missing")
         # An independently reviewed resolver in the trusted build environment
         # evaluates PEP 508 requirements/markers for this selected target.
@@ -380,7 +456,10 @@ def verify(capsule, manifest_raw, approved_sha):
                  "capsule root replaced")
         finally:
             os.close(named)
-        return {"schema": SCHEMA, "manifest_sha256": approved_sha,
+        return {"schema": schema, "manifest_sha256": approved_sha,
+                **({"relocation_policy": RELOCATION_POLICY,
+                    "relocation_receipt_sha256": RELOCATION_RECEIPT_SHA,
+                    "noninstalled_member_count": relocated_count} if relocating else {}),
                 "inventory_sha256": sha(canonical(observed)),
                 "wheel_count": len(wheels), "installed_member_count": len(installed),
                 "interpreter_sha256": observed[INTERPRETER]["sha256"],
