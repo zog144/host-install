@@ -283,3 +283,65 @@ def test_retained_local_install_receipt_is_moved_not_rewritten(target,rollback):
     check_side(t,"old" if rollback else "new")
     actual=(t.old if rollback else t.new)["installed"]
     assert json.loads(actual.read_bytes())==original
+
+
+def directory_ids(t):
+    return {(p.stat().st_dev,p.stat().st_ino) for p in (
+        t.authority,t.authority/"records",t.authority/"records"/t.k,
+        t.authority/"https-receipts",t.authority/"https-receipts"/t.k)}
+
+
+@pytest.mark.parametrize("relative",["records","records/K","https-receipts/K"])
+def test_directory_rename_before_parent_fsync_retry(target,monkeypatch,relative):
+    from zog.host_install import state_io
+    t=target
+    selected=t.authority/relative.replace("K",t.k)
+    parent=selected.parent
+    real=state_io.rename_new
+    pid=os.fork()
+    if pid==0:
+        def cut(fd,src,dst):
+            real(fd,src,dst)
+            if dst==selected.name and m.inode(os.fstat(fd))==m.inode(parent.stat()):
+                os._exit(73)  # ensure_directory has not yet fsynced containing parent
+        state_io.rename_new=cut
+        try:t.run()
+        except BaseException:os._exit(74)
+        os._exit(75)
+    _,status=os.waitpid(pid,0)
+    assert os.waitstatus_to_exitcode(status)==73
+    assert selected.is_dir()
+    selected_id=m.inode(selected.stat())
+    assert not (t.journal/"destinations.json").exists()
+    assert not (t.journal/"epoch.json").exists()
+    real_sync=os.fsync
+    synced=set()
+    def observe(fd):
+        real_sync(fd)
+        st=os.fstat(fd);synced.add((st.st_dev,st.st_ino))
+    monkeypatch.setattr(os,"fsync",observe)
+    def boundary(point):
+        if point in ("before:destinations.json","before:epoch.json"):
+            assert directory_ids(t)<=synced
+            synced.clear()  # require a fresh barrier for the next publication
+    assert t.run(checkpoint=boundary)["status"]=="per-project-epoch-committed"
+    assert m.inode(selected.stat())==selected_id
+    check_side(t,"new")
+    synced.clear()
+    assert t.run()["status"]=="per-project-epoch-committed"
+    assert directory_ids(t)<=synced  # committed lost-reply readback too
+
+
+@pytest.mark.parametrize("conflict",["matching","foreign","empty"])
+def test_committed_epoch_rejects_any_rollback_intent(target,conflict):
+    t=target;t.run()
+    epoch=t.journal/"epoch.json"
+    retained=epoch.read_bytes();ino=epoch.stat().st_ino
+    value=(t.journal/"intent.json").read_bytes() if conflict=="matching" else (
+        b'{"foreign":true}' if conflict=="foreign" else b"")
+    put(t.journal/"rollback-intent.json",value)
+    for rollback in (False,True):
+        with pytest.raises(StateError):t.run(rollback=rollback)
+    assert epoch.read_bytes()==retained and epoch.stat().st_ino==ino
+    assert (t.journal/"rollback-intent.json").read_bytes()==value
+    check_side(t,"new")
