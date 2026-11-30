@@ -43,6 +43,18 @@ def main():
     for phase in ("build","test"):
         command,=recipe[phase]
         adapted=command[-1].replace("/usr/bin/python3.12",sys.executable)
+        if phase=="test":
+            # Actual selected source build contains vendored dist-info trees.
+            # Reproduce the producer failure, then test the proposed exact
+            # top-level distribution filter, without excluding vendor bytes.
+            failed=subprocess.run([*command[:-1],adapted],cwd=scratch,env=env,
+                                  capture_output=True,text=True)
+            assert failed.returncode!=0 and "AssertionError" in failed.stderr
+            print("ORIGINAL_SETUPTOOLS_WHEEL_TEST_REFUSES_VENDOR_METADATA",failed.returncode)
+            adapted=adapted.replace("n.endswith('.dist-info/METADATA')",
+                                    "n=='setuptools-82.0.1.dist-info/METADATA'").replace(
+                                    "n.endswith('.dist-info/RECORD')",
+                                    "n=='setuptools-82.0.1.dist-info/RECORD'")
         subprocess.run([*command[:-1],adapted],cwd=scratch,env=env,check=True)
     wheel,=upstream.glob("*/dist/setuptools-82.0.1-py3-none-any.whl")
     with zipfile.ZipFile(wheel) as built,zipfile.ZipFile(published) as reference:
