@@ -45,8 +45,14 @@ AUTHORITY = {"generation_accepted":False,"installation_accepted":False,
              "rollback_authorized":False,"worker_submission_allowed":False}
 OBS = "zog-resident-b-two-component-installed-observation-v1"
 UNIT = "usr/lib/systemd/system/zog-root-control.service"
-RUNNER_ARTIFACT_SHA = "5065b00c797fee9fa110ef6cbd9f01681151da4c1c69b791def91539e50ba4b7"
+RUNNER_ARTIFACT_SHA = "c154d6f4573d3d07d57a68518637c304fdfacddf50bbd0b9c6d6ce9da97d5f97"
 RUNNER_WHEELS = {
+    "box-control":"47a7b406ca4f59338566d8556ce36380131c637f7a530eb26daf9a062405286d",
+    "root-control":"18a81eff77963b56d601db85d01e1bea2591dada672e557936a149bb282e4fed",
+    "image-build":"0aa47f714fa81eaf53a8012d225f07db009df9caee79c21f8054dbcf2438a953",
+    "dbus-next":"032f149d01c584ea494c309d94d531ec8d4f7e868e2059b9dadd6a93d21afd3a"}
+PREVIOUS_RUNNER_ARTIFACT_SHA = "5065b00c797fee9fa110ef6cbd9f01681151da4c1c69b791def91539e50ba4b7"
+PREVIOUS_RUNNER_WHEELS = {
     "box-control":"2e4c933ae882c2084ce46f9b825f5e059ef7cca5dc4c1259b7326f2c86e3733d",
     "root-control":"83e608250797d0154f4fb05671a72b24f22731b948758473ffa2348a14fb3c3c",
     "image-build":"a3059f87fe06bd5e70340b7a4ada6889fdb8ea6a4ba3b533e2b0276fed0c7754",
@@ -57,7 +63,7 @@ EARLIER_RUNNER_WHEELS = {
     "root-control":"b74239f90e2c793c78f48c2b13bd8212fbb19efe0c0a1024cd57d9fe48147e32",
     "image-build":"e5ff26e9aab35458c76b66095ba88d658c064c7079c77b1b34f2784d283b2323",
     "dbus-next":"79318a72e1c66b52e5984dfbf890252cf0f7da13f96a704d3cf5df77837c68a2"}
-REJECTED_WHEELS = { *RUNNER_WHEELS.values(), *EARLIER_RUNNER_WHEELS.values(),
+REJECTED_WHEELS = { *RUNNER_WHEELS.values(), *PREVIOUS_RUNNER_WHEELS.values(), *EARLIER_RUNNER_WHEELS.values(),
     "392dd9347b9542a71dc5bf52307fca2c031d44e0c0ed36707182bcb78b0d444c",
     "6998879a6b59d01b21f4495539807df326da335ff1a73db065a962b83df8f78d"}
 def need(condition, message):
@@ -470,6 +476,8 @@ def _verify(handoff,pins,archives,records,package_receipts,canonical_package_rec
     need(setup["archive_sha256"]==receipt["setuptools_archive_sha256"] and
          setup["stage_receipt_sha256"]==receipt["stage_receipts"][SETUPTOOLS_STAGE],
          "setuptools archive not bound to selected stage and installer")
+    from .resident_b_setuptools_hook import reject_runner_archive
+    reject_runner_archive(setuptools_archive)
     setup_owners=verify_setuptools(setuptools_archive,setuptools_record,setup,files,stage_owners,
                                    installed["controller_runtime"]["setuptools_startup"])
     need(not(setup_owners & set(ownership)),"setuptools overlaps selected controller wheel")
