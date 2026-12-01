@@ -92,28 +92,17 @@ print(json.dumps(result,sort_keys=True))
     shutil.copy2(wheel,scratch/wheel.name)
     (scratch/"startup.json").write_text(json.dumps(result,sort_keys=True))
     (scratch/"site-path.txt").write_text(str(site))
-    # Compute the actual selected stage fingerprint via the producer's
-    # recipe materializer and metadata reader, not a made-up recipe digest.
-    materialized=scratch/"materialized"
-    materialized.mkdir()
-    program=r"""
-import sys
-from pathlib import Path
-from zog.image_build.recipe_snapshots import _materialize_one
-from zog.image_build.metadata import load_package
-catalogue,destination=map(Path,sys.argv[1:])
-entry={"id":"resident312-setuptools-final","project":"resident312-setuptools",
-       "recipe":"resident312-setuptools/stages/final"}
-_materialize_one(catalogue,destination,entry)
-package=load_package(destination/entry["id"])
-print(package.fingerprint)
-"""
-    recipe_env={**env,"PYTHONPATH":str(producer/"src")}
-    fingerprint=subprocess.check_output([sys.executable,"-B","-c",program,
-                  str(producer/"project/package"),str(materialized)],env=recipe_env,text=True).strip()
-    assert len(fingerprint)==64 and all(c in "0123456789abcdef" for c in fingerprint)
-    (scratch/"recipe-fingerprint.txt").write_text(fingerprint)
-    print("SETUPTOOLS_SELECTED_RECIPE_FINGERPRINT",fingerprint)
+    # This signed fixture is synthetic. Bind the selected raw stage and
+    # inherited license bytes with an explicitly domain-separated fixture
+    # digest. Actual Package.fingerprint requires successful materialization,
+    # separately tested by the canonical-recipe-admission CI lane.
+    recipe_files={p.relative_to(stage).as_posix():sha(p.read_bytes())
+                  for p in sorted(stage.rglob("*")) if p.is_file()}
+    recipe_files["inherited-license.py"]=sha((stage.parent.parent/"license.py").read_bytes())
+    fixture_digest=sha(b"ZOG_SYNTHETIC_RECIPE_FIXTURE_ONLY\0"+
+                      json.dumps(recipe_files,sort_keys=True,separators=(",",":")).encode())
+    (scratch/"synthetic-recipe-fingerprint.txt").write_text(fixture_digest)
+    print("SETUPTOOLS_SYNTHETIC_RECIPE_FIXTURE_ONLY",fixture_digest)
     print("SOURCE_BUILT_SETUPTOOLS_RUNNER_ONLY",sha(wheel.read_bytes()),len(zipfile.ZipFile(wheel).namelist()),result)
 if __name__=="__main__":
     main()
