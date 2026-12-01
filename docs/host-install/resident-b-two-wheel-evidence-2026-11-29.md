@@ -157,12 +157,18 @@ all vendored members, and the three pinned startup files. Its install
 command explicitly disables bytecode compilation. The consumer no longer
 substitutes test policy or installation options, nor expects the former
 recipe to fail. CI adapts only interpreter path, install prefix and ABI
-path; native configure remains unexecuted. The signed synthetic generation
-fixture takes the setuptools recipe fingerprint from the exact producer's
-materialized stage and metadata reader, not a synthetic recipe hash.
-Other stage receipts and the independent Build Record store are synthetic
-in this fixture; the native caller must run the selected producer bridge
-on actual protected records and recipe snapshot.
+path; native configure remains unexecuted. The exact producer's _materialize_one rejects its inherited setuptools
+license.py with ImageBuildError("unsupported license record"): missing
+expression, scope, components, patches. The signed regression fixture
+therefore uses a domain-separated synthetic digest over exact selected
+recipe and license bytes, NOT Package.fingerprint. The separate
+canonical-recipe-admission CI job invokes actual materialization without
+substitutions and must pass before the actual canonical recipe join is
+accepted. Image-build owns this correction; do not silently fill in
+licensing fields or bypass validation. Other stage receipts and the
+independent Build Record store are synthetic; the native caller must
+run the selected producer bridge on actual protected records and recipe
+snapshot.
 
 The original corrected-producer runner ZIPs are selected by exact ID and
 SHA256: four-wheel artifact 15491939314, CP312 setuptools 15492635615,
