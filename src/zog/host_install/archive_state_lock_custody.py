@@ -6,6 +6,7 @@ own observation of a newly substituted path. No native adapter or approval.
 """
 from contextlib import ExitStack, contextmanager
 import fcntl
+import copy
 import os
 from pathlib import Path
 import stat
@@ -75,7 +76,7 @@ class StateLockCustody:
         row=pin["identities"][pin["app_lock"]]
         need((row["uid"],row["gid"],row["mode"])==(pin["app_uid"],pin["app_gid"],0o600),
              "app lock must be original private app-owned file")
-        self.pin=pin
+        self.pin=copy.deepcopy(pin)
         self.backing=verify_backing
 
     @contextmanager
@@ -120,6 +121,13 @@ class StateLockCustody:
                         named=os.stat(name,dir_fd=opened[parent or "/"],follow_symlinks=False)
                         need(identity(named)==identity(os.fstat(fd)),
                              "named custody ancestor/lock replaced")
+                        flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK
+                        if path!=self.pin["app_lock"]:flags|=os.O_DIRECTORY
+                        reopened=os.open(name,flags,dir_fd=opened[parent or "/"])
+                        try:
+                            check(reopened,path)
+                            need(mount_id(reopened)==mount_id(fd),"named custody mount replaced")
+                        finally:os.close(reopened)
                     if path==self.pin["state"] or path.startswith(self.pin["state"]+"/"):
                         need(mount_id(fd)==state_mount and os.fstat(fd).st_dev==os.fstat(state).st_dev,
                              "foreign nested STATE mount")
