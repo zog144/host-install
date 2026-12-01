@@ -41,12 +41,12 @@ def rows(root):
         os.close(fd)
 
 
-def build_wheel(root, name, modules, dependencies, *, corrupt_record=False):
+def build_wheel(root, name, modules, dependencies, *, corrupt_record=False, metadata_name=None):
     stem = name.replace("-", "_") + "-1.0.dist-info"
     files = dict(modules)
     requirements = [dep + ("==1.1.0" if dep == "jmespath" else "==1.0") for dep in dependencies]
     files[stem + "/METADATA"] = (
-        "Metadata-Version: 2.1\nName: " + name + "\nVersion: 1.0\n"
+        "Metadata-Version: 2.1\nName: " + (metadata_name or name) + "\nVersion: 1.0\n"
         "Requires-Python: >=3.12\n" +
         "".join("Requires-Dist: " + x + "\n" for x in requirements) + "\n").encode()
     files[stem + "/WHEEL"] = b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -294,3 +294,79 @@ def test_exact_relocation_refuses_rehashed_damage(damage):
         m["files"] = rows(root)
         with pytest.raises((v.Hold, OSError)):
             verify(root, m)
+
+
+@pytest.mark.parametrize("name,metadata_name,allowed",[
+    ("pyjwt","PyJWT",True),("typing-extensions","typing_extensions",True),
+    ("typing-extensions","typing.extensions",True),("pyjwt","foreign",False),
+    ("pyjwt","PyJWT\nName: PyJWT",False)])
+def test_normalized_dependency_identity_matches_unique_metadata_name(name,metadata_name,allowed):
+    # Rebuild the archive and RECORD consistently, with the descriptor
+    # retaining the canonical resolver key rather than a rewritten name.
+    with tempfile.TemporaryDirectory(prefix="zog-preimport-",dir="/root") as t:
+        root=Path(t)
+        wheel=build_wheel(root,name,{name.replace("-","_")+".py":b"# fixture"},[],
+                          metadata_name=metadata_name)
+        fd=v.open_absolute(str(root))
+        try:
+            if allowed:
+                found,members,relocated=v.wheel_members(fd,wheel,rows(root))
+                assert found==name and members and relocated is False
+            else:
+                with pytest.raises(v.Hold,match="metadata differs"):
+                    v.wheel_members(fd,wheel,rows(root))
+        finally:
+            os.close(fd)
+
+
+def test_original_25_wheel_artifact_readback():
+    """Optional private diagnostic artifact, never installed or executed.
+
+    Caller supplies the original ZIP in independently protected custody;
+    explicit fixture manifest uses a nonexecuted synthetic interpreter.
+    """
+    import hashlib
+    import tarfile
+    import shutil
+    artifact=os.environ.get("ZOG_ORIGINAL_RECEIVER_ARTIFACT")
+    if not artifact:
+        pytest.skip("private artifact requires independently supplied original bytes")
+    data=Path(artifact).read_bytes()
+    assert v.sha(data)=="32f4b4d44a8b9fad14d512821e4169ce35a16a0ff8cd8907e23fec756e23f9f5"
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        raw=z.read("receiver-wheel-closure.tar.gz")
+    assert v.sha(raw)=="92cdea794e0a01ad5389516374bb55bf51ece8488f62bc1908fe6f924b8d3333"
+    with tempfile.TemporaryDirectory(prefix="zog-original-receiver-",dir="/root") as t:
+        parent=Path(t)
+        with tarfile.open(fileobj=io.BytesIO(raw),mode="r:gz") as tar:
+            tar.extractall(parent,filter="data")
+        source=parent/"package"; root=parent/"capsule";root.mkdir(mode=0o700)
+        inputs=source/"receiver-review-inputs"
+        descriptors=json.loads((inputs/"wheels-for-v2-manifest.json").read_bytes())
+        for wheel in descriptors:
+            archive=wheel["archive"]
+            put(root,archive,(source/archive).read_bytes())
+            with zipfile.ZipFile(root/archive) as z:
+                for item in z.infolist():
+                    if item.is_dir():continue
+                    if item.filename==v.RELOCATION_MEMBER and wheel["distribution"]=="jmespath":
+                        put(root,v.RELOCATION_DEST,z.read(item),0o444)
+                    else:put(root,v.SITE+"/"+item.filename,z.read(item))
+            name=wheel["distribution"]
+            put(root,"evidence/"+name+".json",(inputs/(name+".json")).read_bytes())
+        put(root,v.RELOCATION_RECEIPT,(source/"wheel-data-relocation-receipt.json").read_bytes())
+        put(root,"evidence/dependency-resolution.json",(inputs/"dependency-resolution.json").read_bytes())
+        put(root,v.INTERPRETER,b"#!/bin/sh\nexit 91\n",0o755)
+        put(root,v.STDLIB+"/encodings/__init__.py",b"raise RuntimeError('NOT NATIVE')\n")
+        put(root,v.STDLIB+"/importlib/__init__.py",b"raise RuntimeError('NOT NATIVE')\n")
+        (root/v.STDLIB/"lib-dynload").mkdir()
+        manifest={"schema":v.RELOCATION_SCHEMA,"source_revisions":v.SOURCE,
+                  "relocation_receipt_sha256":v.RELOCATION_RECEIPT_SHA,
+                  "dependency_resolution_sha256":v.sha((inputs/"dependency-resolution.json").read_bytes()),
+                  "interpreter":v.INTERPRETER,"import_paths":v.PATHS,"wheels":descriptors,"files":rows(root)}
+        out=verify(root,manifest)
+        assert out["wheel_count"]==25 and out["installed_member_count"]==2906
+        assert out["noninstalled_member_count"]==1
+        assert out["target_interpreter_executed"] is False
+        assert out["receiver_imported"] is False
+        assert out["production_activation_authorized"] is False
