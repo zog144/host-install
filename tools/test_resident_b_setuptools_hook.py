@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """CI-only selected setuptools original-source wheel + actual startup observation.
 
-Only the runner interpreter and install prefix differ from the selected
-recipe. The proposed --no-compile-bytecode adjustment is explicit. Never
+Only runner interpreter, install prefix and ABI path are adapted. The
+selected corrected producer test/install policy runs unmodified. Never
 use this output as a native receipt or as authority to run a native image.
 """
 import ast
@@ -43,18 +43,6 @@ def main():
     for phase in ("build","test"):
         command,=recipe[phase]
         adapted=command[-1].replace("/usr/bin/python3.12",sys.executable)
-        if phase=="test":
-            # Actual selected source build contains vendored dist-info trees.
-            # Reproduce the producer failure, then test the proposed exact
-            # top-level distribution filter, without excluding vendor bytes.
-            failed=subprocess.run([*command[:-1],adapted],cwd=scratch,env=env,
-                                  capture_output=True,text=True)
-            assert failed.returncode!=0 and "AssertionError" in failed.stderr
-            print("ORIGINAL_SETUPTOOLS_WHEEL_TEST_REFUSES_VENDOR_METADATA",failed.returncode)
-            adapted=adapted.replace("n.endswith('.dist-info/METADATA')",
-                                    "n=='setuptools-82.0.1.dist-info/METADATA'").replace(
-                                    "n.endswith('.dist-info/RECORD')",
-                                    "n=='setuptools-82.0.1.dist-info/RECORD'")
         subprocess.run([*command[:-1],adapted],cwd=scratch,env=env,check=True)
     wheel,=upstream.glob("*/dist/setuptools-82.0.1-py3-none-any.whl")
     with zipfile.ZipFile(wheel) as built,zipfile.ZipFile(published) as reference:
@@ -63,15 +51,10 @@ def main():
     command,=recipe["install"]
     original=command[-1].replace("/usr/bin/python3.12",sys.executable).replace("--destdir","--prefix=/usr --destdir")
     original=original.replace("/usr/lib/python3.12/","/usr/lib/python"+f"{sys.version_info.major}.{sys.version_info.minor}"+"/")
-    assert "--no-compile-bytecode" not in original
-    default=scratch/"default-root"
-    default.mkdir()
-    subprocess.run([*command[:-1],original],cwd=scratch,env={**env,"DESTDIR":str(default)},check=True)
-    print("DEFAULT_INSTALL_BYTECODE_COUNT",len(list(default.rglob("*.pyc"))))
+    assert "--no-compile-bytecode" in original
     dest=scratch/"selected-root"
     dest.mkdir()
-    corrected=original.replace("--prefix=/usr --destdir","--no-compile-bytecode --prefix=/usr --destdir")
-    subprocess.run([*command[:-1],corrected],cwd=scratch,env={**env,"DESTDIR":str(dest)},check=True)
+    subprocess.run([*command[:-1],original],cwd=scratch,env={**env,"DESTDIR":str(dest)},check=True)
     site,=dest.glob("usr/lib/python*/site-packages")
     assert not list(dest.rglob("*.pyc"))
     assert all(not p.is_symlink() for p in site.rglob("*"))
@@ -109,6 +92,28 @@ print(json.dumps(result,sort_keys=True))
     shutil.copy2(wheel,scratch/wheel.name)
     (scratch/"startup.json").write_text(json.dumps(result,sort_keys=True))
     (scratch/"site-path.txt").write_text(str(site))
+    # Compute the actual selected stage fingerprint via the producer's
+    # recipe materializer and metadata reader, not a made-up recipe digest.
+    materialized=scratch/"materialized"
+    materialized.mkdir()
+    program=r"""
+import sys
+from pathlib import Path
+from zog.image_build.recipe_snapshots import _materialize_one
+from zog.image_build.metadata import load_package
+catalogue,destination=map(Path,sys.argv[1:])
+entry={"id":"resident312-setuptools-final","project":"resident312-setuptools",
+       "recipe":"resident312-setuptools/stages/final"}
+_materialize_one(catalogue,destination,entry)
+package=load_package(destination/entry["id"])
+print(package.fingerprint)
+"""
+    recipe_env={**env,"PYTHONPATH":str(producer/"src")}
+    fingerprint=subprocess.check_output([sys.executable,"-B","-c",program,
+                  str(producer/"project/package"),str(materialized)],env=recipe_env,text=True).strip()
+    assert len(fingerprint)==64 and all(c in "0123456789abcdef" for c in fingerprint)
+    (scratch/"recipe-fingerprint.txt").write_text(fingerprint)
+    print("SETUPTOOLS_SELECTED_RECIPE_FINGERPRINT",fingerprint)
     print("SOURCE_BUILT_SETUPTOOLS_RUNNER_ONLY",sha(wheel.read_bytes()),len(zipfile.ZipFile(wheel).namelist()),result)
 if __name__=="__main__":
     main()
