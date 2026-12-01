@@ -1,0 +1,175 @@
+name: Resident B two-wheel successor evidence source gate
+on:
+  push:
+    branches: [review/resident-b-protected-evidence-handoff-20261104]
+  pull_request:
+    paths:
+      - 'src/zog/host_install/resident_b_two_wheel*.py'
+      - 'src/zog/host_install/resident_b_stage_binding.py'
+      - 'src/zog/host_install/resident_b_runner_artifact.py'
+      - 'src/zog/host_install/resident_b_setuptools_hook.py'
+      - 'tools/test_resident_b_setuptools_hook.py'
+      - 'tests/test_resident_b_two_wheel_evidence.py'
+      - '.github/workflows/resident-b-two-wheel-evidence.yml'
+      - 'docs/host-install/resident-b-two-wheel-evidence-2026-11-29.md'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  signed-successor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/image-build
+          ref: 137f7103f21a8165369526310c3cb1ebed648b77
+          path: producer
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/box-control
+          ref: b5903779e72ea852a125a268dcd35189339dc4ae
+          path: producer/companions/resident-b-selected-box
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/root-control
+          ref: 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
+          path: producer/companions/resident-b-selected-root
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Synthetic test dependencies and exact setuptools reference
+        run: |
+          python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' 'packaging==26.3' 'installer==1.0.1' 'wheel==0.48.0'
+          mkdir -p "$RUNNER_TEMP/setuptools-reference"
+          printf '%s\n' 'setuptools==82.0.1 --hash=sha256:a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb' > "$RUNNER_TEMP/setuptools-requirements.txt"
+          python -m pip download --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/setuptools-requirements.txt" -d "$RUNNER_TEMP/setuptools-reference"
+          python - <<'PY'
+          import hashlib, os, zipfile
+          from pathlib import Path
+          path=Path(os.environ["RUNNER_TEMP"])/"setuptools-reference/setuptools-82.0.1-py3-none-any.whl"
+          with zipfile.ZipFile(path) as z:
+              for n in z.namelist():
+                  if n.endswith(".pth") or n.startswith("_distutils_hack/"):
+                      b=z.read(n)
+                      print(n, len(b), hashlib.sha256(b).hexdigest(), repr(b) if n.endswith(".pth") else "")
+              print("archive members",len(z.namelist()))
+          PY
+          python -m venv --without-pip "$RUNNER_TEMP/setuptools-probe"
+          python -m pip --python "$RUNNER_TEMP/setuptools-probe/bin/python" install --no-index --no-deps --no-compile "$RUNNER_TEMP/setuptools-reference/setuptools-82.0.1-py3-none-any.whl"
+          env -u SETUPTOOLS_USE_DISTUTILS "$RUNNER_TEMP/setuptools-probe/bin/python" -I -B - <<'PY'
+          import sys, _distutils_hack
+          print("startup", [(getattr(f,"__module__",type(f).__module__),getattr(f,"__name__",type(f).__name__)) for f in sys.meta_path])
+          print("shim",_distutils_hack.__file__)
+          import distutils
+          print("distutils",distutils.__file__)
+          PY
+      - name: Build selected setuptools source and measure exact installed startup
+        run: python tools/test_resident_b_setuptools_hook.py producer "$RUNNER_TEMP/setuptools-source" "$RUNNER_TEMP/setuptools-reference/setuptools-82.0.1-py3-none-any.whl"
+      - name: Verify selected source identities and signed reader
+        env:
+          PYTHONPATH: src
+          ZOG_RESIDENT_B_PRODUCER: producer
+          REQUIRE_RESIDENT_AGGREGATE_SOURCES: '1'
+        run: |
+          export ZOG_RESIDENT_B_SETUPTOOLS="$RUNNER_TEMP/setuptools-source"
+          export ZOG_RESIDENT_B_CANONICAL_MAP="$RUNNER_TEMP/canonical-source.json"
+          python -B producer/tools/materialize_resident_b_source_fingerprints.py --output "$ZOG_RESIDENT_B_CANONICAL_MAP"
+          test "$(git -C producer rev-parse HEAD)" = 137f7103f21a8165369526310c3cb1ebed648b77
+          test "$(git -C producer/companions/resident-b-selected-box rev-parse HEAD)" = b5903779e72ea852a125a268dcd35189339dc4ae
+          test "$(git -C producer/companions/resident-b-selected-root rev-parse HEAD)" = 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
+          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py tests/test_resident_b_evidence_handoff.py
+      - name: Source-only result
+        if: always()
+        run: echo 'Synthetic keys, receipt bytes, dependency wheels, mount and ELF observations; no native authority or physical inspection.' >> "$GITHUB_STEP_SUMMARY"
+
+  retained-artifact-readback:
+    # The producer artifact has seven-day retention. This lane is deliberately
+    # separate from the durable synthetic schema regression lane.
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'pytest==8.4.2' 'cryptography==46.0.3' packaging
+      - name: Download exact unmodified producer ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/zog144/image-build/actions/artifacts/15491939314/zip > "$RUNNER_TEMP/resident-b-runner.zip"
+          echo "c154d6f4573d3d07d57a68518637c304fdfacddf50bbd0b9c6d6ce9da97d5f97  $RUNNER_TEMP/resident-b-runner.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15412682978/zip > "$RUNNER_TEMP/resident-b-earlier.zip"
+          echo "1bc233e2c31ac6439c3b039977cceb746fef319dd3848bde2b05ca0e7e7aaebd  $RUNNER_TEMP/resident-b-earlier.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15492635615/zip > "$RUNNER_TEMP/setuptools-312.zip"
+          echo "90079c35bdd233f31689793bf1b0b1dd746ead5a1a07c8632b21bb0a10e324f1  $RUNNER_TEMP/setuptools-312.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15492725513/zip > "$RUNNER_TEMP/setuptools-313.zip"
+          echo "030e6f2e866bc7050165f59252cc9a78e5e57cef1550bcca6c5a75e29d8d81df  $RUNNER_TEMP/setuptools-313.zip" | sha256sum -c -
+      - name: Shared wheel predicate on four genuine archives and raw RECORDs
+        env:
+          PYTHONPATH: src
+          REQUIRE_RESIDENT_B_ARTIFACT: '1'
+        run: |
+          export ZOG_RESIDENT_B_ARTIFACT="$RUNNER_TEMP/resident-b-runner.zip"
+          export ZOG_RESIDENT_B_EARLIER_ARTIFACT="$RUNNER_TEMP/resident-b-earlier.zip"
+          export ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_312="$RUNNER_TEMP/setuptools-312.zip"
+          export ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_313="$RUNNER_TEMP/setuptools-313.zip"
+          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py -k "exact_four_wheel_runner_artifact or exact_earlier_four_runner_archives_refused or exact_producer_setuptools_artifact"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from zog.host_install.resident_b_runner_artifact import audit, audit_setuptools
+          print(json.dumps(audit(Path(os.environ['ZOG_RESIDENT_B_ARTIFACT']).read_bytes()), sort_keys=True))
+          for abi in ('312','313'):
+              print(json.dumps(audit_setuptools(Path(os.environ['ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_'+abi]).read_bytes()), sort_keys=True))
+          PY
+
+  canonical-recipe-admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/image-build
+          ref: 137f7103f21a8165369526310c3cb1ebed648b77
+          path: producer
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Actual all-stage materialization and independent map comparison
+        env:
+          PYTHONPATH: src
+        run: |
+          test "$(git -C producer rev-parse HEAD)" = 137f7103f21a8165369526310c3cb1ebed648b77
+          python -B producer/tools/materialize_resident_b_source_fingerprints.py --output "$RUNNER_TEMP/canonical-source.json"
+          python -B - "$RUNNER_TEMP/canonical-source.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from zog.host_install.resident_b_two_wheel_pins import CANONICAL_SOURCE_MAP
+          assert json.loads(Path(sys.argv[1]).read_bytes()) == CANONICAL_SOURCE_MAP
+          print("ALL_29_CANONICAL_FINGERPRINTS_MATCH")
+          PY
