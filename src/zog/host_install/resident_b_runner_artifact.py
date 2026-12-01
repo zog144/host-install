@@ -74,3 +74,72 @@ def audit(raw):
         h._import_inventory(files,owners)
     return {"status":"RUNNER_ONLY_NOT_NATIVE","components":obs["components"],
             "installed_member_count":len(owners),"artifact_sha256":h.digest(raw),**h.AUTHORITY}
+
+
+# Exact retained producer outputs; these are runner evidence, not native
+# receipts. Even a byte-identical later native build needs an independent
+# provenance disposition; do not silently relax this refusal.
+SETUPTOOLS_ARTIFACTS = {
+    "90079c35bdd233f31689793bf1b0b1dd746ead5a1a07c8632b21bb0a10e324f1": (
+        15492635615, "3.12", "569ef9ba61315b202de74cc043eb09788d4da13f38c4b4e2fdaa78af15b26c7f"),
+    "030e6f2e866bc7050165f59252cc9a78e5e57cef1550bcca6c5a75e29d8d81df": (
+        15492725513, "3.13", "6e695d9ad14bbf3493ea70b9d99fe3b363b2bb57909812b0772fad217f3af5e0"),
+}
+SETUPTOOLS_RECORD_SHA = "14782ff34e329bcd342e8ca48fdf7a816291b0666297a5909968e82f5b13740d"
+SETUPTOOLS_SOURCE_SHA = "7d872682c5d01cfde07da7bccc7b65469d3dca203318515ada1de5eda35efbf9"
+
+def audit_setuptools(raw):
+    """Run v4 shared byte predicate on actual producer wheel/RECORD/startup.
+
+    Reconstructed ownership/modes are expectations, not observations of
+    a native installed target. No signed installation claim is emitted.
+    """
+    from . import resident_b_setuptools_hook as setup
+    h.need(type(raw) is bytes and 0<len(raw)<=32*1024*1024
+           and h.digest(raw) in SETUPTOOLS_ARTIFACTS, "unknown setuptools runner artifact")
+    aid,abi,wheel_sha=SETUPTOOLS_ARTIFACTS[h.digest(raw)]
+    filename="setuptools-82.0.1-py3-none-any.whl"
+    with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+        h.need(len(bundle.infolist())==3 and set(bundle.namelist())==
+               {filename,"installed.RECORD","observation.json"},"unexpected setuptools artifact members")
+        archive=bundle.read(filename)
+        record=bundle.read("installed.RECORD")
+        obs=json.loads(bundle.read("observation.json"))
+        h.exact(obs,("status","source_sha256","archive_sha256","record_sha256","record_members",
+                     "vendored_members","bytecode_count","startup","native_generation_accepted",
+                     "installation_accepted"),"setuptools runner observation")
+        h.need(obs["status"]=="RUNNER_ONLY_NOT_NATIVE"
+               and obs["source_sha256"]==SETUPTOOLS_SOURCE_SHA
+               and obs["archive_sha256"]==h.digest(archive)==wheel_sha
+               and obs["record_sha256"]==h.digest(record)==SETUPTOOLS_RECORD_SHA
+               and type(obs["record_members"]) is int and obs["record_members"]==439
+               and type(obs["vendored_members"]) is int and obs["vendored_members"]==180
+               and type(obs["bytecode_count"]) is int and obs["bytecode_count"]==0
+               and obs["native_generation_accepted"] is False
+               and obs["installation_accepted"] is False,"foreign or elevated setuptools observation")
+        files={}
+        owners={}
+        with zipfile.ZipFile(io.BytesIO(archive)) as wheel:
+            h.need(sum(n.startswith("setuptools/_vendor/") for n in wheel.namelist())==180,
+                   "vendored member inventory differs")
+            for name in wheel.namelist():
+                path=h.PREFIX+name
+                h.need(path not in files,"duplicate runner setuptools member")
+                data=record if name==setup.RECORD else wheel.read(name)
+                files[path]={"sha256":h.digest(data),"size":len(data),"mode":0o644,"uid":0,"gid":0}
+                owners[path]=setup.STAGE
+        claim={k:obs[k] for k in ("archive_sha256","record_sha256","record_members")}
+        claim["stage_receipt_sha256"]="0"*64
+        verified=setup.verify_setuptools(archive,record,claim,files,owners,obs["startup"])
+        h.need(verified==set(files) and len(verified)==439,"setuptools installed ownership differs")
+        h._import_inventory(files,{},verified)
+        try:
+            setup.reject_runner_archive(archive)
+        except h.HandoffDenied:
+            pass
+        else:
+            h.reject("known setuptools runner bytes accepted by generation reader")
+    return {"status":"RUNNER_ONLY_NOT_NATIVE","artifact_id":aid,"runner_python":abi,
+            "producer":h.PRODUCER,"archive_sha256":wheel_sha,"record_sha256":SETUPTOOLS_RECORD_SHA,
+            "installed_member_count":439,"vendored_member_count":180,"bytecode_count":0,
+            "artifact_sha256":h.digest(raw),**h.AUTHORITY}
