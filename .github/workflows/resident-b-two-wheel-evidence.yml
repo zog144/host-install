@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: 3312bbbdd30f8302ee67d1a7065360b4dc05d253
+          ref: a31bcd0038357354fd9e593b48d20af3a61ff617
           path: producer
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -84,7 +84,7 @@ jobs:
           REQUIRE_RESIDENT_AGGREGATE_SOURCES: '1'
         run: |
           export ZOG_RESIDENT_B_SETUPTOOLS="$RUNNER_TEMP/setuptools-source"
-          test "$(git -C producer rev-parse HEAD)" = 3312bbbdd30f8302ee67d1a7065360b4dc05d253
+          test "$(git -C producer rev-parse HEAD)" = a31bcd0038357354fd9e593b48d20af3a61ff617
           test "$(git -C producer/companions/resident-b-selected-box rev-parse HEAD)" = b5903779e72ea852a125a268dcd35189339dc4ae
           test "$(git -C producer/companions/resident-b-selected-root rev-parse HEAD)" = 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
           python -m pytest -q tests/test_resident_b_two_wheel_evidence.py tests/test_resident_b_evidence_handoff.py
@@ -110,10 +110,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api repos/zog144/image-build/actions/artifacts/15412063174/zip > "$RUNNER_TEMP/resident-b-runner.zip"
-          echo "5065b00c797fee9fa110ef6cbd9f01681151da4c1c69b791def91539e50ba4b7  $RUNNER_TEMP/resident-b-runner.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15491939314/zip > "$RUNNER_TEMP/resident-b-runner.zip"
+          echo "c154d6f4573d3d07d57a68518637c304fdfacddf50bbd0b9c6d6ce9da97d5f97  $RUNNER_TEMP/resident-b-runner.zip" | sha256sum -c -
           gh api repos/zog144/image-build/actions/artifacts/15412682978/zip > "$RUNNER_TEMP/resident-b-earlier.zip"
           echo "1bc233e2c31ac6439c3b039977cceb746fef319dd3848bde2b05ca0e7e7aaebd  $RUNNER_TEMP/resident-b-earlier.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15492635615/zip > "$RUNNER_TEMP/setuptools-312.zip"
+          echo "90079c35bdd233f31689793bf1b0b1dd746ead5a1a07c8632b21bb0a10e324f1  $RUNNER_TEMP/setuptools-312.zip" | sha256sum -c -
+          gh api repos/zog144/image-build/actions/artifacts/15492725513/zip > "$RUNNER_TEMP/setuptools-313.zip"
+          echo "030e6f2e866bc7050165f59252cc9a78e5e57cef1550bcca6c5a75e29d8d81df  $RUNNER_TEMP/setuptools-313.zip" | sha256sum -c -
       - name: Shared wheel predicate on four genuine archives and raw RECORDs
         env:
           PYTHONPATH: src
@@ -121,10 +125,14 @@ jobs:
         run: |
           export ZOG_RESIDENT_B_ARTIFACT="$RUNNER_TEMP/resident-b-runner.zip"
           export ZOG_RESIDENT_B_EARLIER_ARTIFACT="$RUNNER_TEMP/resident-b-earlier.zip"
-          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py -k "exact_four_wheel_runner_artifact or exact_earlier_four_runner_archives_refused"
+          export ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_312="$RUNNER_TEMP/setuptools-312.zip"
+          export ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_313="$RUNNER_TEMP/setuptools-313.zip"
+          python -m pytest -q tests/test_resident_b_two_wheel_evidence.py -k "exact_four_wheel_runner_artifact or exact_earlier_four_runner_archives_refused or exact_producer_setuptools_artifact"
           python - <<'PY'
           import json, os
           from pathlib import Path
-          from zog.host_install.resident_b_runner_artifact import audit
+          from zog.host_install.resident_b_runner_artifact import audit, audit_setuptools
           print(json.dumps(audit(Path(os.environ['ZOG_RESIDENT_B_ARTIFACT']).read_bytes()), sort_keys=True))
+          for abi in ('312','313'):
+              print(json.dumps(audit_setuptools(Path(os.environ['ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_'+abi]).read_bytes()), sort_keys=True))
           PY
