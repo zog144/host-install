@@ -7,6 +7,8 @@ simulates local owner/managed admission and a vault. It does not approve them.
 No caller-supplied identity, URL, database, token, project or approval is accepted.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
 import base64
 import hashlib
 import io
@@ -408,16 +410,123 @@ def snapshot(root):
 def child_env():
     return {"PATH":"/usr/bin:/bin","HOME":"/nonexistent","LANG":"C.UTF-8"}
 
-def run_case(case):
+
+PERSISTENT_PARENT = Path("/var/lib/zog-credential-v1-test-fixtures")
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+def retained_inventory(root, *, sync=False):
+    """Private checkpoint of actual retained fixture bytes and inodes."""
+    result={}
+    for path in sorted(root.rglob("*")):
+        rel=path.relative_to(root).as_posix()
+        if rel in ("network.json","checkpoint.json","resume-intent.json","completed.json"):
+            continue
+        if rel.startswith("child-") and rel.endswith(".log"):
+            # Logs are separately checked for synthetic secret leakage.
+            raw=path.read_bytes()
+            need(TOKEN not in raw and base64.b64encode(TOKEN) not in raw,"secret in child log")
+        st=path.lstat()
+        need(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode),"foreign retained fixture object")
+        row={"dev":st.st_dev,"ino":st.st_ino,"uid":st.st_uid,"gid":st.st_gid,"mode":stat.S_IMODE(st.st_mode)}
+        if stat.S_ISREG(st.st_mode):
+            need(st.st_nlink==1,"aliased retained fixture file")
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:
+                opened=os.fstat(fd)
+                need((opened.st_dev,opened.st_ino)==(st.st_dev,st.st_ino),"changed retained file")
+                with os.fdopen(os.dup(fd),"rb") as stream:row["sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
+                if sync:os.fsync(fd)
+            finally:os.close(fd)
+        result[rel]=row
+    if sync:
+        for path in sorted((p for p in root.rglob("*") if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
+            fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        sync_dir(root)
+    return result
+
+def sync_dir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+@contextmanager
+def persistent_root(fixture_id, resume):
+    need(uuid.UUID(fixture_id).hex==fixture_id,"fixture ID must be a canonical UUID hex")
+    secure_parent(PERSISTENT_PARENT.parent)
+    if not PERSISTENT_PARENT.exists():
+        need(not resume,"missing retained fixture parent")
+        PERSISTENT_PARENT.mkdir(mode=0o700)
+        # The ingress must traverse to its own private test role only.
+        PERSISTENT_PARENT.chmod(0o711);sync_dir(PERSISTENT_PARENT.parent)
+    secure_parent(PERSISTENT_PARENT)
+    root=PERSISTENT_PARENT/(PREFIX+fixture_id)
+    lock=PERSISTENT_PARENT/(fixture_id+".lock")
+    fd=os.open(lock,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|
+               (0 if resume else os.O_CREAT|os.O_EXCL),0o600)
+    try:
+        st=os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1
+             and stat.S_IMODE(st.st_mode)==0o600,"foreign fixture lock")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if not resume:
+            root.mkdir(mode=0o711);root.chmod(0o711);sync_dir(PERSISTENT_PARENT)
+        secure_parent(root)
+        yield root
+    finally:os.close(fd)
+
+def checkpoint(root, case, op, before, first_nonce):
+    # Broker and ingress have stopped; socket and ready marker removed.
+    value={"schema":"zog-credential-v1-persistent-fixture-v1","case":case,
+           "boot_id":boot_id(),"operation_sha256":hashlib.sha256(canonical(op)).hexdigest(),
+           "original_request_id":op["request"]["request_id"],"first_nonce":first_nonce,
+           "original_station_status":before["state"]["requests"][0]["status"],
+           "inventory":retained_inventory(root,sync=True)}
+    save(root/"checkpoint.json",value)
+    sync_dir(root)
+    return {"status":"CHECKPOINTED_DISPOSABLE_ONLY","case":case,
+            "fixture_id":root.name.removeprefix(PREFIX),"boot_id":value["boot_id"],
+            "request_id":value["original_request_id"],
+            "checkpoint_sha256":hashlib.sha256((root/"checkpoint.json").read_bytes()).hexdigest(),
+            "production_activation_authorized":False}
+
+def reopen_checkpoint(root, case, expected_sha, require_reboot):
+    need(not (root/"resume-intent.json").exists() and not (root/"completed.json").exists(),
+         "already resumed or uncertain resumed operation; HOLD")
+    raw=(root/"checkpoint.json").read_bytes()
+    need(hashlib.sha256(raw).hexdigest()==expected_sha,"checkpoint digest differs")
+    value=json.loads(raw)
+    need(value["schema"]=="zog-credential-v1-persistent-fixture-v1" and value["case"]==case,
+         "foreign checkpoint")
+    need(not require_reboot or boot_id()!=value["boot_id"],"actual reboot required")
+    need(retained_inventory(root)==value["inventory"],"retained fixture identity or bytes differ")
+    need((root/"launcher.py").read_bytes()==Path(__file__).read_bytes(),"selected launcher changed")
+    save(root/"resume-intent.json",{"checkpoint_sha256":expected_sha,"boot_id":boot_id()})
+    sync_dir(root)
+    return value
+
+def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
     check_installed()
-    with tempfile.TemporaryDirectory(prefix=PREFIX,dir="/run") as name:
+    selected=(persistent_root(fixture_id,bool(resume_sha)) if fixture_id else
+              tempfile.TemporaryDirectory(prefix=PREFIX,dir="/run"))
+    with selected as name:
         root=Path(name);root.chmod(0o711)
-        save(root/"network.json",{"net":os.readlink("/proc/self/ns/net")},0o444)
-        script=root/"launcher.py";save(script,Path(__file__).read_bytes(),0o444)
-        # Keep one selected listening endpoint through ingress restart.
+        script=root/"launcher.py"
+        retained=None
+        if resume_sha:
+            retained=reopen_checkpoint(root,case,resume_sha,require_reboot)
+            replace(root/"network.json",{"net":os.readlink("/proc/self/ns/net")})
+        else:
+            save(root/"network.json",{"net":os.readlink("/proc/self/ns/net")},0o444)
+            save(script,Path(__file__).read_bytes(),0o444)
         listener=socket.socket()
-        listener.bind(("127.0.0.1",0));listener.listen(8)
-        original=prepare(root,listener.getsockname()[1],case)
+        original=load(root/"receiver/original.json") if retained else None
+        port=int(original["issuer"].rsplit(":",1)[1]) if retained else 0
+        listener.bind(("127.0.0.1",port));listener.listen(8)
+        if original is None:original=prepare(root,listener.getsockname()[1],case)
         children=[]
         def command(role,*args):
             return [sys.executable,"-I","-B",str(script),"--child",role,str(root),*args]
@@ -468,48 +577,60 @@ def run_case(case):
             need(len(paths)==1,"missing exact receiver operation")
             return load(paths[0])
         try:
-            b=start_broker();i=start_ingress()
-            # A valid signed delivery request from the wrong Unix UID
-            # must never reach the real authority handler or reserve a row.
-            from zog.host_identify import credential_delivery as cd
-            from zog.root_control import issuer_https_receiver as r
-            from zog.station_access import credential_v1_https_ingress as app
-            probe=r._new_request(original,cd.new_ledger(original))
-            signed=cd.prepare_request(original["issuer"]+PATH,probe,original,
-                                      key(root/"receiver/host-key.pem"))
-            frame=app._frame(PATH,signed.body,
-                             {h:signed.headers[h] for h in app.HEADERS})
-            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as other:
-                other.settimeout(5)
-                other.connect(str(root/"socket/broker.sock"))
-                try:
-                    other.sendall(frame)
-                    other.shutdown(socket.SHUT_WR)
-                    need(other.recv(1)==b"","root peer incorrectly admitted")
-                except (BrokenPipeError,ConnectionResetError):
-                    pass  # broker may close before reading the forbidden frame
-            need(count(root/"station/post-count")==count(root/"station/vault-count")==0,
-                 "wrong UID reached authority handler")
-            first=call("receiver","receive")
-            need(first["status"]=="hold","fault did not interrupt receiver")
-            if case.startswith("cancel"):
-                need(operation()["phase"]=="pending","lost delivery not uncertain")
-                terminal=call("receiver","cancel")
-                need(terminal["status"]=="hold","cancellation fault not exercised")
-            else:terminal=first
-            op=operation()
-            expect="cancelled" if case.startswith("cancel") else "installed"
-            need(op["phase"]==expect and not op["acknowledged"],"wrong retained terminal")
-            before=call("snapshot")
-            first_nonce=load(root/"station/nonce-2")["nonce"]
-            need((first_nonce in before["nonces"])==case.endswith("after-commit"),
-                 "nonce durability does not match injected fault")
-            want="cancelled-after-delivery" if expect=="cancelled" else "installed"
-            need(before["state"]["requests"][0]["status"]==(want if case.endswith("after-commit") else "delivered"),
-                 "station commit boundary differs")
-            # Restart all roles without deleting DB, WAL, operation or ledger.
-            stop(i);stop(b)
-            (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+            if not retained:
+                b=start_broker();i=start_ingress()
+                # A valid signed delivery request from the wrong Unix UID
+                # must never reach the real authority handler or reserve a row.
+                from zog.host_identify import credential_delivery as cd
+                from zog.root_control import issuer_https_receiver as r
+                from zog.station_access import credential_v1_https_ingress as app
+                probe=r._new_request(original,cd.new_ledger(original))
+                signed=cd.prepare_request(original["issuer"]+PATH,probe,original,
+                                          key(root/"receiver/host-key.pem"))
+                frame=app._frame(PATH,signed.body,
+                                 {h:signed.headers[h] for h in app.HEADERS})
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as other:
+                    other.settimeout(5)
+                    other.connect(str(root/"socket/broker.sock"))
+                    try:
+                        other.sendall(frame)
+                        other.shutdown(socket.SHUT_WR)
+                        need(other.recv(1)==b"","root peer incorrectly admitted")
+                    except (BrokenPipeError,ConnectionResetError):
+                        pass  # broker may close before reading the forbidden frame
+                need(count(root/"station/post-count")==count(root/"station/vault-count")==0,
+                     "wrong UID reached authority handler")
+                first=call("receiver","receive")
+                need(first["status"]=="hold","fault did not interrupt receiver")
+                if case.startswith("cancel"):
+                    need(operation()["phase"]=="pending","lost delivery not uncertain")
+                    terminal=call("receiver","cancel")
+                    need(terminal["status"]=="hold","cancellation fault not exercised")
+                else:terminal=first
+                op=operation()
+                expect="cancelled" if case.startswith("cancel") else "installed"
+                need(op["phase"]==expect and not op["acknowledged"],"wrong retained terminal")
+                before=call("snapshot")
+                first_nonce=load(root/"station/nonce-2")["nonce"]
+                need((first_nonce in before["nonces"])==case.endswith("after-commit"),
+                     "nonce durability does not match injected fault")
+                want="cancelled-after-delivery" if expect=="cancelled" else "installed"
+                need(before["state"]["requests"][0]["status"]==(want if case.endswith("after-commit") else "delivered"),
+                     "station commit boundary differs")
+                # Restart all roles without deleting DB, WAL, operation or ledger.
+                stop(i);stop(b)
+                (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+                if fixture_id:
+                    return checkpoint(root,case,op,before,first_nonce)
+            else:
+                op=operation()
+                expect="cancelled" if case.startswith("cancel") else "installed"
+                want="cancelled-after-delivery" if expect=="cancelled" else "installed"
+                need(op["phase"]==expect and not op["acknowledged"] and
+                     hashlib.sha256(canonical(op)).hexdigest()==retained["operation_sha256"] and
+                     op["request"]["request_id"]==retained["original_request_id"],
+                     "retained terminal differs")
+                first_nonce=retained["first_nonce"]
             replace(root/"station/fault.json",{"terminal":"receipt","before":False})
             replace(root/"ingress/fault.json",{"drop_delivery":False,"drop_terminal":False})
             b2=start_broker();i2=start_ingress()
@@ -538,16 +659,25 @@ def run_case(case):
                 if path.is_file():
                     raw=path.read_bytes()
                     need(TOKEN not in raw and base64.b64encode(TOKEN) not in raw,"secret in receiver records")
-            return {"case":case,"status":"PASS_DISPOSABLE_SYNTHETIC_ONLY",
+            result={"case":case,"status":"PASS_DISPOSABLE_SYNTHETIC_ONLY",
                     "host_id":original["host_id"],"installation_id":original["installation_id"],
                     "state_volume_id":original["state_volume_id"],"request_id":op["request"]["request_id"],
                     "terminal_id":op["ack_payload"].get("receipt_id",op["ack_payload"].get("cancel_id")),
-                    "sender_pids":[i.pid,i2.pid],"broker_pids":[b.pid,b2.pid],
-                    "receiver_pids":[terminal["pid"],recovery["pid"]],
+                    "sender_pids":[i2.pid] if retained else [i.pid,i2.pid],
+                    "broker_pids":[b2.pid] if retained else [b.pid,b2.pid],
+                    "receiver_pids":[recovery["pid"]] if retained else [terminal["pid"],recovery["pid"]],
                     "vault_reads":1,"delivery_emissions":1,"installs":installs,
                     "posts":posts,"station_status":want,"nonce_after_commit":case.endswith("after-commit"),
                     "fresh_recovery_nonce":True,"real_tls":True,"real_unix_peer":True,"valid_wrong_peer_rejected":True,
-                    "reboot":"NOT_RUN","native_admission":"SIMULATED","production_activation_authorized":False}
+                    "reboot":("OBSERVED" if retained and boot_id()!=retained["boot_id"] else "NOT_RUN"),
+                    "native_admission":"SIMULATED","production_activation_authorized":False}
+            if retained:
+                stop(i2);stop(b2)
+                (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+                result["checkpoint_sha256"]=resume_sha
+                retained_inventory(root,sync=True)
+                save(root/"completed.json",result);sync_dir(root)
+            return result
         finally:
             for p in reversed(children):stop(p)
             # Never forward raw child logs or exception values. Only the
@@ -561,13 +691,16 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable",action="store_true")
     parser.add_argument("--case",choices=CASES)
+    parser.add_argument("--fixture-id")
+    parser.add_argument("--resume-checkpoint-sha256")
+    parser.add_argument("--require-reboot",action="store_true")
     parser.add_argument("--child",nargs="+",help=argparse.SUPPRESS)
     args=parser.parse_args()
     check_network()
     if args.child:
         role,name,*extra=args.child
         root=Path(name)
-        need(root.parent==Path("/run") and root.name.startswith(PREFIX) and
+        need(root.parent in (Path("/run"),PERSISTENT_PARENT) and root.name.startswith(PREFIX) and
              Path(__file__).resolve()==root/"launcher.py","not selected fresh fixture")
         secure_parent(root)
         need(load(root/"network.json")=={"net":os.readlink("/proc/self/ns/net")},"foreign child network namespace")
@@ -581,7 +714,9 @@ def main():
     os.umask(0o077)
     # Never inherit host configuration, credentials, proxies or Django settings.
     os.environ.clear();os.environ.update(child_env())
-    print(json.dumps(run_case(args.case),sort_keys=True))
+    need(not args.resume_checkpoint_sha256 or args.fixture_id,"resume requires retained fixture ID")
+    need(not args.require_reboot or args.resume_checkpoint_sha256,"reboot gate requires resume")
+    print(json.dumps(run_case(args.case,args.fixture_id,args.resume_checkpoint_sha256,args.require_reboot),sort_keys=True))
 
 if __name__=="__main__":
     try:
