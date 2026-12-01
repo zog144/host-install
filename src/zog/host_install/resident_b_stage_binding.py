@@ -158,7 +158,13 @@ def reconcile(pins,bridge,manifest_raw,graph,receipt_bytes,files,ownership):
          "wrong canonical generation targets")
     runtime=closure(graph,targets,runtime_only=True)
     exact(manifest["packages"],runtime,"canonical runtime membership")
+    from .resident_b_two_wheel_pins import RECIPE_FINGERPRINTS, CANONICAL_SOURCE_MAP
     exact(manifest["inputs"]["recipes"],graph,"canonical recipe fingerprints")
+    need(manifest["inputs"]["recipes"]==RECIPE_FINGERPRINTS,
+         "unselected canonical recipe fingerprint")
+    need(runtime=={n for n,row in CANONICAL_SOURCE_MAP["stages"].items()
+                   if row["membership"]=="installed-runtime"},
+         "unselected canonical runtime membership")
     root=rows(manifest["outputs"])
     # All regular usr files must be observed, not just the selected modules.
     # This ties the signed installed byte map to the complete canonical import
