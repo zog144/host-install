@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: a31bcd0038357354fd9e593b48d20af3a61ff617
+          ref: 137f7103f21a8165369526310c3cb1ebed648b77
           path: producer
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -84,7 +84,9 @@ jobs:
           REQUIRE_RESIDENT_AGGREGATE_SOURCES: '1'
         run: |
           export ZOG_RESIDENT_B_SETUPTOOLS="$RUNNER_TEMP/setuptools-source"
-          test "$(git -C producer rev-parse HEAD)" = a31bcd0038357354fd9e593b48d20af3a61ff617
+          export ZOG_RESIDENT_B_CANONICAL_MAP="$RUNNER_TEMP/canonical-source.json"
+          python -B producer/tools/materialize_resident_b_source_fingerprints.py --output "$ZOG_RESIDENT_B_CANONICAL_MAP"
+          test "$(git -C producer rev-parse HEAD)" = 137f7103f21a8165369526310c3cb1ebed648b77
           test "$(git -C producer/companions/resident-b-selected-box rev-parse HEAD)" = b5903779e72ea852a125a268dcd35189339dc4ae
           test "$(git -C producer/companions/resident-b-selected-root rev-parse HEAD)" = 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
           python -m pytest -q tests/test_resident_b_two_wheel_evidence.py tests/test_resident_b_evidence_handoff.py
@@ -138,36 +140,36 @@ jobs:
           PY
 
   canonical-recipe-admission:
-    # Separate from synthetic reader regression. Do not bypass producer
-    # metadata validation or turn a failed materialization into a PASS.
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
           repository: zog144/image-build
-          ref: a31bcd0038357354fd9e593b48d20af3a61ff617
+          ref: 137f7103f21a8165369526310c3cb1ebed648b77
           path: producer
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          python-version: '3.12'
-      - name: Actual selected stage materialization and canonical metadata fingerprint
+          python-version: ${{ matrix.python }}
+      - name: Actual all-stage materialization and independent map comparison
         env:
-          PYTHONPATH: producer/src
+          PYTHONPATH: src
         run: |
-          test "$(git -C producer rev-parse HEAD)" = a31bcd0038357354fd9e593b48d20af3a61ff617
-          python -B - <<'PY'
-          import os
+          test "$(git -C producer rev-parse HEAD)" = 137f7103f21a8165369526310c3cb1ebed648b77
+          python -B producer/tools/materialize_resident_b_source_fingerprints.py --output "$RUNNER_TEMP/canonical-source.json"
+          python -B - "$RUNNER_TEMP/canonical-source.json" <<'PY'
+          import json, sys
           from pathlib import Path
-          from zog.image_build.recipe_snapshots import _materialize_one
-          from zog.image_build.metadata import load_package
-          catalogue=Path("producer/project/package").resolve()
-          destination=Path(os.environ["RUNNER_TEMP"])/"materialized"
-          destination.mkdir()
-          entry={"id":"resident312-setuptools-final","project":"resident312-setuptools",
-                 "recipe":"resident312-setuptools/stages/final"}
-          _materialize_one(catalogue,destination,entry)
-          package=load_package(destination/entry["id"])
-          print("CANONICAL_SELECTED_STAGE_FINGERPRINT",package.fingerprint)
+          from zog.host_install.resident_b_two_wheel_pins import CANONICAL_SOURCE_MAP
+          assert json.loads(Path(sys.argv[1]).read_bytes()) == CANONICAL_SOURCE_MAP
+          print("ALL_29_CANONICAL_FINGERPRINTS_MATCH")
           PY
