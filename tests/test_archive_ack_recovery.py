@@ -16,8 +16,7 @@ from zog.host_install import archive_provider_receiver as owner
 from test_archive_provider_receiver_owner import fixtures
 
 
-@pytest.fixture
-def target(tmp_path):
+def make_target(tmp_path):
     path,r,args,auth,authority,req=fixtures(tmp_path)
     r.claim(**args)
     scope=ac.provider_scope(args["scope"])
@@ -53,12 +52,12 @@ def target(tmp_path):
              marker=identity(path/"archive-provider-lock-identity.json"),
              original_evidence_sha256=j.digest(evidence),attester_sha256=hashlib.sha256(public).hexdigest())
     gates={"custody":True,"live":True,"unused":True}
-    def custody():j.need(gates["custody"],"fixture custody refused")
+    def check_custody():j.need(gates["custody"],"fixture custody refused")
     def live(*_):j.need(gates["live"],"fixture live selection refused")
     def unused():j.need(gates["unused"],"fixture signer already used")
-    def journal():
+    def journal(custody=None):
         return j.ObservationJournal(owner.OfflineArchiveReceiver(path,enabled=True),pin,
-             attester_public_key=public,verify_custody=custody,verify_live=live)
+             attester_public_key=public,verify_custody=check_custody,verify_live=live,custody=custody)
     opts=dict(policy=policy,expected_kind="installed",authority=dargs)
     def sign(challenge,number,**changes):
         gates["unused"]=False
@@ -78,6 +77,10 @@ def target(tmp_path):
     return SimpleNamespace(path=path,r=r,opts=opts,journal=journal,sign=sign,unchanged=unchanged,
         gates=gates,unused=unused,auth=auth,authority=authority,ledger=ledger,req=req,delivery=delivery)
 
+
+@pytest.fixture
+def target(tmp_path):
+    return make_target(tmp_path)
 
 def initialize(t):
     return t.journal().initialize_fresh(verify_unused_signer=t.unused)
@@ -227,3 +230,89 @@ def test_no_silent_reset_or_foreign_custody(target,case):
         with pytest.raises(owner.ReceiverHold,match="already used"):initialize(t)
     if case not in ("lock","marker"):
         t.unchanged()
+
+
+@pytest.fixture
+def guarded_target():
+    from pathlib import Path
+    import tempfile
+    from zog.host_install import archive_state_lock_custody as c
+    if os.geteuid()!=0:
+        pytest.skip("root-owned disposable STATE ancestry fixture")
+    with tempfile.TemporaryDirectory(dir="/root",prefix="zog-ack-custody-") as base:
+        state=Path(base)/"state";state.mkdir(mode=0o755)
+        t=make_target(state)
+        app=state/"app";app.mkdir(mode=0o700);os.chown(app,993,993)
+        lock=app/"original.lock";lock.write_bytes(b"");lock.chmod(0o600);os.chown(lock,993,993)
+        paths={str(p) for leaf in (t.path,lock) for p in (leaf,*leaf.parents)}
+        pin=dict(schema=1,state=str(state),backend="root-directory",owner=str(t.path),
+                 app_lock=str(lock),app_uid=993,app_gid=993,
+                 identities={p:c.identity(os.lstat(p)) for p in paths})
+        gates={"backing":True}
+        def backing():j.need(gates["backing"],"fixture backing denied")
+        custody=c.StateLockCustody(pin,j.digest(pin),verify_backing=backing)
+        yield t,custody,lock,pin,gates
+
+
+def test_combined_observe_holds_original_app_lock_and_retires_pending(guarded_target):
+    import fcntl
+    t,c,lock,_,_=guarded_target
+    jnl=t.journal(c)
+    jnl.initialize_fresh(verify_unused_signer=t.unused)
+    def attest(challenge):
+        fd=os.open(lock,os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        finally:os.close(fd)
+        return t.sign(challenge,2)
+    with pytest.raises(owner.ReceiverHold,match="combined observe"):
+        jnl.begin(**t.opts)
+    assert jnl.observe(**t.opts,attest=attest)["last_accepted"]==2
+    t.unchanged()
+    def lost(challenge):raise OSError("simulated signer loss")
+    with pytest.raises(OSError):jnl.observe(**t.opts,attest=lost)
+    assert jnl.inspect()["pending_nonce"]
+    jnl.retire_pending()
+    assert jnl.observe(**t.opts,attest=lambda ch:t.sign(ch,4))["last_accepted"]==4
+
+
+@pytest.mark.parametrize("damage",["app-lock","ancestor","symlink","hardlink","backing","busy"])
+def test_state_custody_denies_substitution_before_signature(guarded_target,damage):
+    import fcntl
+    t,c,lock,_,gates=guarded_target
+    jnl=t.journal(c)
+    jnl.initialize_fresh(verify_unused_signer=t.unused)
+    hold=None
+    if damage=="app-lock":
+        lock.rename(lock.with_name("retained"));lock.write_bytes(b"");lock.chmod(0o600);os.chown(lock,993,993)
+    elif damage=="ancestor":
+        app=lock.parent;app.rename(app.with_name("retained"));app.mkdir(mode=0o700);os.chown(app,993,993)
+        lock.write_bytes(b"");lock.chmod(0o600);os.chown(lock,993,993)
+    elif damage=="symlink":
+        lock.rename(lock.with_name("retained"));lock.symlink_to(lock.with_name("retained"))
+    elif damage=="hardlink":os.link(lock,lock.with_name("alias"))
+    elif damage=="backing":gates["backing"]=False
+    elif damage=="busy":
+        hold=os.open(lock,os.O_RDONLY);fcntl.flock(hold,fcntl.LOCK_EX)
+    try:
+        with pytest.raises((owner.ReceiverHold,OSError)):
+            jnl.observe(**t.opts,attest=lambda ch:pytest.fail("signer invoked despite custody hold"))
+        assert json.loads((t.path/j.NAME).read_bytes())["events"]==[]
+        t.unchanged()
+    finally:
+        if hold is not None:os.close(hold)
+
+
+def test_custody_rechecked_after_witness_before_ack(guarded_target):
+    t,c,lock,_,_=guarded_target
+    jnl=t.journal(c);jnl.initialize_fresh(verify_unused_signer=t.unused)
+    def attest(ch):
+        ack=t.sign(ch,1)
+        lock.rename(lock.with_name("retained"));lock.write_bytes(b"")
+        lock.chmod(0o600);os.chown(lock,993,993)
+        return ack
+    with pytest.raises(owner.ReceiverHold):
+        jnl.observe(**t.opts,attest=attest)
+    journal=json.loads((t.path/j.NAME).read_bytes())
+    assert journal["last_accepted"]==0 and journal["events"][0]["status"]=="pending"
+    t.unchanged()
