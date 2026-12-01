@@ -198,7 +198,10 @@ def candidate(tmp_path):
                 raw=files[path]
                 all_outputs[n].append({"path":path,"kind":"file","mode":raw["mode"],"sha256":raw["sha256"]})
             else:all_outputs[n].append({"path":path,"kind":"file","mode":0o644,"sha256":h.digest(n.encode())})
-    recipe_ids={n:h.digest(("recipe "+n).encode()) for n in graph}
+    recipe_ids={n:h.digest(("synthetic recipe "+n).encode()) for n in graph}
+    recipe_ids[setup.STAGE]=(setup_root/"recipe-fingerprint.txt").read_text()
+    assert len(recipe_ids[setup.STAGE])==64
+    assert all(c in "0123456789abcdef" for c in recipe_ids[setup.STAGE])
     receipts={}
     def original(n):
         if n in receipts:return receipts[n]
@@ -487,3 +490,31 @@ def test_import_inventory_only_allows_verified_setuptools_members(path):
     files={setup.HOOK:row,path:row}
     with pytest.raises(h.HandoffDenied):h._import_inventory(files,{}, {setup.HOOK})
     with pytest.raises(h.HandoffDenied):h._import_inventory({setup.HOOK:row},{})
+
+
+@pytest.mark.parametrize("abi",["312","313"])
+def test_exact_producer_setuptools_artifact(abi):
+    from zog.host_install import resident_b_runner_artifact as runner
+    selected=os.environ.get("ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_"+abi)
+    if not selected:
+        if os.environ.get("REQUIRE_RESIDENT_B_ARTIFACT")=="1":
+            pytest.fail("exact corrected producer setuptools artifact required")
+        pytest.skip("actual producer ZIP exercised in dedicated short-retention lane")
+    raw=Path(selected).read_bytes()
+    out=runner.audit_setuptools(raw)
+    assert out["status"]=="RUNNER_ONLY_NOT_NATIVE"
+    assert out["runner_python"]==("3.12" if abi=="312" else "3.13")
+    assert out["installed_member_count"]==439 and out["vendored_member_count"]==180
+    assert out["bytecode_count"]==0 and all(out[k] is False for k in h.AUTHORITY)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        with pytest.raises(h.HandoffDenied,match="known CI/reference setuptools"):
+            setup.reject_runner_archive(z.read("setuptools-82.0.1-py3-none-any.whl"))
+    with pytest.raises(h.HandoffDenied):
+        runner.audit_setuptools(raw+b"foreign")
+
+
+def test_previous_runner_refusals_retained():
+    assert set(h.PREVIOUS_RUNNER_WHEELS.values())<=h.REJECTED_WHEELS
+    assert set(h.EARLIER_RUNNER_WHEELS.values())<=h.REJECTED_WHEELS
+    assert len(h.REJECTED_WHEELS)==14
+    assert len(setup.REJECTED_RUNNER_ARCHIVES)==5
