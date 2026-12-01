@@ -136,3 +136,38 @@ jobs:
           for abi in ('312','313'):
               print(json.dumps(audit_setuptools(Path(os.environ['ZOG_RESIDENT_B_SETUPTOOLS_ARTIFACT_'+abi]).read_bytes()), sort_keys=True))
           PY
+
+  canonical-recipe-admission:
+    # Separate from synthetic reader regression. Do not bypass producer
+    # metadata validation or turn a failed materialization into a PASS.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/image-build
+          ref: a31bcd0038357354fd9e593b48d20af3a61ff617
+          path: producer
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Actual selected stage materialization and canonical metadata fingerprint
+        env:
+          PYTHONPATH: producer/src
+        run: |
+          test "$(git -C producer rev-parse HEAD)" = a31bcd0038357354fd9e593b48d20af3a61ff617
+          python -B - <<'PY'
+          import os
+          from pathlib import Path
+          from zog.image_build.recipe_snapshots import _materialize_one
+          from zog.image_build.metadata import load_package
+          catalogue=Path("producer/project/package").resolve()
+          destination=Path(os.environ["RUNNER_TEMP"])/"materialized"
+          destination.mkdir()
+          entry={"id":"resident312-setuptools-final","project":"resident312-setuptools",
+                 "recipe":"resident312-setuptools/stages/final"}
+          _materialize_one(catalogue,destination,entry)
+          package=load_package(destination/entry["id"])
+          print("CANONICAL_SELECTED_STAGE_FINGERPRINT",package.fingerprint)
+          PY
