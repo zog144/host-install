@@ -280,7 +280,11 @@ def wheel_members(root, wheel, inventory_rows, *, relocation=None):
                          for x in (metadata[0], record, prefix + "/WHEEL")),
                  "wheel metadata/RECORD absent or oversized")
             msg = BytesParser().parsebytes(z.read(metadata[0]))
-            need(msg.get_all("Name") == [wheel["distribution"]]
+            # Core metadata preserves the original project spelling; the
+            # reviewed graph uses PEP 503 names. Do not rewrite wheel bytes
+            # or accept multiple Name headers.
+            names = msg.get_all("Name") or []
+            need(len(names) == 1 and name_of(names[0]) == distribution
                  and msg.get_all("Version") == [wheel["version"]]
                  and msg.get("Requires-Python") == wheel["requires_python"]
                  and (msg.get_all("Requires-Dist") or []) == wheel["requires_dist"],
