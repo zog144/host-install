@@ -90,6 +90,15 @@ def original(state):
     ipc.validate_original_ack_evidence(evidence)
     need(evidence["transfer"]["delivery_id"] == state["delivery_id"],
          "original delivery differs")
+    rows=[r for r in state["canonical"]["requests"] if r["request_id"]==state["request_id"]]
+    need(len(rows)==1 and rows[0]["delivery_id"]==state["delivery_id"],
+         "original terminal row differs")
+    row=rows[0]
+    need(row["receipt_id"]==state["receipt_id"] and
+         ((state["phase"]=="installing" and row["status"]=="delivered" and state["receipt_id"] is None)
+          or (state["phase"]=="installed" and row["status"]=="installed" and state["receipt_id"] is not None)
+          or (state["phase"]=="revoked" and row["status"] in ("delivered","installed"))),
+         "inconsistent retained terminal receipt")
     return evidence
 
 
