@@ -92,17 +92,6 @@ print(json.dumps(result,sort_keys=True))
     shutil.copy2(wheel,scratch/wheel.name)
     (scratch/"startup.json").write_text(json.dumps(result,sort_keys=True))
     (scratch/"site-path.txt").write_text(str(site))
-    # This signed fixture is synthetic. Bind the selected raw stage and
-    # inherited license bytes with an explicitly domain-separated fixture
-    # digest. Actual Package.fingerprint requires successful materialization,
-    # separately tested by the canonical-recipe-admission CI lane.
-    recipe_files={p.relative_to(stage).as_posix():sha(p.read_bytes())
-                  for p in sorted(stage.rglob("*")) if p.is_file()}
-    recipe_files["inherited-license.py"]=sha((stage.parent.parent/"license.py").read_bytes())
-    fixture_digest=sha(b"ZOG_SYNTHETIC_RECIPE_FIXTURE_ONLY\0"+
-                      json.dumps(recipe_files,sort_keys=True,separators=(",",":")).encode())
-    (scratch/"synthetic-recipe-fingerprint.txt").write_text(fixture_digest)
-    print("SETUPTOOLS_SYNTHETIC_RECIPE_FIXTURE_ONLY",fixture_digest)
     print("SOURCE_BUILT_SETUPTOOLS_RUNNER_ONLY",sha(wheel.read_bytes()),len(zipfile.ZipFile(wheel).namelist()),result)
 if __name__=="__main__":
     main()
