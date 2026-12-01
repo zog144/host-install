@@ -58,3 +58,37 @@ advance and fault hooks. Actual application pending/secret/metadata
 publication recovery stays explicit HOLD unless the app owner supplies
 an authenticated safe transition. No repetition of completed #18
 transfer/reboot/revocation tests, no live start, no native permission.
+
+
+## Selected STATE and application-lock guard
+
+New internal StateLockCustody takes an independently pinned exact path and
+inode map for root, every ancestor, STATE, owner directory and original
+application lock, the independently approved digest, selected nonroot
+app UID/GID, and a required trusted backing observer. It opens all paths
+descriptor-relatively with no symlinks, requires protected DAC and the
+original single-link private app lock, checks Linux opened mount IDs and
+root-directory vs partition selection, excludes nested mounts, and
+reopens names to detect same-inode mount substitution. Never derive the
+approval pin from an untrusted current path. Actual installation/STATE
+UUID, filesystem and original physical backing proof must be supplied
+by the native observer; per-boot mount IDs are not persistent evidence.
+
+ObservationJournal can take this custody object. Combined observe()
+holds owner directory/lock then original app lock across durable challenge,
+independent attester callback and atomic accepted audit/high-water.
+Split begin/accept remain only old synthetic fixture interfaces and
+are refused when selected custody is present. Attester must not acquire
+the held locks a second time. An interrupted signer leaves a durable
+pending challenge; inspect and retire before a fresh observe. Owner
+canonical request row, delivery, phase and receipt ID must agree on
+readback; no terminal promotion is inferred from an accepted ACK.
+Retained exact original app lock and backing guards and fresh live
+process observation are required, not user booleans. The native caller
+must ensure all writers and signers respect the same lock ordering,
+and use independently authenticated, current process/authority and
+backing observers. The fixture tests real disposable root-owned
+ancestors, app-owned lock contention and inode substitution with
+synthetic backing and signer. They do not prove physical EBS/STATE,
+full runtime, signer sequence recovery, or interrupted app publication.
+No old history migration or fixture start.
