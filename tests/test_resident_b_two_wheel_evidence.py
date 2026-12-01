@@ -198,10 +198,12 @@ def candidate(tmp_path):
                 raw=files[path]
                 all_outputs[n].append({"path":path,"kind":"file","mode":raw["mode"],"sha256":raw["sha256"]})
             else:all_outputs[n].append({"path":path,"kind":"file","mode":0o644,"sha256":h.digest(n.encode())})
-    recipe_ids={n:h.digest(("synthetic recipe "+n).encode()) for n in graph}
-    recipe_ids[setup.STAGE]=(setup_root/"synthetic-recipe-fingerprint.txt").read_text()
-    assert len(recipe_ids[setup.STAGE])==64
-    assert all(c in "0123456789abcdef" for c in recipe_ids[setup.STAGE])
+    from zog.host_install.resident_b_two_wheel_pins import CANONICAL_SOURCE_MAP, RECIPE_FINGERPRINTS
+    selected_map=os.environ.get("ZOG_RESIDENT_B_CANONICAL_MAP")
+    assert selected_map, "actual materialized canonical fingerprint map required"
+    assert json.loads(Path(selected_map).read_bytes())==CANONICAL_SOURCE_MAP
+    recipe_ids=dict(RECIPE_FINGERPRINTS)
+    assert set(recipe_ids)==set(graph)
     receipts={}
     def original(n):
         if n in receipts:return receipts[n]
@@ -518,3 +520,12 @@ def test_previous_runner_refusals_retained():
     assert set(h.EARLIER_RUNNER_WHEELS.values())<=h.REJECTED_WHEELS
     assert len(h.REJECTED_WHEELS)==14
     assert len(setup.REJECTED_RUNNER_ARCHIVES)==5
+
+
+def test_canonical_source_selection_is_complete():
+    from zog.host_install.resident_b_two_wheel_pins import CANONICAL_SOURCE_MAP, RECIPE_FINGERPRINTS
+    assert CANONICAL_SOURCE_MAP["producer_revision"]==h.PRODUCER
+    assert len(RECIPE_FINGERPRINTS)==29
+    assert sum(r["membership"]=="installed-runtime" for r in CANONICAL_SOURCE_MAP["stages"].values())==26
+    assert sum(r["license_status"]=="unresolved" for r in CANONICAL_SOURCE_MAP["stages"].values())==10
+    assert not any(CANONICAL_SOURCE_MAP[k] for k in ("native_build_permitted","installation_accepted","redistribution_authorized"))
