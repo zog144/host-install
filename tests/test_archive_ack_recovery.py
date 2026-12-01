@@ -316,3 +316,14 @@ def test_custody_rechecked_after_witness_before_ack(guarded_target):
     journal=json.loads((t.path/j.NAME).read_bytes())
     assert journal["last_accepted"]==0 and journal["events"][0]["status"]=="pending"
     t.unchanged()
+
+
+@pytest.mark.parametrize("damage",["false-receipt","false-installed"])
+def test_inconsistent_owner_terminal_readback_holds(target,damage):
+    t=target;initialize(t)
+    state=json.loads(t.ledger.read_bytes())
+    state["receipt_id"]=str(uuid.uuid4())
+    if damage=="false-installed":state["phase"]="installed"
+    t.ledger.write_bytes(ipc._canonical(state))
+    with pytest.raises(owner.ReceiverHold,match="terminal receipt"):
+        t.journal().inspect()
