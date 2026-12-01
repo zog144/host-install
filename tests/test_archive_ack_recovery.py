@@ -1,0 +1,229 @@
+"""Disposable real owner ledger and signed ACK journal durability tests."""
+import base64
+import hashlib
+import json
+import os
+from types import SimpleNamespace
+import uuid
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from zog.host_identify import archive_credentials as ac, credential_delivery as cd
+from zog.host_install import archive_ack_recovery as j
+from zog.host_install import archive_provider_protected_ipc as ipc
+from zog.host_install import archive_provider_receiver as owner
+from test_archive_provider_receiver_owner import fixtures
+
+
+@pytest.fixture
+def target(tmp_path):
+    path,r,args,auth,authority,req=fixtures(tmp_path)
+    r.claim(**args)
+    scope=ac.provider_scope(args["scope"])
+    policy=dict(schema=ipc.POLICY_SCHEMA,
+                **{k:scope[k] for k in ("host_id","registry_id","scope_id","installation_id",
+                                        "state_volume_id","consumer","purpose","credential_revision")},
+                authority_revision=auth["revision"],app_uid=993,app_gid=993,app_pid=os.getpid(),
+                app_source_sha256="sha256:"+"c"*64,boot_id=str(uuid.uuid4()),
+                invocation_id=str(uuid.uuid4()))
+    delivery=dict(schema=cd.DELIVERY_SCHEMA,request_id=req["request_id"],delivery_id=str(uuid.uuid4()),
+                  authorization_id=auth["authorization_id"],authorization_revision=auth["revision"],
+                  credential_id=auth["credential_id"],credential_revision=auth["credential_revision"],
+                  consumer=ipc.CONSUMER,purpose=ipc.PURPOSE,issued_at=args["now"]-1,
+                  expires_at=args["now"]+60,secret_format="base64",secret="dGVzdC1zZWNyZXQ=")
+    transfer=dict(schema=ipc.TRANSFER_SCHEMA,action="deliver",
+                  **{k:policy[k] for k in ipc._TRANSFER_POLICY_FIELDS},
+                  request_id=req["request_id"],delivery_id=delivery["delivery_id"])
+    signed=cd.sign_delivery(delivery,authority)
+    dargs={k:args[k] for k in ("scope","expected_scope","signed_authorization",
+                              "authority_public_key","expected_issuer","now")}
+    r.verify_and_record_delivery(**dargs,request=req,signed_delivery=signed,
+                                 original_policy=policy,original_transfer=transfer)
+    r.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
+    ledger=path/"archive-provider-ledger.json"
+    original=ledger.read_bytes()
+    evidence=json.loads(original)["original_ack_evidence"][req["request_id"]]
+    attester=Ed25519PrivateKey.generate()
+    public=attester.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
+    def identity(p):
+        st=p.stat()
+        return [st.st_dev,st.st_ino]
+    pin=dict(schema=1,root=identity(path),lock=identity(path/"archive-provider.lock"),
+             marker=identity(path/"archive-provider-lock-identity.json"),
+             original_evidence_sha256=j.digest(evidence),attester_sha256=hashlib.sha256(public).hexdigest())
+    gates={"custody":True,"live":True,"unused":True}
+    def custody():j.need(gates["custody"],"fixture custody refused")
+    def live(*_):j.need(gates["live"],"fixture live selection refused")
+    def unused():j.need(gates["unused"],"fixture signer already used")
+    def journal():
+        return j.ObservationJournal(owner.OfflineArchiveReceiver(path,enabled=True),pin,
+             attester_public_key=public,verify_custody=custody,verify_live=live)
+    opts=dict(policy=policy,expected_kind="installed",authority=dargs)
+    def sign(challenge,number,**changes):
+        gates["unused"]=False
+        body=dict(schema=ipc.ACK_SCHEMA,kind=opts["expected_kind"],
+                  **{k:opts["policy"][k] for k in ("host_id","registry_id","scope_id","installation_id",
+                    "state_volume_id","boot_id","invocation_id","credential_revision","authority_revision",
+                    "app_source_sha256")},request_id=req["request_id"],delivery_id=delivery["delivery_id"],
+                  sequence=number,fresh_nonce=challenge["nonce"],
+                  witness=dict(status=opts["expected_kind"],installed_bytes_verified=opts["expected_kind"]=="installed"))
+        body.update(changes)
+        return dict(**body,signature_ed25519=base64.b64encode(
+                     attester.sign(ipc.ACK_DOMAIN+ipc._canonical(body))).decode("ascii"))
+    def unchanged():
+        assert ledger.read_bytes()==original
+        with pytest.raises(owner.ReceiverHold):
+            r.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
+    return SimpleNamespace(path=path,r=r,opts=opts,journal=journal,sign=sign,unchanged=unchanged,
+        gates=gates,unused=unused,auth=auth,authority=authority,ledger=ledger,req=req,delivery=delivery)
+
+
+def initialize(t):
+    return t.journal().initialize_fresh(verify_unused_signer=t.unused)
+
+
+def kill_at_replace(name, operation, after):
+    """Actual child exit just before or after rename, before parent fsync."""
+    real=os.replace
+    pid=os.fork()
+    if pid==0:
+        def interrupted(src,dst,*args,**kwargs):
+            if dst==name and not after:os._exit(73)
+            real(src,dst,*args,**kwargs)
+            if dst==name and after:os._exit(73)
+        os.replace=interrupted
+        try:operation()
+        except BaseException:os._exit(74)
+        os._exit(75)
+    _,status=os.waitpid(pid,0)
+    assert os.waitstatus_to_exitcode(status)==73
+
+
+@pytest.mark.parametrize("after",[False,True])
+def test_challenge_publication_recovery(target,after):
+    t=target;initialize(t)
+    kill_at_replace(j.NAME,lambda:t.journal().begin(**t.opts),after)
+    summary=t.journal().inspect()
+    old=summary["pending_nonce"]
+    assert bool(old)==after
+    if old:
+        with pytest.raises(owner.ReceiverHold,match="pending"):t.journal().begin(**t.opts)
+        t.journal().retire_pending()
+    new=t.journal().begin(**t.opts)
+    assert new["nonce"]!=old and new["minimum_sequence"]==1
+    if old:
+        with pytest.raises(ipc.ArchiveIpcHold):
+            t.journal().accept(ack=t.sign({"nonce":old},9),**t.opts)
+    result=t.journal().accept(ack=t.sign(new,10),**t.opts)
+    assert result["last_accepted"]==10 and result["accepted_count"]==1
+    assert not result["receipt_promotion_authorized"] and not result["redelivery_authorized"]
+    t.unchanged()
+
+
+@pytest.mark.parametrize("after",[False,True])
+def test_highwater_and_audit_atomic_on_restart(target,after,monkeypatch):
+    t=target;initialize(t)
+    first=t.journal().begin(**t.opts)
+    t.journal().accept(ack=t.sign(first,3),**t.opts)
+    c=t.journal().begin(**t.opts);ack=t.sign(c,5)
+    kill_at_replace(j.NAME,lambda:t.journal().accept(ack=ack,**t.opts),after)
+    synced=[];real=os.fsync
+    def track(fd):synced.append(j.inode(fd));real(fd)
+    monkeypatch.setattr(os,"fsync",track)
+    observed=t.journal().inspect()
+    assert [t.path.stat().st_dev,t.path.stat().st_ino] in synced
+    if after:
+        assert observed["last_accepted"]==5 and observed["accepted_count"]==2
+        assert observed["pending_nonce"] is None
+        with pytest.raises(owner.ReceiverHold):t.journal().accept(ack=ack,**t.opts)
+    else:
+        assert observed["last_accepted"]==3 and observed["accepted_count"]==1
+        assert observed["pending_nonce"]==c["nonce"]
+        t.journal().retire_pending()
+    fresh=t.journal().begin(**t.opts)
+    assert fresh["minimum_sequence"]==observed["last_accepted"]+1
+    with pytest.raises(ipc.ArchiveIpcHold):t.journal().accept(ack=ack,**t.opts)
+    with pytest.raises(ipc.ArchiveIpcHold):
+        t.journal().accept(ack=t.sign(fresh,observed["last_accepted"]),**t.opts)
+    assert t.journal().accept(ack=t.sign(fresh,6),**t.opts)["last_accepted"]==6
+    t.unchanged()
+
+
+@pytest.mark.parametrize("after",[False,True])
+def test_receipt_boundary_remains_inspect_only(target,after):
+    t=target;initialize(t)
+    c=t.journal().begin(**t.opts)
+    t.journal().accept(ack=t.sign(c,1),**t.opts)
+    receipt=dict(schema=cd.RECEIPT_SCHEMA,**ac.provider_binding(t.opts["authority"]["scope"]),
+                 credential_revision=t.req["credential_revision"],authorization_id=t.req["authorization_id"],
+                 authorization_revision=t.req["authorization_revision"],request_id=t.req["request_id"],
+                 delivery_id=t.delivery["delivery_id"],receipt_id=str(uuid.uuid4()),
+                 outcome="installed",installed_at=t.opts["authority"]["now"])
+    # Independent witness is synthetic here; ACK journal cannot promote.
+    def terminal():
+        t.r.record_receipt(receipt=receipt,request=t.req,delivery=t.delivery,
+                           now=t.opts["authority"]["now"],verify_installed_receipt=lambda *_:True)
+    kill_at_replace("archive-provider-ledger.json",terminal,after)
+    obs=t.journal().inspect()
+    assert obs["last_accepted"]==1 and obs["accepted_count"]==1
+    assert obs["receiver_phase"]==("installed" if after else "installing")
+    assert obs["receipt_id"]==(receipt["receipt_id"] if after else None)
+    assert not obs["receipt_promotion_authorized"] and not obs["redelivery_authorized"]
+    fresh=t.journal().begin(**t.opts)
+    assert t.journal().accept(ack=t.sign(fresh,2),**t.opts)["last_accepted"]==2
+    assert t.journal().inspect()["receipt_id"]==obs["receipt_id"]
+
+
+def test_current_authority_and_boot_change_require_new_challenge(target):
+    t=target;initialize(t)
+    old=t.journal().begin(**t.opts);ack=t.sign(old,1)
+    t.opts["policy"]["boot_id"]=str(uuid.uuid4())
+    with pytest.raises(owner.ReceiverHold,match="context changed"):
+        t.journal().accept(ack=ack,**t.opts)
+    t.journal().retire_pending()
+    new=t.journal().begin(**t.opts)
+    t.journal().accept(ack=t.sign(new,2),**t.opts)
+    third=t.journal().begin(**t.opts)
+    newer=dict(t.auth,revision=t.auth["revision"]+1)
+    t.opts["authority"]["signed_authorization"]=cd.sign_authorization(newer,t.authority)
+    t.opts["policy"]["authority_revision"]+=1
+    t.r.refresh_observation_authority(policy=t.opts["policy"],**t.opts["authority"])
+    with pytest.raises(owner.ReceiverHold,match="context changed"):
+        t.journal().accept(ack=t.sign(third,3),**t.opts)
+    t.journal().retire_pending()
+    fresh=t.journal().begin(**t.opts)
+    assert t.journal().accept(ack=t.sign(fresh,4),**t.opts)["last_accepted"]==4
+    old_history=json.loads(t.ledger.read_bytes())["original_ack_evidence"]
+    assert len(old_history)==1 and next(iter(old_history.values()))["policy"]["authority_revision"]==t.auth["revision"]
+
+
+@pytest.mark.parametrize("case",["missing","tampered-highwater","tampered-audit","hardlink","fifo",
+                                  "lock","marker","custody","live","legacy"])
+def test_no_silent_reset_or_foreign_custody(target,case):
+    t=target;p=t.path/j.NAME
+    if case=="legacy":
+        (t.path/"ack-highwater.json").write_text('{"last_accepted":6,"pending_nonce":null}')
+        with pytest.raises(owner.ReceiverHold,match="existing"):initialize(t)
+        assert not p.exists();return
+    initialize(t)
+    c=t.journal().begin(**t.opts);t.journal().accept(ack=t.sign(c,3),**t.opts)
+    if case=="missing":p.unlink()
+    elif case in ("tampered-highwater","tampered-audit"):
+        value=json.loads(p.read_bytes())
+        if case=="tampered-highwater":value["last_accepted"]=2
+        else:value["events"][0]["ack"]["sequence"]=4
+        p.write_bytes(ipc._canonical(value))
+    elif case=="hardlink":os.link(p,t.path/"alias")
+    elif case=="fifo":p.unlink();os.mkfifo(p,0o600)
+    elif case in ("lock","marker"):
+        name="archive-provider.lock" if case=="lock" else "archive-provider-lock-identity.json"
+        selected=t.path/name;selected.rename(t.path/"retained")
+        selected.write_bytes((t.path/"retained").read_bytes());selected.chmod(0o600)
+    else:t.gates[case]=False
+    with pytest.raises((owner.ReceiverHold,ipc.ArchiveIpcHold,OSError)):
+        t.journal().begin(**t.opts)
+    if case=="missing":
+        with pytest.raises(owner.ReceiverHold,match="already used"):initialize(t)
+    if case not in ("lock","marker"):
+        t.unchanged()
