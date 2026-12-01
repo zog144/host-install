@@ -148,3 +148,41 @@ native builds might match runner bytes, in which case hold for reviewed
 provenance-based handling, never silently promote CI outputs.
 Both artifact jobs depend on original seven-day retained bytes, with
 explicit repin/retirement required on expiry. No binaries committed.
+
+## 2026-12-01 — corrected producer selection (v4)
+
+The exact selected producer is now a31bcd0038357354fd9e593b48d20af3a61ff617.
+Its corrected test checks the exact outer setuptools metadata and RECORD,
+all vendored members, and the three pinned startup files. Its install
+command explicitly disables bytecode compilation. The consumer no longer
+substitutes test policy or installation options, nor expects the former
+recipe to fail. CI adapts only interpreter path, install prefix and ABI
+path; native configure remains unexecuted. The signed synthetic generation
+fixture takes the setuptools recipe fingerprint from the exact producer's
+materialized stage and metadata reader, not a synthetic recipe hash.
+Other stage receipts and the independent Build Record store are synthetic
+in this fixture; the native caller must run the selected producer bridge
+on actual protected records and recipe snapshot.
+
+The original corrected-producer runner ZIPs are selected by exact ID and
+SHA256: four-wheel artifact 15491939314, CP312 setuptools 15492635615,
+CP313 setuptools 15492725513. Each setuptools archive retains 439 RECORD
+members including 180 vendored members, no bytecode, identical original
+installed RECORD and measured startup observation. The runner-only audit
+uses the actual v4 setuptools byte predicate, without constructing a
+signed native handoff. Its reconstruction of file ownership/modes is a
+byte-verification fixture, not measurement of native installation.
+The original four-wheel predicate still requires all 227 owners and
+original runner launcher bytes. All previously denied runner wheel hashes
+remain denied. Known new runner and reference setuptools archives are
+explicitly denied by the signed reader, separately from the shared
+runner-only predicate. This digest check is conservative defense in depth,
+NOT proof of native origin for any other archive. Native inputs still
+require independently authenticated original source/build custody,
+canonical generation and stage bridge, original compiler operation,
+corrected Boot A and destination physical evidence; a matching runner
+digest needs explicit provenance reconciliation, not bypass.
+
+No change to v4 wire schema, historical v1 reader, activation flags, or
+Fonts Milestone A dependencies. Short-lived artifact tests require the
+original ZIPs until their reviewed retirement or repinning.
