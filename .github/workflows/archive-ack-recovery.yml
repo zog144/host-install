@@ -35,4 +35,8 @@ jobs:
       - name: Original owner ledger and independent signed disposable ACK
         env:
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/companion-host-identify/src
-        run: sudo --preserve-env=PYTHONPATH "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_archive_ack_recovery.py tests/test_archive_provider_receiver_owner.py
+        run: python -B -m pytest -q -rs tests/test_archive_ack_recovery.py tests/test_archive_provider_receiver_owner.py -k "not (combined_observe_holds_original_app_lock_and_retires_pending or state_custody_denies_substitution_before_signature or custody_rechecked_after_witness_before_ack)"
+      - name: Actual root-owned selected STATE and original app lock
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/companion-host-identify/src
+        run: sudo --preserve-env=PYTHONPATH "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_archive_ack_recovery.py -k "combined_observe_holds_original_app_lock_and_retires_pending or state_custody_denies_substitution_before_signature or custody_rechecked_after_witness_before_ack"
