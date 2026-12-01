@@ -411,7 +411,7 @@ def child_env():
     return {"PATH":"/usr/bin:/bin","HOME":"/nonexistent","LANG":"C.UTF-8"}
 
 
-PERSISTENT_PARENT = Path("/var/lib/zog-credential-v1-test-fixtures")
+PERSISTENT_PARENT = Path("/var/lib/zog-cv1-fixtures")
 
 def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -423,10 +423,11 @@ def retained_inventory(root, *, sync=False):
         rel=path.relative_to(root).as_posix()
         if rel in ("network.json","checkpoint.json","resume-intent.json","completed.json"):
             continue
-        if rel.startswith("child-") and rel.endswith(".log"):
+        if (rel.startswith("child-") and rel.endswith(".log")) or (rel.startswith("station/") and
+                (".sqlite" in path.name or path.name.endswith(("-wal","-shm")))):
             # Logs are separately checked for synthetic secret leakage.
             raw=path.read_bytes()
-            need(TOKEN not in raw and base64.b64encode(TOKEN) not in raw,"secret in child log")
+            need(TOKEN not in raw and base64.b64encode(TOKEN) not in raw,"secret in database or child log")
         st=path.lstat()
         need(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode),"foreign retained fixture object")
         row={"dev":st.st_dev,"ino":st.st_ino,"uid":st.st_uid,"gid":st.st_gid,"mode":stat.S_IMODE(st.st_mode)}
@@ -478,10 +479,17 @@ def persistent_root(fixture_id, resume):
         yield root
     finally:os.close(fd)
 
+def fixture_identity(root):
+    lock=PERSISTENT_PARENT/(root.name.removeprefix(PREFIX)+".lock")
+    def row(p):
+        st=p.lstat()
+        return {"dev":st.st_dev,"ino":st.st_ino,"uid":st.st_uid,"gid":st.st_gid,"mode":stat.S_IMODE(st.st_mode)}
+    return {"root":row(root),"lock":row(lock),"parent":row(root.parent)}
+
 def checkpoint(root, case, op, before, first_nonce):
     # Broker and ingress have stopped; socket and ready marker removed.
     value={"schema":"zog-credential-v1-persistent-fixture-v1","case":case,
-           "boot_id":boot_id(),"operation_sha256":hashlib.sha256(canonical(op)).hexdigest(),
+           "boot_id":boot_id(),"identity":fixture_identity(root),"operation_sha256":hashlib.sha256(canonical(op)).hexdigest(),
            "original_request_id":op["request"]["request_id"],"first_nonce":first_nonce,
            "original_station_status":before["state"]["requests"][0]["status"],
            "inventory":retained_inventory(root,sync=True)}
@@ -496,12 +504,16 @@ def checkpoint(root, case, op, before, first_nonce):
 def reopen_checkpoint(root, case, expected_sha, require_reboot):
     need(not (root/"resume-intent.json").exists() and not (root/"completed.json").exists(),
          "already resumed or uncertain resumed operation; HOLD")
-    raw=(root/"checkpoint.json").read_bytes()
+    marker=root/"checkpoint.json"
+    st=marker.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600,"unprotected checkpoint")
+    raw=marker.read_bytes()
     need(hashlib.sha256(raw).hexdigest()==expected_sha,"checkpoint digest differs")
     value=json.loads(raw)
     need(value["schema"]=="zog-credential-v1-persistent-fixture-v1" and value["case"]==case,
          "foreign checkpoint")
     need(not require_reboot or boot_id()!=value["boot_id"],"actual reboot required")
+    need(fixture_identity(root)==value["identity"],"retained root/lock identity differs")
     need(retained_inventory(root)==value["inventory"],"retained fixture identity or bytes differ")
     need((root/"launcher.py").read_bytes()==Path(__file__).read_bytes(),"selected launcher changed")
     save(root/"resume-intent.json",{"checkpoint_sha256":expected_sha,"boot_id":boot_id()})
@@ -513,7 +525,8 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
     selected=(persistent_root(fixture_id,bool(resume_sha)) if fixture_id else
               tempfile.TemporaryDirectory(prefix=PREFIX,dir="/run"))
     with selected as name:
-        root=Path(name);root.chmod(0o711)
+        root=Path(name)
+        if not resume_sha:root.chmod(0o711)
         script=root/"launcher.py"
         retained=None
         if resume_sha:
