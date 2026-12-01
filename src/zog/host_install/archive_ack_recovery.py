@@ -253,6 +253,7 @@ class ObservationJournal:
         return auth
 
     def begin(self, *, policy, expected_kind, authority):
+        need(self.state_custody is None,"selected custody requires combined observe")
         with self._locked() as locked:
             return self._begin_locked(*locked,policy=policy,expected_kind=expected_kind,authority=authority)
 
@@ -286,11 +287,13 @@ class ObservationJournal:
             return self._summary(value,state)
 
     def accept(self, *, ack, policy, expected_kind, authority):
+        need(self.state_custody is None,"selected custody requires combined observe")
         with self._locked() as locked:
             return self._accept_locked(*locked,ack=ack,policy=policy,expected_kind=expected_kind,authority=authority)
 
     def _accept_locked(self,fd,state,evidence,guard,*,ack, policy, expected_kind, authority):
         value=self._load(fd,evidence)
+        need(receiver._load(fd)==state,"owner state changed under selected locks")
         need(value["events"] and value["events"][-1]["status"]=="pending",
              "no active challenge; inspect or begin a fresh observation")
         event=value["events"][-1]
