@@ -30,6 +30,23 @@ STARTUP = {
     "shim_loaded_at_startup":True,
 }
 
+# Known diagnostic archives are barred from the signed generation reader.
+# This is an additional refusal, never proof that an unlisted digest is
+# native: independently protected generation, build and destination custody
+# remain mandatory. The byte predicate below is shared by runner-only audit.
+REJECTED_RUNNER_ARCHIVES = frozenset({
+    "a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb",
+    "968e19529d83beee036684e578d824930f9437563e9eb65a74e9b5ee4d8b2b55",
+    "8b035c2551d8278d602e80b556c06f1e6fa963c5e6c736ab5ad69fc60eb65c00",
+    "569ef9ba61315b202de74cc043eb09788d4da13f38c4b4e2fdaa78af15b26c7f",
+    "6e695d9ad14bbf3493ea70b9d99fe3b363b2bb57909812b0772fad217f3af5e0",
+})
+
+def reject_runner_archive(raw):
+    h.need(type(raw) is bytes and 0<len(raw)<=32*1024*1024
+           and h.digest(raw) not in REJECTED_RUNNER_ARCHIVES,
+           "known CI/reference setuptools archive is not native evidence")
+
 def verify_setuptools(raw, record, claim, files, stage_owners, startup):
     """Validate actual archive/installed RECORD, exact hook, stage and signed probe.
 
