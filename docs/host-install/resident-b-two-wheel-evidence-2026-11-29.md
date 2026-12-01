@@ -192,3 +192,18 @@ digest needs explicit provenance reconciliation, not bypass.
 No change to v4 wire schema, historical v1 reader, activation flags, or
 Fonts Milestone A dependencies. Short-lived artifact tests require the
 original ZIPs until their reviewed retirement or repinning.
+
+## 2026-12-01 — canonical license-schema correction
+
+Selected producer 137f7103f21a8165369526310c3cb1ebed648b77. Ten license
+records now materialize without changing unresolved rights status. The
+consumer pins the complete independently supplied 29-stage source map
+and CI regenerates it using the actual producer materializer on both
+Python versions, comparing graph, membership, license disposition and
+all fingerprints. Signed regression manifests now use only these real
+fingerprints; the native reader refuses any different recipe map even
+if re-signed. Other fixture stage outputs, records, keys, ELF and mount
+claims remain synthetic. The existing retained a31bcd00 wheel artifacts
+are deliberately reused for unchanged wheel build/test/install policy,
+not evidence of new native identities. No new native or redistribution
+approval, no Fonts dependency.
