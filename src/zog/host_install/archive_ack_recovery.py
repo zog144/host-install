@@ -5,7 +5,7 @@ Use the existing owner locks plus independent native app-lock/STATE/process
 and runtime guards. Root-control owns durable signer sequence reservation.
 No transport, secret FD, credential installation, or receipt promotion API.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -110,7 +110,7 @@ class ObservationJournal:
     accept caller boolean claims. No caller-selected CLI exists.
     """
     def __init__(self, owner, pin, *, attester_public_key,
-                 verify_custody, verify_live):
+                 verify_custody, verify_live, custody=None):
         need(type(owner) is receiver.OfflineArchiveReceiver and owner.enabled is True,
              "selected offline owner required")
         exact(pin, "schema root lock marker original_evidence_sha256 attester_sha256")
@@ -127,24 +127,34 @@ class ObservationJournal:
         need(callable(verify_custody) and callable(verify_live), "independent native guards required")
         self.owner, self.pin = owner, json.loads(ipc._canonical(pin))
         self.key, self.custody, self.live = attester_public_key, verify_custody, verify_live
+        if custody is not None:
+            from .archive_state_lock_custody import StateLockCustody
+            need(type(custody) is StateLockCustody and
+                 custody.pin["owner"]==str(owner.directory),"foreign STATE custody selection")
+            row=custody.pin["identities"][custody.pin["owner"]]
+            need([row["dev"],row["ino"]]==self.pin["root"],"owner custody pin differs")
+        self.state_custody=custody
 
     @contextmanager
     def _locked(self):
         fds = self.owner._open()
         try:
-            def guard():
-                self.owner._guard(*fds)
-                need([inode(f) for f in fds] ==
-                     [self.pin[k] for k in ("root","lock","marker")],
-                     "protected original owner inode differs")
-                self.custody()
-                self.owner._guard(*fds)
-            guard()
-            state = receiver._load(fds[0])
-            evidence = original(state)
-            need(digest(evidence) == self.pin["original_evidence_sha256"],
-                 "foreign original delivery")
-            yield fds[0], state, evidence, guard
+            with (self.state_custody.hold() if self.state_custody is not None
+                  else nullcontext(lambda:None)) as app_guard:
+                def guard():
+                    self.owner._guard(*fds)
+                    need([inode(f) for f in fds] ==
+                         [self.pin[k] for k in ("root","lock","marker")],
+                         "protected original owner inode differs")
+                    app_guard()
+                    self.custody()
+                    self.owner._guard(*fds)
+                guard()
+                state = receiver._load(fds[0])
+                evidence = original(state)
+                need(digest(evidence) == self.pin["original_evidence_sha256"],
+                     "foreign original delivery")
+                yield fds[0], state, evidence, guard
         finally:
             self.owner._close(*fds)
 
@@ -243,19 +253,22 @@ class ObservationJournal:
         return auth
 
     def begin(self, *, policy, expected_kind, authority):
-        with self._locked() as (fd,state,evidence,guard):
-            value=self._load(fd,evidence)
-            need(not value["events"] or value["events"][-1]["status"]!="pending",
-                 "pending challenge requires explicit retirement")
-            need(len(value["events"])<MAX_EVENTS and value["last_accepted"]<MAX_SEQUENCE,
-                 "ACK observation history exhausted")
-            auth=self._current(state,evidence,policy,expected_kind,authority)
-            challenge=dict(nonce=str(uuid.uuid4()),kind=expected_kind,policy_sha256=digest(policy),
-                           authority_sha256=digest(auth),owner_sha256=digest(state),
-                           minimum_sequence=value["last_accepted"]+1)
-            value["events"].append(dict(challenge=challenge,status="pending",ack=None,result=None))
-            self._save(fd,value,evidence,guard)
-            return dict(challenge)
+        with self._locked() as locked:
+            return self._begin_locked(*locked,policy=policy,expected_kind=expected_kind,authority=authority)
+
+    def _begin_locked(self,fd,state,evidence,guard,*,policy, expected_kind, authority):
+        value=self._load(fd,evidence)
+        need(not value["events"] or value["events"][-1]["status"]!="pending",
+             "pending challenge requires explicit retirement")
+        need(len(value["events"])<MAX_EVENTS and value["last_accepted"]<MAX_SEQUENCE,
+             "ACK observation history exhausted")
+        auth=self._current(state,evidence,policy,expected_kind,authority)
+        challenge=dict(nonce=str(uuid.uuid4()),kind=expected_kind,policy_sha256=digest(policy),
+                       authority_sha256=digest(auth),owner_sha256=digest(state),
+                       minimum_sequence=value["last_accepted"]+1)
+        value["events"].append(dict(challenge=challenge,status="pending",ack=None,result=None))
+        self._save(fd,value,evidence,guard)
+        return dict(challenge)
 
     def retire_pending(self):
         """Durably invalidate an uncertain nonce; never roll back high-water.
@@ -273,26 +286,44 @@ class ObservationJournal:
             return self._summary(value,state)
 
     def accept(self, *, ack, policy, expected_kind, authority):
-        with self._locked() as (fd,state,evidence,guard):
-            value=self._load(fd,evidence)
-            need(value["events"] and value["events"][-1]["status"]=="pending",
-                 "no active challenge; inspect or begin a fresh observation")
-            event=value["events"][-1]
-            c=event["challenge"]
-            auth=self._current(state,evidence,policy,expected_kind,authority)
-            need(c["kind"]==expected_kind and c["policy_sha256"]==digest(policy)
-                 and c["authority_sha256"]==digest(auth) and c["owner_sha256"]==digest(state),
-                 "challenge context changed; retire and obtain fresh proof")
-            result=ipc.verify_native_signed_ack(ack,policy=policy,transfer=evidence["transfer"],
-                    expected_kind=expected_kind,fresh_nonce=c["nonce"],
-                    minimum_sequence=c["minimum_sequence"],attester_public_key=self.key,
-                    original_evidence=evidence,current_authorization=auth,owner_ledger=state)
-            sequence(result["sequence"])
-            self.live(policy,auth,expected_kind)
-            event.update(status="accepted",ack=ack,result=result)
-            value["last_accepted"]=result["sequence"]
-            self._save(fd,value,evidence,guard)
-            return self._summary(value,state)
+        with self._locked() as locked:
+            return self._accept_locked(*locked,ack=ack,policy=policy,expected_kind=expected_kind,authority=authority)
+
+    def _accept_locked(self,fd,state,evidence,guard,*,ack, policy, expected_kind, authority):
+        value=self._load(fd,evidence)
+        need(value["events"] and value["events"][-1]["status"]=="pending",
+             "no active challenge; inspect or begin a fresh observation")
+        event=value["events"][-1]
+        c=event["challenge"]
+        auth=self._current(state,evidence,policy,expected_kind,authority)
+        need(c["kind"]==expected_kind and c["policy_sha256"]==digest(policy)
+             and c["authority_sha256"]==digest(auth) and c["owner_sha256"]==digest(state),
+             "challenge context changed; retire and obtain fresh proof")
+        result=ipc.verify_native_signed_ack(ack,policy=policy,transfer=evidence["transfer"],
+                expected_kind=expected_kind,fresh_nonce=c["nonce"],
+                minimum_sequence=c["minimum_sequence"],attester_public_key=self.key,
+                original_evidence=evidence,current_authorization=auth,owner_ledger=state)
+        sequence(result["sequence"])
+        self.live(policy,auth,expected_kind)
+        event.update(status="accepted",ack=ack,result=result)
+        value["last_accepted"]=result["sequence"]
+        self._save(fd,value,evidence,guard)
+        return self._summary(value,state)
+
+    def observe(self, *, policy, expected_kind, authority, attest):
+        """One guarded observation; the signer callback must not reacquire
+        these owner/app locks. A failed callback leaves a durable pending
+        challenge for explicit retirement, never a retry of the transfer.
+        """
+        need(self.state_custody is not None and callable(attest),
+             "original STATE/app lock scope and independent signer required")
+        with self._locked() as locked:
+            challenge=self._begin_locked(*locked,policy=policy,
+                         expected_kind=expected_kind,authority=authority)
+            ack=attest(dict(challenge))
+            locked[-1]()
+            return self._accept_locked(*locked,ack=ack,policy=policy,
+                         expected_kind=expected_kind,authority=authority)
 
     @staticmethod
     def _summary(value,state):
