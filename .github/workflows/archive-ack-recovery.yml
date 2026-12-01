@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install 'pytest>=8,<10' cryptography 'http-message-signatures==2.0.1' 'typing_extensions>=4.12'
+      - run: python -m pip install 'pytest>=8,<10' cryptography requests 'http-message-signatures==2.0.1' 'typing_extensions>=4.12'
       - name: Original owner ledger and independent signed disposable ACK
         env:
           PYTHONPATH: src:companion-host-identify/src
