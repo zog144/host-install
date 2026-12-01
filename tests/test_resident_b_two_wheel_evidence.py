@@ -199,7 +199,7 @@ def candidate(tmp_path):
                 all_outputs[n].append({"path":path,"kind":"file","mode":raw["mode"],"sha256":raw["sha256"]})
             else:all_outputs[n].append({"path":path,"kind":"file","mode":0o644,"sha256":h.digest(n.encode())})
     recipe_ids={n:h.digest(("synthetic recipe "+n).encode()) for n in graph}
-    recipe_ids[setup.STAGE]=(setup_root/"recipe-fingerprint.txt").read_text()
+    recipe_ids[setup.STAGE]=(setup_root/"synthetic-recipe-fingerprint.txt").read_text()
     assert len(recipe_ids[setup.STAGE])==64
     assert all(c in "0123456789abcdef" for c in recipe_ids[setup.STAGE])
     receipts={}
