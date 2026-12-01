@@ -1,0 +1,60 @@
+# #18 — receiving-owner ACK recovery, disposable source successor
+
+Base host-install 61357a5dac8467516a4acf1a55a52566b80fc292. This
+internal API is not a live transport or an installation/receipt grant.
+It is for a fresh isolated synthetic binding, not existing case1/2/3.
+Preserve the existing revoked histories and original delivery evidence.
+No migration of ack-highwater.json or reconstruction of a missing
+journal is authorized by this implementation.
+
+Under the existing owner directory and lock, independently pin the
+original directory, lock and marker inodes, original ACK evidence
+commitment and archive-only attester public key. A protected native
+adapter must additionally check actual retained backing, complete
+ancestor and original application-lock identity, current selected unit/
+PID/cgroup/socket/runtime and signed authority. It must hold the
+application lock through the independent witness and journal acceptance,
+with an independently reviewed lock order. Guard callbacks must raise
+on unavailable or inconsistent evidence. Their presence is not native
+custody proof. This code does not implement the native adapter.
+
+initialize_fresh requires independently proven unused signer history,
+an installing single-transfer ledger and no old/uncertain witness
+history. Explicitly refuse retained legacy journal. begin stores an
+immutable challenge nonce and current policy, signed authority and
+owner ledger commitments before releasing the owner lock. accept
+verifies the exact still-current context and the selected signed ACK;
+one atomic file replacement publishes the full signed audit and
+accepted high-water together. On uncertain process loss, inspect
+reopens exact state and syncs the containing directory. A pending
+challenge may be explicitly retired (never clear a nonce manually),
+then a new challenge selects a fresh nonce and minimum sequence above
+accepted high-water. A signer must reserve its own strictly monotonic
+sequence durably before signature publication; burned sequence gaps
+are valid, reuse is not. Old signatures cannot satisfy a new nonce.
+Keep all accepted and retired events (bounded 32; exhaustion HOLD).
+Do not trim/reset the history or adopt a missing ledger. Physical
+rollback protection relies on independently protected custody; this
+is not tamper resistance against a malicious root.
+
+Terminal receipt handling is still a separate operation. The journal
+does not call record_receipt, write a secret, or resend an FD. After
+interruption the owner may inspect retained phase/receipt and obtain
+a fresh witness; if installing remains uncertain, HOLD until a
+supported guarded terminal reconciliation is accepted. Never use an
+old accepted ACK as a promotion token. The test uses a synthetic
+independent receipt callback and actual atomic ledger rename to
+distinguish retained installing from exact installed; not an approved
+native terminal recovery adapter. Do not call the journal inside
+record_receipt's already-held lock; integrate under the existing lock
+scope or use a separately reviewed transaction.
+
+Stage 0 outstanding: root-control durable signer reservation and
+signature recovery, protected launch/runtime closure, original app
+lock and STATE backing guards, actual readiness and process/socket
+identity; archive-mirror Work harness must use those exact reviewed
+interfaces and add the new challenge/retirement semantics, authority
+advance and fault hooks. Actual application pending/secret/metadata
+publication recovery stays explicit HOLD unless the app owner supplies
+an authenticated safe transition. No repetition of completed #18
+transfer/reboot/revocation tests, no live start, no native permission.
