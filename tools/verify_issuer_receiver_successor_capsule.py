@@ -503,7 +503,6 @@ def verify(capsule, manifest_raw, approved_sha):
         finally:
             os.close(named)
         return {"schema": schema, "manifest_sha256": approved_sha,
-                "selection": SELECTION,
                 **({"relocation_policy": RELOCATION_POLICY,
                     "relocation_receipt_sha256": RELOCATION_RECEIPT_SHA,
                     "noninstalled_member_count": relocated_count} if relocating else {}),
