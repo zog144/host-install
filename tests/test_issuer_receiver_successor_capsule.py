@@ -71,7 +71,7 @@ class Selection(unittest.TestCase):
             b=v.canonical(changed)
             with self.assertRaisesRegex(v.Hold,"exact successor wheel descriptors"):
                 v.verify(str(root),b,v.sha(b))
-            with self.assertRaises(v.Hold):
+            with self.assertRaisesRegex(predecessor.Hold,"selection differs"):
                 predecessor.verify(str(root),raw,v.sha(raw))
 
 if __name__=="__main__":unittest.main()
