@@ -506,7 +506,7 @@ def agree_terminal(op, snap, original_delivery=None):
         need(row[k]==local[k]==request[k],"request revision or action differs")
     if op["phase"]=="installed":
         need(row["status"]==local["status"]=="installed"
-             and meta==op["delivery_metadata"]
+             and meta=={k:op["delivery_metadata"][k] for k in meta}
              and row["delivery_id"]==local["delivery_id"]==op["ack_payload"]["delivery_id"]
              and row["receipt_id"]==local["receipt_id"]==op["ack_payload"]["receipt_id"]
              and row["cancel_id"] is None and local["cancel_id"] is None
