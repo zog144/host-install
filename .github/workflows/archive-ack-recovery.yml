@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 798eb89ad7fa6dfc204af5621ccbff654789261f
+          ref: 363d0ce2f42c41589f8a42e2ee65902fa8527b7e
           path: companion-root-control
           persist-credentials: false
       - uses: actions/setup-python@v5

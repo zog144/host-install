@@ -159,6 +159,20 @@ class StateLockCustody:
                          "application member differs from held object")
                 finally:os.close(named)
                 guard()
+            def verify_signer_state(**fds):
+                guard()
+                actual=fds["state_fd"]
+                need(identity(os.fstat(actual))==identity(os.fstat(state)) and
+                     mount_id(actual)==state_mount,"signer STATE differs from held owner STATE")
+                for role in ("directory_fd","lock_fd","key_fd","member_fd"):
+                    member=fds[role]
+                    if member is not None:
+                        need(os.fstat(member).st_dev==os.fstat(state).st_dev and
+                             mount_id(member)==state_mount,"signer object outside held STATE")
+                guard()
+            guard.verify_signer_state=verify_signer_state
+            guard.state_path=self.pin["state"]
+            guard.state_backend=self.pin["backend"]
             guard.app_directory_fd=opened[str(Path(self.pin["app_lock"]).parent)]
             guard.verify_app_member=verify_app_member
             guard()

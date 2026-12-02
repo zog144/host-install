@@ -164,6 +164,9 @@ class ObservationJournal:
                 if self.state_custody is not None:
                     guard.app_directory_fd=app_guard.app_directory_fd
                     guard.verify_app_member=app_guard.verify_app_member
+                    guard.verify_signer_state=app_guard.verify_signer_state
+                    guard.state_path=app_guard.state_path
+                    guard.state_backend=app_guard.state_backend
                 guard()
                 state = receiver._load(fds[0],sync=True)
                 evidence = original(state)
@@ -365,8 +368,37 @@ class ObservationJournal:
                      for e in value["events"]),"previous signer nonce not closed")
         return current,closed
 
+    def _bind_signer(self,signer,guard):
+        """Join the corrected signer's actual open scope to held owner STATE.
+
+        Independent signer backing/uniqueness observer is still mandatory.
+        This creates a per-call adapter, never changes the original signer.
+        """
+        from pathlib import Path
+        need(getattr(signer,"pin",{}).get("schema")=="zog-archive-signer-pin-v2",
+             "selected v2 signer required")
+        pin=signer.pin
+        need(pin["state"]==guard.state_path and pin["backend"]==guard.state_backend
+             and signer.public==self.key and callable(signer.custody),
+             "signer selection differs from held scope")
+        path=Path(pin["directory"])
+        need(not path.is_relative_to(self.owner.directory) and
+             not Path(self.owner.directory).is_relative_to(path) and
+             not path.is_relative_to(Path(self.state_custody.pin["app_lock"]).parent) and
+             not Path(self.state_custody.pin["app_lock"]).parent.is_relative_to(path),
+             "signer directory aliases owner/application")
+        held={}
+        def custody(**fds):
+            guard.verify_signer_state(**fds)
+            signer.custody(**fds)
+            guard.verify_signer_state(**fds)
+            held.clear();held.update(fds)
+        bound=type(signer)(path,pin,digest(pin),public_key=self.key,verify_custody=custody)
+        return bound,held
+
     def _observe_signer_locked(self,locked,*,policy,expected_kind,authority,signer,witness):
         fd,state,evidence,guard=locked
+        signer,held=self._bind_signer(signer,guard)
         challenge=self._begin_locked(*locked,policy=policy,expected_kind=expected_kind,authority=authority)
         current,closed=self._signer_context(locked,challenge,policy,expected_kind,authority)
         auth=current()
@@ -375,9 +407,24 @@ class ObservationJournal:
         # and must use verify_app_member on the actual bytes it witnesses.
         def sign(number):
             current()
-            ack=witness(dict(challenge),number,guard)
+            # The independent witness returns the exact unsigned payload;
+            # this trusted adapter signs using the already held key, not
+            # a path reopen or a separately loaded key. No raw key is returned.
+            import base64
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            body=witness(dict(challenge),number,guard)
+            need(type(body) is dict and set(body)==ipc._ACK_FIELDS-{"signature_ed25519"},
+                 "unsigned exact witness payload required")
             current()
-            return ack
+            need("key_fd" in held,"missing held signer key")
+            guard.verify_signer_state(**held)
+            signer.custody(**held)
+            raw=os.pread(held["key_fd"],33,0)
+            need(len(raw)==32,"invalid held signer key")
+            signature=Ed25519PrivateKey.from_private_bytes(raw).sign(ipc.ACK_DOMAIN+ipc._canonical(body))
+            guard.verify_signer_state(**held)
+            current()
+            return dict(body,signature_ed25519=base64.b64encode(signature).decode("ascii"))
         ack=signer.attest(challenge=challenge,policy=policy,authority=auth,
                  owner_ledger=state,original_transfer=evidence["transfer"],
                  verify_context=current,verify_previous_closed=closed,witness=sign)
@@ -421,6 +468,7 @@ class ObservationJournal:
                         minimum_sequence=challenge["minimum_sequence"],attester_public_key=self.key,
                         original_evidence=evidence,current_authorization=auth,owner_ledger=state)
                 current()
+            signer,_=self._bind_signer(signer,guard)
             signer.recover_publication(verify_pending_transition=verify)
             current()
             value["events"][-1]["status"]="retired"

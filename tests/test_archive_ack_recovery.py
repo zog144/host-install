@@ -59,7 +59,7 @@ def make_target(tmp_path):
         return j.ObservationJournal(owner.OfflineArchiveReceiver(path,enabled=True),pin,
              attester_public_key=public,verify_custody=check_custody,verify_live=live,custody=custody)
     opts=dict(policy=policy,expected_kind="installed",authority=dargs)
-    def sign(challenge,number,**changes):
+    def sign(challenge,number,*,unsigned=False,**changes):
         gates["unused"]=False
         body=dict(schema=ipc.ACK_SCHEMA,kind=opts["expected_kind"],
                   **{k:opts["policy"][k] for k in ("host_id","registry_id","scope_id","installation_id",
@@ -68,6 +68,7 @@ def make_target(tmp_path):
                   sequence=number,fresh_nonce=challenge["nonce"],
                   witness=dict(status=opts["expected_kind"],installed_bytes_verified=opts["expected_kind"]=="installed"))
         body.update(changes)
+        if unsigned:return body
         return dict(**body,signature_ed25519=base64.b64encode(
                      attester.sign(ipc.ACK_DOMAIN+ipc._canonical(body))).decode("ascii"))
     def unchanged():
@@ -75,7 +76,7 @@ def make_target(tmp_path):
         with pytest.raises(owner.ReceiverHold):
             r.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
     return SimpleNamespace(path=path,r=r,opts=opts,journal=journal,sign=sign,unchanged=unchanged,
-        gates=gates,unused=unused,auth=auth,authority=authority,ledger=ledger,req=req,delivery=delivery,signed_delivery=signed)
+        gates=gates,unused=unused,auth=auth,authority=authority,ledger=ledger,req=req,delivery=delivery,signed_delivery=signed,attester=attester)
 
 
 @pytest.fixture
@@ -346,10 +347,17 @@ def joined_signer(guarded_target):
     (path/signer.LOCK).touch(mode=0o600)
     state=json.loads(t.ledger.read_bytes())
     transfer=state["original_ack_evidence"][t.req["request_id"]]["transfer"]
+    from cryptography.hazmat.primitives.serialization import PrivateFormat,NoEncryption
+    key=path/signer.KEY;key.write_bytes(t.attester.private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption()));key.chmod(0o600)
     pin=dict(schema=signer.PIN_SCHEMA,directory=str(path),root=signer.identity(path.stat()),
+             state=str(path.parent),state_identity=signer.identity(path.parent.stat()),backend="root-directory",key=signer.identity(key.stat()),
              lock=signer.identity((path/signer.LOCK).stat()),attester_sha256=hashlib.sha256(jnl.key).hexdigest(),
              original_transfer_sha256=signer.digest(transfer))
-    sig=signer.SignerJournal(path,pin,signer.digest(pin),public_key=jnl.key,verify_custody=lambda:None)
+    def custody(**fds):
+        assert signer.identity(os.fstat(fds["state_fd"]))==pin["state_identity"]
+        assert signer.identity(os.fstat(fds["key_fd"]))==pin["key"]
+        assert signer.identity(os.fstat(fds["lock_fd"]))==pin["lock"]
+    sig=signer.SignerJournal(path,pin,signer.digest(pin),public_key=jnl.key,verify_custody=custody)
     sig.initialize_fresh(verify_unused_key=t.unused)
     jnl.initialize_fresh(verify_unused_signer=t.unused)
     return t,jnl,sig,signer,lock
@@ -365,7 +373,7 @@ def test_exact_signer_integration_with_recovered_prepublication(joined_signer):
                 with pytest.raises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             finally:os.close(fd)
         assert os.fstat(scope.app_directory_fd).st_ino==lock.parent.stat().st_ino
-        return t.sign(ch,n)
+        return t.sign(ch,n,unsigned=True)
     opts=dict(**t.opts,signer=sig)
     kill_at_replace(s.NAME,lambda:jnl.observe_signer(**opts,witness=witness),False)
     assert jnl.inspect()["pending_nonce"]
@@ -405,7 +413,7 @@ def test_terminal_recovery_preserves_exact_receipt_across_rename(joined_signer,n
             assert os.fstat(f).st_ino==inode and r==receipt
         finally:os.close(f)
     args=dict(policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
-              witness=lambda ch,n,guard:t.sign(ch,n),request=t.req,signed_delivery=t.signed_delivery,
+              witness=lambda ch,n,guard:t.sign(ch,n,unsigned=True),request=t.req,signed_delivery=t.signed_delivery,
               receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
               verify_application=application)
     original=json.loads(t.ledger.read_bytes())["original_ack_evidence"]
@@ -435,7 +443,7 @@ def test_terminal_recovery_does_not_promote_ambiguous_application(joined_signer,
         p.write_bytes(b"{");p.chmod(0o600)
     with pytest.raises((owner.ReceiverHold,ipc.ArchiveIpcHold,ValueError)):
         terminal.recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
-              witness=lambda ch,n,guard:t.sign(ch,n),request=t.req,signed_delivery=t.signed_delivery,
+              witness=lambda ch,n,guard:t.sign(ch,n,unsigned=True),request=t.req,signed_delivery=t.signed_delivery,
               receipt_name=path.name,approved_receipt_sha256=digest,verify_application=application)
     assert sig.inspect()["high_water"]==0
     t.unchanged()
@@ -482,7 +490,7 @@ def test_terminal_recovery_after_sync_or_response_loss(joined_signer,boundary):
     t,jnl,sig,s,lock=joined_signer
     receipt,path=original_receipt(t,lock)
     args=dict(policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
-              witness=lambda ch,n,guard:t.sign(ch,n),request=t.req,signed_delivery=t.signed_delivery,
+              witness=lambda ch,n,guard:t.sign(ch,n,unsigned=True),request=t.req,signed_delivery=t.signed_delivery,
               receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
               verify_application=lambda *_:None)
     pid=os.fork()
@@ -514,7 +522,7 @@ def test_terminal_recovery_denies_drift_during_signer_witness(joined_signer,drif
     t,jnl,sig,s,lock=joined_signer
     receipt,path=original_receipt(t,lock)
     def witness(ch,n,guard):
-        ack=t.sign(ch,n)
+        ack=t.sign(ch,n,unsigned=True)
         if drift=="boot":t.opts["policy"]["boot_id"]=str(uuid.uuid4())
         elif drift=="signed-revocation":
             newer=dict(t.auth,revision=t.auth["revision"]+1,status="revoked",
