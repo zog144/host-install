@@ -408,6 +408,52 @@ def stage(profile,release,bundle,manifest_sha256,*,python,python_sha256,
             return {**report,"stage_receipt_sha256":sha(canonical(report)),
                     "installed_tree_sha256":installer._inventory(root,dest)}
 
+def read_reviewed_stage(profile,release,receipt_sha256,tree_sha256,*,root=Path("/")):
+    """Read an independently approved stage receipt and actual complete tree.
+
+    Caller must hold the installer lock and exclude other privileged writers
+    through the subsequent operation. Both digests are external approvals,
+    not values inferred from the on-disk receipt. This does not verify the
+    active service or predecessor and cannot authorize selection by itself.
+    """
+    root=installer._require_root(root)
+    installer._check_id(release)
+    need(profile in REVIEWED_PROFILES,"unknown compiler profile")
+    for digest in (receipt_sha256,tree_sha256):
+        need(type(digest) is str and re.fullmatch("[0-9a-f]{64}",digest),
+             "independently approved stage and tree digests required")
+    dest=installer.host_path(root,installer.VERSIONS/release)
+    raw=installer._regular(root,dest/"offline-stage.json")
+    need(sha(raw)==receipt_sha256,"stage receipt differs from approved bytes")
+    report=json.loads(raw)
+    need(type(report) is dict and canonical(report)==raw
+         and report.get("schema")==REVIEWED_STAGE_SCHEMA
+         and report.get("profile")==profile and report.get("release_id")==release
+         and report.get("service")==SERVICE
+         and report.get("manifest_sha256")==REVIEWED_PROFILES[profile][2]
+         and report.get("installed_selection_reviewed") is False
+         and report.get("execution_authorized") is False
+         and report.get("requires_actual_predecessor_receipt") is True,
+         "foreign or unreviewed offline stage receipt")
+    verifier=reviewed_verifier(profile)
+    independent=report["independent_wheelhouse"]
+    need(type(independent) is dict and independent.get("profile")==profile
+         and independent.get("run_id")==REVIEWED_RUN
+         and independent.get("artifact_id")==REVIEWED_PROFILES[profile][1]
+         and independent.get("manifest_sha256")==report["manifest_sha256"]
+         and independent.get("sources")==report["sources"]==verifier.SELECTED_SOURCES
+         and independent.get("execution_authorized") is False
+         and independent.get("native_installed") is False
+         and set(report["installed"])==set(versions(profile))
+         and set(report["wheels"])==set(versions(profile)),
+         "foreign independent stage evidence")
+    need(installer._inventory(root,dest)==tree_sha256,
+         "staged complete runtime tree differs from approval")
+    need(installer._regular(root,dest/"offline-stage.json")==raw,
+         "stage receipt changed during readback")
+    return report
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description="Stage a verified offline compiler release, without selecting or starting it")
     p.add_argument("profile",choices=PROFILES);p.add_argument("release");p.add_argument("--bundle",required=True,type=Path)
