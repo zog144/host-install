@@ -1,0 +1,137 @@
+name: Separate R5 then Fonts compiler wheelhouse
+on:
+  push:
+    branches: [regular/r5-fonts-release-packaging-20261202]
+  pull_request:
+    paths:
+      - tools/package_compiler_release_wheels.py
+      - src/zog/host_install/compiler_release_offline.py
+      - tests/acceptance/compiler_offline_stage.py
+      - pyproject.toml
+      - .github/workflows/r5-fonts-release-wheelhouse.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  r5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: 37dec2d88e48dd35ed7fe8faf7052a698261a83a
+          path: companions/root-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/box-control
+          ref: 52699d3a4e495c96be2c5aa3eb3508fd111fb9b9
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/image-build
+          ref: 3451012aa81f0630b2326035613f2e55df0a2c7d
+          path: companions/image-build
+          persist-credentials: false
+      - name: Exact r5 source and offline install in disposable AL2023
+        run: |
+          docker run --rm -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e PACKAGER_REVISION="$(git rev-parse HEAD)" -v "$PWD:/work" -w /work amazonlinux:2023 bash -euc '
+            dnf -y install python3.12 python3.12-pip git
+            for name in root-control box-control image-build; do
+              git config --global --add safe.directory "/work/companions/$name"
+            done
+            /usr/bin/python3.12 -m pip install "setuptools==82.0.1" wheel
+            PYTHONPATH=/work/src /usr/bin/python3.12 -B tools/package_compiler_release_wheels.py build r5 /work/r5-wheelhouse-out --companions /work/companions
+            sha256sum /work/r5-wheelhouse-out/manifest.json
+            mkdir /work/r5-installer-wheel-out
+            /usr/bin/python3.12 -m pip wheel --no-build-isolation --no-deps /work -w /work/r5-installer-wheel-out
+            /usr/bin/python3.12 -m venv --copies /root/stage-operator
+            /root/stage-operator/bin/python -m pip install --no-index --no-deps --no-compile /work/r5-installer-wheel-out/host_install-*.whl
+            /root/stage-operator/bin/python -I -B -m zog.host_install.compiler_release_offline --help
+            /root/stage-operator/bin/python -I -B /work/tests/acceptance/compiler_offline_stage.py r5 /work/r5-wheelhouse-out
+            sha256sum /work/r5-installer-wheel-out/*.whl /work/r5-offline-stage-evidence.json
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-r5-offline-wheelhouse
+          path: r5-wheelhouse-out
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-r5-offline-stage-evidence
+          path: |
+            r5-installer-wheel-out/*.whl
+            r5-offline-stage-evidence.json
+          if-no-files-found: error
+          retention-days: 30
+
+  fonts:
+    runs-on: ubuntu-latest
+    needs: r5
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
+          path: companions/root-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/box-control
+          ref: b5903779e72ea852a125a268dcd35189339dc4ae
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/image-build
+          ref: 1d73b01f22d6b8e4cd4e523140497016595ff5c9
+          path: companions/image-build
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/build-record
+          ref: a866c9c4b0dd385045f00ce2de7d809f5b67c104
+          path: companions/build-record
+          persist-credentials: false
+      - name: Exact fonts source and offline install in disposable AL2023
+        run: |
+          docker run --rm -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e PACKAGER_REVISION="$(git rev-parse HEAD)" -v "$PWD:/work" -w /work amazonlinux:2023 bash -euc '
+            dnf -y install python3.12 python3.12-pip git
+            for name in root-control box-control image-build build-record; do
+              git config --global --add safe.directory "/work/companions/$name"
+            done
+            /usr/bin/python3.12 -m pip install "setuptools==82.0.1" wheel
+            PYTHONPATH=/work/src /usr/bin/python3.12 -B tools/package_compiler_release_wheels.py build fonts /work/fonts-wheelhouse-out --companions /work/companions
+            sha256sum /work/fonts-wheelhouse-out/manifest.json
+            mkdir /work/fonts-installer-wheel-out
+            /usr/bin/python3.12 -m pip wheel --no-build-isolation --no-deps /work -w /work/fonts-installer-wheel-out
+            /usr/bin/python3.12 -m venv --copies /root/stage-operator
+            /root/stage-operator/bin/python -m pip install --no-index --no-deps --no-compile /work/fonts-installer-wheel-out/host_install-*.whl
+            /root/stage-operator/bin/python -I -B -m zog.host_install.compiler_release_offline --help
+            /root/stage-operator/bin/python -I -B /work/tests/acceptance/compiler_offline_stage.py fonts /work/fonts-wheelhouse-out
+            sha256sum /work/fonts-installer-wheel-out/*.whl /work/fonts-offline-stage-evidence.json
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-fonts-offline-wheelhouse
+          path: fonts-wheelhouse-out
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-fonts-offline-stage-evidence
+          path: |
+            fonts-installer-wheel-out/*.whl
+            fonts-offline-stage-evidence.json
+          if-no-files-found: error
+          retention-days: 30
