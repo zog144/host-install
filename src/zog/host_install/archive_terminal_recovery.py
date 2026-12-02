@@ -108,12 +108,19 @@ def recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
                 cd.validate_receipt(receipt,request,delivery,now=authority["now"])
                 return receipt
             receipt=read_receipt()
+            policy_sha=journal.digest(policy)
+            auth_sha=journal.digest(jnl._current(state,evidence,policy,"installed",authority))
+            def context():
+                auth=jnl._current(state,evidence,policy,"installed",authority)
+                journal.need(journal.digest(policy)==policy_sha and journal.digest(auth)==auth_sha,
+                             "terminal live context changed")
             def current():
                 guard()
-                jnl._current(state,evidence,policy,"installed",authority)
+                context()
                 journal.need(read_receipt()==receipt,"original receipt changed")
                 verify_application(copy.deepcopy(receipt),request,signed_delivery,guard)
                 journal.need(read_receipt()==receipt,"application receipt changed during witness")
+                context()
                 guard()
             current()
             retained=receiver._read(fd,INTENT,sync=True)
