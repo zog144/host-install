@@ -102,6 +102,57 @@ import stat
 
 SERVICE="zog-certbot-seed-root.service"
 STAGED_SCHEMA="zog-compiler-offline-stage-v1"
+REVIEWED_STAGE_SCHEMA="zog-compiler-offline-reviewed-stage-v1"
+# Exact separately audited package run. Never derive authority from a manifest
+# presented by the caller, and never repin the historical Boot A verifier.
+REVIEWED_RUN=46956947727
+REVIEWED_PROFILES={
+    "r5": ("zog-r5-recovery-controller-selection-v1",15645963101,
+           "0ea4c813d3477f7e1c2a624ab1b0e5ae520f75227218a44cce0ebb9cff3b4093"),
+    "fonts": ("zog-native-fonts-controller-selection-v1",15645708575,
+              "0a41438614f246b085fa1938c04f2914d6a60441d1f2d6355c279c0dec3c76c4"),
+}
+
+def reviewed_verifier(profile):
+    """Dispatch only to an independently installed fixed-profile verifier.
+
+    The operator must establish the host-deploy installation's provenance
+    separately. Importing a module is not proof of its installed byte identity.
+    """
+    need(profile in REVIEWED_PROFILES,"unknown compiler profile")
+    if profile=="r5":
+        from zog.host_deploy import r5_versioned_runtime as verifier
+    else:
+        from zog.host_deploy import native_fonts_versioned_runtime as verifier
+    schema,_,digest=REVIEWED_PROFILES[profile]
+    need(verifier.PROFILE==profile and verifier.SCHEMA==schema
+         and verifier.CONTRACT=="zog-build-inherited-peer-v2"
+         and verifier.WHEELHOUSE_MANIFEST_SHA256==digest
+         and set(verifier.SELECTED_SOURCES)==set(PROFILES[profile])
+         and all(verifier.SELECTED_SOURCES[role]["revision"]==revision
+                 for role,revision in PROFILES[profile].items()),
+         "installed independent compiler verifier does not match fixed profile")
+    return verifier
+
+def verify_reviewed_wheelhouse(profile,copy,manifest_sha256,manifest):
+    """Use the independent verifier on the same private bytes passed to pip."""
+    need(profile in REVIEWED_PROFILES,"unknown compiler profile")
+    _,artifact,digest=REVIEWED_PROFILES[profile]
+    need(manifest_sha256==digest,"manifest differs from independently selected package run")
+    verifier=reviewed_verifier(profile)
+    report=verifier.verify_wheelhouse(copy)
+    need(type(report) is dict and report.get("profile")==profile
+         and report.get("run_id")==REVIEWED_RUN and report.get("artifact_id")==artifact
+         and report.get("manifest_sha256")==digest
+         and report.get("sources")==manifest["sources"]==verifier.SELECTED_SOURCES
+         and report.get("execution_authorized") is False
+         and report.get("native_installed") is False
+         and type(report.get("hashed_wheel_record_members")) is int
+         and report["hashed_wheel_record_members"]==
+             sum(row["record_members"]-1 for row in manifest["wheels"].values()),
+         "independent wheelhouse report differs from fixed profile")
+    return report
+
 MAX_INPUT=512*1024*1024
 MODULES={
     "root-control":"zog/root_control/build.py",
@@ -274,7 +325,7 @@ print(json.dumps(dict(executable=sys.executable,prefix=sys.prefix,sys_path=sys.p
 
 def stage(profile,release,bundle,manifest_sha256,*,python,python_sha256,
           unit_template,unit_sha256,dropins_directory,dropins_sha256,root=Path("/"),
-          runner=subprocess.run):
+          runner=subprocess.run, reviewed=False):
     """Install reviewed offline input into a fresh final directory, inert.
 
     Failure keeps the incomplete release untouched. Never retry that ID or
@@ -285,6 +336,10 @@ def stage(profile,release,bundle,manifest_sha256,*,python,python_sha256,
     installer._check_id(release)
     need(os.geteuid()==os.getegid()==0,"root-owned staging required")
     need(profile in PROFILES,"unknown compiler profile")
+    need(type(reviewed) is bool,"explicit reviewed stage mode required")
+    if reviewed:
+        need(manifest_sha256==REVIEWED_PROFILES[profile][2],
+             "manifest differs from independently selected package run")
     for digest in (manifest_sha256,python_sha256,unit_sha256,dropins_sha256):
         need(type(digest) is str and re.fullmatch("[0-9a-f]{64}",digest),"independent SHA256 required")
     python=Path(python)
@@ -316,6 +371,8 @@ def stage(profile,release,bundle,manifest_sha256,*,python,python_sha256,
         with tempfile.TemporaryDirectory(prefix=".offline-input-",dir=installer.host_path(root,installer.BACKUPS)) as temp:
             private=Path(temp);copy=private/"bundle";copy.mkdir(mode=0o700);(copy/"wheels").mkdir(mode=0o700)
             manifest=snapshot_bundle(profile,Path(bundle),manifest_sha256,copy)
+            independent=(verify_reviewed_wheelhouse(profile,copy,manifest_sha256,manifest)
+                         if reviewed else None)
             need(release!=manifest["reference_release_id"],"CI reference release ID cannot be staged natively")
             need(sha(protected_bytes(real))==python_sha256 and python.resolve(strict=True)==real,"OS interpreter changed")
             dest.mkdir(mode=0o700)
@@ -332,11 +389,16 @@ def stage(profile,release,bundle,manifest_sha256,*,python,python_sha256,
             installer._dropin_names(root,staged,dropins)
             installer._inactive(root,SERVICE,runner)
             installer._inventory(root,dest)
-            report=dict(schema=STAGED_SCHEMA,profile=profile,release_id=release,service=SERVICE,
+            report=dict(schema=REVIEWED_STAGE_SCHEMA if reviewed else STAGED_SCHEMA,
+                        profile=profile,release_id=release,service=SERVICE,
                         manifest_sha256=manifest_sha256,sources=manifest["sources"],wheels=manifest["wheels"],
                         unit_sha256=unit_sha256,dropins=dropins,**measured,
                         installed_selection_reviewed=False,execution_authorized=False,
                         requires_actual_predecessor_receipt=True)
+            if reviewed:
+                need(verify_reviewed_wheelhouse(profile,copy,manifest_sha256,manifest)==independent,
+                     "independent wheelhouse evidence changed during stage")
+                report["independent_wheelhouse"]=independent
             # The receipt is part of the complete tree, so its digest does
             # not recursively include the tree hash. Return the latter
             # separately for independent verifier capture.
@@ -349,6 +411,8 @@ def stage(profile,release,bundle,manifest_sha256,*,python,python_sha256,
 def main(argv=None):
     p=argparse.ArgumentParser(description="Stage a verified offline compiler release, without selecting or starting it")
     p.add_argument("profile",choices=PROFILES);p.add_argument("release");p.add_argument("--bundle",required=True,type=Path)
+    p.add_argument("--reviewed-wheelhouse",action="store_true",
+                   help="Require fixed host-deploy verifier and independently pinned package run")
     p.add_argument("--manifest-sha256",required=True);p.add_argument("--python",default="/usr/bin/python3.12")
     p.add_argument("--python-sha256",required=True)
     p.add_argument("--unit-template",required=True,type=Path);p.add_argument("--unit-sha256",required=True)
@@ -357,6 +421,7 @@ def main(argv=None):
     print(json.dumps(stage(a.profile,a.release,a.bundle,a.manifest_sha256,python=a.python,
                           python_sha256=a.python_sha256,unit_template=a.unit_template,
                           unit_sha256=a.unit_sha256,dropins_directory=a.dropins_directory,
-                          dropins_sha256=a.dropins_sha256),sort_keys=True))
+                          dropins_sha256=a.dropins_sha256,
+                          reviewed=a.reviewed_wheelhouse),sort_keys=True))
 
 if __name__=="__main__":main()
