@@ -92,3 +92,55 @@ ancestors, app-owned lock contention and inode substitution with
 synthetic backing and signer. They do not prove physical EBS/STATE,
 full runtime, signer sequence recovery, or interrupted app publication.
 No old history migration or fixture start.
+
+
+## 2026-12-02 — signer and original terminal receipt integration candidate
+
+Selected root-control signer 798eb89ad7fa6dfc204af5621ccbff654789261f.
+Sequence reservation and recovery source review scoped ACCEPT; signer
+actual synchronized-temp descriptor publication and independent
+signer directory/lock/key backing adapter remain root-control HOLD.
+The receiver now joins its actual held root, lock, marker, ledger and
+journal reads and synchronized publication descriptors to the same
+selected STATE mount. Named read/write entries are reopened for exact
+inode and mount comparison, and temp write FD remains open through
+rename and file/parent readback. No unlink-by-name of uncertain temp.
+The app lock's original parent fd and check of each actually opened
+app member are available only within the held owner/app scope.
+
+observe_signer() supplies the root-control journal with callbacks for
+exact durable pending challenge, original owner state, independently
+current signed authority/runtime and previous closed nonce. Signer
+lock comes last. Recover a complete pre-rename signer successor with
+recover_signer_publication(), which checks exact event context and any
+signature before retiring the pending receiver nonce; no signature
+replay. If a visible signer publication is already durable, inspect
+and explicitly retire the pending nonce under the reviewed owner
+procedure. Partial/foreign successor or changed context HOLD.
+
+archive_terminal_recovery.recover() is a fresh isolated binding
+candidate, not a legacy history migration. Takes the independently
+approved SHA256 of an existing canonical original protocol receipt,
+original request and signed delivery (hash must match original retained
+envelope commitment); reads the actual receipt from the selected app
+directory descriptor. No credential envelope or plaintext persisted
+in the terminal intent. The trusted archive-mirror adapter must verify
+original request, receipt provenance and actual application publication
+using the held app directory and each actual member descriptor. Missing,
+ambiguous or unverified app publication holds. No synthetic receipt
+construction by installer. Owner terminal intent commits exact receipt
+and pre/post canonical owner hashes. Complete exact pre-rename
+successor may be synced and published using the same open fd; incomplete
+or foreign temporary remains HOLD. Fresh signer observation in each
+recovery call, including after visible terminal rename, mandatory.
+Existing committed receipt and inode are not rewritten. No historical
+ACK promotion, no nested record_receipt(), no FD redelivery. Revoked or
+superseded installing state refuses commit. An old installed owner
+ledger lacking this original intent is not silently adopted.
+
+Physical backing, actual attester key descriptor, selected process and
+loader custody, authority writer fencing, and archive-mirror's supported
+application-side pending/secret/metadata/tombstone reconciliation remain
+separate independent gates. Tests use actual disposable filesystem and
+locks, selected root-control signer code and synthetic key/application
+witness/backing. No native acceptance or fixture start.
