@@ -75,7 +75,7 @@ def make_target(tmp_path):
         with pytest.raises(owner.ReceiverHold):
             r.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
     return SimpleNamespace(path=path,r=r,opts=opts,journal=journal,sign=sign,unchanged=unchanged,
-        gates=gates,unused=unused,auth=auth,authority=authority,ledger=ledger,req=req,delivery=delivery)
+        gates=gates,unused=unused,auth=auth,authority=authority,ledger=ledger,req=req,delivery=delivery,signed_delivery=signed)
 
 
 @pytest.fixture
@@ -327,3 +327,150 @@ def test_inconsistent_owner_terminal_readback_holds(target,damage):
     t.ledger.write_bytes(ipc._canonical(state))
     with pytest.raises(owner.ReceiverHold,match="terminal receipt"):
         t.journal().inspect()
+
+
+@pytest.fixture
+def joined_signer(guarded_target):
+    import importlib.util
+    from pathlib import Path
+    selected=os.environ.get("ZOG_ARCHIVE_SIGNER_SOURCE")
+    if not selected:
+        if os.environ.get("REQUIRE_ARCHIVE_SIGNER")=="1":
+            pytest.fail("exact signer checkout required")
+        pytest.skip("exact companion signer lane")
+    spec=importlib.util.spec_from_file_location("selected_signer",Path(selected)/"tools/archive_provider_signer_journal.py")
+    signer=importlib.util.module_from_spec(spec);spec.loader.exec_module(signer)
+    t,c,lock,_,_=guarded_target
+    jnl=t.journal(c)
+    path=t.path.parent/"signer";path.mkdir(mode=0o700)
+    (path/signer.LOCK).touch(mode=0o600)
+    state=json.loads(t.ledger.read_bytes())
+    transfer=state["original_ack_evidence"][t.req["request_id"]]["transfer"]
+    pin=dict(schema=signer.PIN_SCHEMA,directory=str(path),root=signer.identity(path.stat()),
+             lock=signer.identity((path/signer.LOCK).stat()),attester_sha256=hashlib.sha256(jnl.key).hexdigest(),
+             original_transfer_sha256=signer.digest(transfer))
+    sig=signer.SignerJournal(path,pin,signer.digest(pin),public_key=jnl.key,verify_custody=lambda:None)
+    sig.initialize_fresh(verify_unused_key=t.unused)
+    jnl.initialize_fresh(verify_unused_signer=t.unused)
+    return t,jnl,sig,signer,lock
+
+
+def test_exact_signer_integration_with_recovered_prepublication(joined_signer):
+    t,jnl,sig,s,lock=joined_signer
+    def witness(ch,n,scope):
+        import fcntl
+        for path in (t.path,t.path/"archive-provider.lock",lock):
+            fd=os.open(path,os.O_RDONLY)
+            try:
+                with pytest.raises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            finally:os.close(fd)
+        assert os.fstat(scope.app_directory_fd).st_ino==lock.parent.stat().st_ino
+        return t.sign(ch,n)
+    opts=dict(**t.opts,signer=sig)
+    kill_at_replace(s.NAME,lambda:jnl.observe_signer(**opts,witness=witness),False)
+    assert jnl.inspect()["pending_nonce"]
+    with pytest.raises(s.SignerHold):sig.inspect()
+    jnl.recover_signer_publication(**opts)
+    assert sig.inspect()["high_water"]==1
+    assert jnl.inspect()["retired_count"]==1
+    assert jnl.observe_signer(**opts,witness=witness)["last_accepted"]==2
+    t.unchanged()
+
+
+def original_receipt(t,lock):
+    from pathlib import Path
+    receipt=dict(schema=cd.RECEIPT_SCHEMA,**ac.provider_binding(t.opts["authority"]["scope"]),
+                 credential_revision=t.req["credential_revision"],authorization_id=t.req["authorization_id"],
+                 authorization_revision=t.req["authorization_revision"],request_id=t.req["request_id"],
+                 delivery_id=t.delivery["delivery_id"],receipt_id=str(uuid.uuid4()),
+                 outcome="installed",installed_at=t.opts["authority"]["now"])
+    path=lock.parent/"original-receipt.json"
+    path.write_bytes(ipc._canonical(receipt));path.chmod(0o600);os.chown(path,993,993)
+    return receipt,path
+
+
+@pytest.mark.parametrize("name",["archive-terminal-recovery.json","archive-provider-ledger.json"])
+@pytest.mark.parametrize("after",[False,True])
+def test_terminal_recovery_preserves_exact_receipt_across_rename(joined_signer,name,after):
+    from zog.host_install import archive_terminal_recovery as terminal
+    t,jnl,sig,s,lock=joined_signer
+    receipt,path=original_receipt(t,lock)
+    inode=path.stat().st_ino
+    def application(r,req,delivery,guard):
+        # Synthetic application owner; verify the actual original receipt
+        # descriptor in the actual selected directory. No app writes.
+        f=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=guard.app_directory_fd)
+        try:
+            guard.verify_app_member(f,path.name)
+            assert os.fstat(f).st_ino==inode and r==receipt
+        finally:os.close(f)
+    args=dict(policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+              witness=lambda ch,n,guard:t.sign(ch,n),request=t.req,signed_delivery=t.signed_delivery,
+              receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+              verify_application=application)
+    original=json.loads(t.ledger.read_bytes())["original_ack_evidence"]
+    kill_at_replace(name,lambda:terminal.recover(jnl,**args),after)
+    result=terminal.recover(jnl,**args)
+    assert result["receipt_id"]==receipt["receipt_id"] and not result["redelivery_authorized"]
+    state=json.loads(t.ledger.read_bytes())
+    assert state["receipt_id"]==receipt["receipt_id"] and state["original_ack_evidence"]==original
+    retained=t.ledger.read_bytes();owner_inode=t.ledger.stat().st_ino
+    assert terminal.recover(jnl,**args)["receipt_id"]==receipt["receipt_id"]
+    assert t.ledger.read_bytes()==retained and t.ledger.stat().st_ino==owner_inode
+    assert path.stat().st_ino==inode
+
+
+@pytest.mark.parametrize("damage",["receipt","app-hold","authority","partial-temp"])
+def test_terminal_recovery_does_not_promote_ambiguous_application(joined_signer,damage):
+    from zog.host_install import archive_terminal_recovery as terminal
+    t,jnl,sig,s,lock=joined_signer
+    receipt,path=original_receipt(t,lock)
+    digest=hashlib.sha256(path.read_bytes()).hexdigest()
+    def application(*_):
+        j.need(damage!="app-hold","unresolved application publication")
+    if damage=="receipt":path.write_bytes(b"{}")
+    if damage=="authority":t.gates["live"]=False
+    if damage=="partial-temp":
+        p=t.path/("."+terminal.INTENT+".terminal-pending")
+        p.write_bytes(b"{");p.chmod(0o600)
+    with pytest.raises((owner.ReceiverHold,ipc.ArchiveIpcHold,ValueError)):
+        terminal.recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+              witness=lambda ch,n,guard:t.sign(ch,n),request=t.req,signed_delivery=t.signed_delivery,
+              receipt_name=path.name,approved_receipt_sha256=digest,verify_application=application)
+    assert sig.inspect()["high_water"]==0
+    t.unchanged()
+
+
+@pytest.mark.parametrize("member",["archive-provider.lock","archive-provider-lock-identity.json",
+                                   "archive-provider-ledger.json",j.NAME,"app-receipt"])
+def test_same_device_bind_mount_is_not_original_open_file(guarded_target,member):
+    import subprocess
+    t,c,lock,_,_=guarded_target
+    jnl=t.journal(c);jnl.initialize_fresh(verify_unused_signer=t.unused)
+    if member=="app-receipt":
+        _,path=original_receipt(t,lock)
+    else:path=t.path/member
+    if os.environ.get("REQUIRE_ARCHIVE_BIND_TESTS")!="1":
+        pytest.skip("private mount namespace lane required")
+    before=path.stat()
+    # Bind file onto itself: dev/ino are identical, mount ID changes.
+    subprocess.run(["mount","--bind",str(path),str(path)],check=True)
+    try:
+        assert (path.stat().st_dev,path.stat().st_ino)==(before.st_dev,before.st_ino)
+        def witness(ch):
+            f=os.open(path,os.O_RDONLY)
+            try:
+                # App file case uses actual held app-data scope below.
+                return t.sign(ch,1)
+            finally:os.close(f)
+        if member=="app-receipt":
+            with pytest.raises(owner.ReceiverHold):
+                with jnl._locked() as scope:
+                    g=scope[-1]
+                    f=os.open(path.name,os.O_RDONLY,dir_fd=g.app_directory_fd)
+                    try:g.verify_app_member(f,path.name)
+                    finally:os.close(f)
+        else:
+            with pytest.raises(owner.ReceiverHold):jnl.observe(**t.opts,attest=witness)
+    finally:subprocess.run(["umount",str(path)],check=True)
+    t.unchanged()
