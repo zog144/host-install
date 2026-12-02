@@ -28,8 +28,11 @@ import traceback
 import time
 import uuid
 
-CASES = ("receipt-before-commit", "receipt-after-commit",
-         "cancel-before-commit", "cancel-after-commit")
+TERMINAL_CASES = ("receipt-before-commit", "receipt-after-commit",
+                  "cancel-before-commit", "cancel-after-commit")
+WRITE_CASES = ("pending-intent-only", "installed-intent-only", "installed-ledger-visible",
+               "torn-operation", "foreign-operation", "torn-ledger", "foreign-ledger")
+CASES = TERMINAL_CASES + WRITE_CASES
 UID = GID = 65534
 TOKEN = b"SYNTHETIC_TEST_ONLY_" + b"A"*32
 PREFIX = "zog-credential-v1-test-"
@@ -384,6 +387,27 @@ def receiver(root,action):
         return result
     r.credentials.install_from_fd=install
     opts={"private_identity":host,"admission":sentinel}
+    if action.startswith("interrupt-"):
+        # Real receiver writes through its own protected atomic helpers.
+        # Exit the child without unwinding immediately after a completed
+        # operation write or ledger write, before the next durable step.
+        selected=action.removeprefix("interrupt-")
+        write=r._write_record
+        persist=r._persist_state
+        def write_then_exit(p,record):
+            result=write(p,record)
+            if (selected=="pending" and record["phase"]=="pending" or
+                selected=="installed-intent" and record["phase"]=="installed"):
+                os._exit(73)
+            return result
+        def ledger_then_exit(p,state):
+            result=persist(p,state)
+            if selected=="installed-ledger" and state["requests"][-1]["status"]=="installed":
+                os._exit(73)
+            return result
+        r._write_record=write_then_exit
+        r._persist_state=ledger_then_exit
+        action="receive"
     try:
         if action=="receive":result=r.receive_and_install(project.path,**opts)
         elif action=="cancel":result=r.cancel_pending(project.path,**opts)
@@ -562,6 +586,10 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
                     if line.startswith("TEST_CHILD_FAILURE "):print(line,file=sys.stderr)
                 need(False,role+" child failed")
             return json.loads(cp.stdout)
+        def crash(action):
+            cp=subprocess.run(command("receiver",action),env=child_env(),cwd=root,
+                              stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+            need(cp.returncode==73,"receiver did not exit at selected durable boundary")
         def start_broker():
             ready=root/"station/broker-ready";sock=root/"socket/broker.sock"
             need(not ready.exists() and not sock.exists(),"unexpected broker state")
@@ -613,6 +641,72 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
                         pass  # broker may close before reading the forbidden frame
                 need(count(root/"station/post-count")==count(root/"station/vault-count")==0,
                      "wrong UID reached authority handler")
+                if case in WRITE_CASES:
+                    pending=case=="pending-intent-only"
+                    fault=("pending" if pending else "installed-ledger" if case=="installed-ledger-visible" else "installed-intent")
+                    crash("interrupt-"+fault)
+                    directory=root/"receiver/records/https-receipts"
+                    operation_path,=directory.glob("*.operation.json")
+                    ledger_path=directory/operation_path.name.replace(".operation.json",".credential-ledger.json")
+                    op=load(operation_path)
+                    need(op["phase"]==("pending" if pending else "installed") and not op["acknowledged"],
+                         "unexpected interrupted operation")
+                    need(count(root/"station/post-count")==int(not pending) and
+                         count(root/"station/vault-count")==int(not pending) and
+                         count(root/"station/delivery-count")==int(not pending) and
+                         count(root/"receiver/install-count")==int(not pending),"unexpected pre-recovery effects")
+                    if pending:need(not ledger_path.exists(),"pending intent was not the only record")
+                    elif case=="installed-ledger-visible":need(load(ledger_path)==op["ledger"],"terminal ledger not visible")
+                    else:need(load(ledger_path)!=op["ledger"],"terminal write-ahead boundary not interrupted")
+                    stop(i);stop(b)
+                    (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+                    invalid=case.startswith(("torn-","foreign-"))
+                    if invalid:
+                        damaged=operation_path if case.endswith("operation") else ledger_path
+                        if case.startswith("torn-"):
+                            replace(damaged,b'{"schema":')
+                        elif damaged==operation_path:
+                            foreign=load(damaged);foreign["profile_sha256"]="f"*64;replace(damaged,foreign)
+                        else:
+                            foreign=load(damaged);foreign["host_id"]=str(uuid.uuid4());replace(damaged,foreign)
+                    observed={p.name:p.read_bytes() for p in directory.iterdir() if p.is_file()}
+                    b2=start_broker();i2=start_ingress()
+                    recovery=call("receiver","recover")
+                    posts=count(root/"station/post-count")
+                    if pending or invalid:
+                        need(recovery["status"]=="hold" and call("receiver","receive")["status"]=="hold",
+                             "uncertain or foreign record admitted")
+                        need(count(root/"station/post-count")==posts==int(not pending),"unexpected retransmission")
+                        need(count(root/"station/vault-count")==count(root/"station/delivery-count")==int(not pending)
+                             and count(root/"receiver/install-count")==int(not pending),"unexpected repeated effect")
+                        if pending:
+                            need(load(ledger_path)==op["ledger"] and operation_path.read_bytes()==observed[operation_path.name]
+                                 and load(ledger_path)["rotation_required"],"pending-only intent not reconciled exactly")
+                        else:
+                            need({p.name:p.read_bytes() for p in directory.iterdir() if p.is_file()}==observed,
+                                 "damaged or foreign records modified")
+                    else:
+                        final=operation()
+                        need(recovery["status"]=="installed" and final["acknowledged"] and
+                             final["ack_payload"]==op["ack_payload"] and final["request"]==op["request"] and
+                             final["delivery_metadata"]==op["delivery_metadata"] and load(ledger_path)==op["ledger"],
+                             "terminal write-ahead recovery differs")
+                        snap=call("snapshot")
+                        need(snap["operation_count"]==1 and snap["state"]["requests"][0]["status"]=="installed",
+                             "station terminal state differs")
+                        need(posts==2 and call("receiver","recover")["status"]=="installed" and
+                             count(root/"station/post-count")==posts,"terminal replay caused extra POST")
+                        need(count(root/"station/vault-count")==count(root/"station/delivery-count")==
+                             count(root/"receiver/install-count")==1,"repeated terminal effect")
+                    stop(i2);stop(b2)
+                    (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+                    retained_inventory(root)
+                    return {"case":case,"status":"PASS_DISPOSABLE_WRITE_RECOVERY_ONLY","request_id":op["request"]["request_id"],
+                            "original_terminal_id":(op["ack_payload"] or {}).get("receipt_id"),
+                            "outcome":"hold" if pending or invalid else "installed","pending_intent_reconciled":pending,
+                            "foreign_or_torn_refused":invalid,"posts":posts,"installs":int(not pending),
+                            "vault_reads":int(not pending),"delivery_emissions":int(not pending),
+                            "reboot":"NOT_RUN","native_admission":"SIMULATED","production_activation_authorized":False}
                 first=call("receiver","receive")
                 need(first["status"]=="hold","fault did not interrupt receiver")
                 if case.startswith("cancel"):
@@ -727,6 +821,7 @@ def main():
     os.umask(0o077)
     # Never inherit host configuration, credentials, proxies or Django settings.
     os.environ.clear();os.environ.update(child_env())
+    need(args.case in TERMINAL_CASES or not args.fixture_id,"write-interruption cases use fresh ephemeral fixtures only")
     need(not args.resume_checkpoint_sha256 or args.fixture_id,"resume requires retained fixture ID")
     need(not args.require_reboot or args.resume_checkpoint_sha256,"reboot gate requires resume")
     print(json.dumps(run_case(args.case,args.fixture_id,args.resume_checkpoint_sha256,args.require_reboot),sort_keys=True))
