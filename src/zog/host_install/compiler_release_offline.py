@@ -82,7 +82,16 @@ def verify(profile,root,expected):
     observed={}
     for p in sorted((root/"wheels").iterdir()):
         need(p.is_file() and not p.is_symlink() and p.suffix==".whl","foreign wheel object")
-        n,row,_=audit_wheel(p);need(n not in observed,"duplicate archive");observed[n]=row
+        n,row,members=audit_wheel(p);need(n not in observed,"duplicate archive");observed[n]=row
+        if n in PROFILES[profile]:
+            member=MODULES[n]
+            record,=[k for k in members if k.endswith(".dist-info/RECORD")]
+            reference=m["reference_installed"][n]
+            need(member in members and reference["module"]=="venv/lib/python3.12/site-packages/"+member
+                 and reference["module_sha256"]==sha(members[member])
+                 and reference["record"]=="venv/lib/python3.12/site-packages/"+record
+                 and re.fullmatch("[0-9a-f]{64}",reference["record_sha256"]),
+                 "reference module or RECORD identity differs from archive")
     need(observed==m["wheels"] and {n:r["version"] for n,r in observed.items()}==versions(profile),"wheelhouse differs")
     return m
 
@@ -174,6 +183,8 @@ def install_wheels(profile,runtime,python,bundle,manifest,*,probe_dir):
     site=venv/"lib/python3.12/site-packages"
     need(executable.is_file() and not executable.is_symlink() and site.is_dir(),"missing staged Python 3.12")
     need("include-system-site-packages = false" in (venv/"pyvenv.cfg").read_text().splitlines(),"ambient site packages enabled")
+    need(sha(executable.read_bytes())==sha(Path(python).resolve().read_bytes()),"fresh venv interpreter differs")
+    installer._inventory(Path("/"),runtime)
     baseline={p.name for p in site.glob("*.dist-info")}
     need(all(n.startswith("pip-") for n in baseline) and len(baseline)==1,"unexpected venv bootstrap distribution")
     need(not list(site.glob("*.pth")) and not (site/"sitecustomize.py").exists() and not (site/"usercustomize.py").exists(),"ambient bootstrap import hook")
@@ -205,6 +216,7 @@ def install_wheels(profile,runtime,python,bundle,manifest,*,probe_dir):
         for p in package.rglob("*"):
             need(not p.is_symlink() and (p.is_dir() or p.resolve() in owned),"unexpected namespace member")
     need(not list(site.glob("*.pth")) and not (site/"sitecustomize.py").exists() and not (site/"usercustomize.py").exists(),"unexpected import hook")
+    installer._inventory(Path("/"),runtime)
     run([executable,"-I","-B","-m","pip","--isolated","--disable-pip-version-check","check"])
     probe=r"""
 import importlib,importlib.metadata as md,json,sys,sysconfig
@@ -229,6 +241,7 @@ for role,row in roles.items():
 from zog.root_control.build import authenticated_build_peer
 assert authenticated_build_peer((0,0))==(0,0)
 import zog.image_build.remote_operations
+fixture_record=None
 if "build-record" in roles:
     from zog.image_build.provenance import Provenance,_library
     import zog.build_record as br
@@ -239,8 +252,14 @@ if "build-record" in roles:
     provenance=Provenance(scratch/"state",host_id="fixture-host",project_id="fixture-project",pin=desc)
     assert provenance.library is br and provenance.configuration()["pin"]==desc
     assert (scratch/"state/image-build/build-record/records").is_dir()
+    record=br.make_record("source-selection",dict(package="fixture",pin=desc,
+        upstream=[{"repository":"fixture:catalogue","revision":"1"*40}],
+        archives=[dict(name="fixture-pin",digest=desc["digest"],size=len(pin.read_bytes()))]),
+        gaps=["disposable stage probe only"])
+    fixture_record=provenance.store.put(record)
+    assert provenance.store.get(fixture_record)==record and br.record_id(record)==fixture_record
 print(json.dumps(dict(executable=sys.executable,prefix=sys.prefix,sys_path=sys.path,origins=origins,
-                      provenance_fixture="build-record" in roles),sort_keys=True))
+                      provenance_fixture="build-record" in roles,fixture_record_id=fixture_record),sort_keys=True))
 """
     roles={name:{**selected[name],"version":row["version"]} for name,row in manifest["wheels"].items()}
     probe_result=json.loads(run([executable,"-I","-B","-c",probe,venv,json.dumps(roles),probe_dir],capture=True))

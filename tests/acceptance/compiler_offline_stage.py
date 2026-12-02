@@ -71,6 +71,15 @@ def main():
         with (damaged/"wheels"/filename).open("ab") as f:f.write(b"foreign")
         refuse(release,damaged,digest,opts,"wheel bytes differ")
         assert not (installer.VERSIONS/release).exists()
+        bad_reference=root/"bad-reference";shutil.copytree(bundle,bad_reference)
+        altered=json.loads((bad_reference/"manifest.json").read_bytes())
+        altered["reference_installed"]["root-control"]["module_sha256"]="0"*64
+        raw=offline.canonical(altered);(bad_reference/"manifest.json").write_bytes(raw)
+        refuse(release,bad_reference,offline.sha(raw),opts,"reference module or RECORD identity differs")
+        linked=root/"linked";shutil.copytree(bundle,linked)
+        (linked/"wheels"/filename).unlink();(linked/"wheels"/filename).symlink_to(bundle/"wheels"/filename)
+        refuse(release,linked,digest,opts,"unsafe protected stage input")
+        assert not (installer.VERSIONS/release).exists()
         if a.profile=="fonts":
             missing=root/"missing";shutil.copytree(bundle,missing)
             changed=json.loads((missing/"manifest.json").read_bytes())
@@ -90,6 +99,9 @@ def main():
         assert set(report["installed"])==set(offline.versions(a.profile))
         if a.profile=="fonts":
             assert report["probe"]["origins"]["build-record"]==str(dest/"venv/lib/python3.12/site-packages/zog/build_record/__init__.py")
+            assert report["probe"]["fixture_record_id"].startswith("sha256:")
+        else:
+            assert report["probe"]["fixture_record_id"] is None
         assert (dest/"bin/root-control").read_bytes()==(dest/"venv/bin/root-control").read_bytes()
         assert not (installer.BACKUPS/release).exists()
         receipt=(dest/"offline-stage.json").read_bytes()
