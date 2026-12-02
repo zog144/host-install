@@ -144,3 +144,10 @@ application-side pending/secret/metadata/tombstone reconciliation remain
 separate independent gates. Tests use actual disposable filesystem and
 locks, selected root-control signer code and synthetic key/application
 witness/backing. No native acceptance or fixture start.
+
+
+## Corrected v2 signer successor
+
+Repin exact root-control 363d0ce2f42c41589f8a42e2ee65902fa8527b7e. The installer binds the actual held signer STATE descriptor and each directory, lock, key and journal member mount/device to the existing held owner STATE. The independently approved signer pin and independent descriptor-aware backing and uniqueness observer are required; no v1 fallback. The installer constructs a per-call signer adapter, not a new key or journal. The independent witness callback for this new integration returns the exact unsigned observed payload, not a separately signed ACK. The trusted adapter checks exact original/current payload, signs using the selected actual held raw key descriptor, and checks named inode, public identity and metadata around signature. Only the four live scope descriptors are retained between signer callbacks, never a closed temp member. The signer still independently validates its durable signature and sequence. This is an offline source contract proposal requiring root-control independent review, not authority to give an installer or application process a real key.
+
+Archive-mirror has not yet supplied a selected application recovery adapter. Existing terminal tests therefore still use a synthetic application witness under the original lock. Do not claim application recovery acceptance. The app owner must return authenticated original receipt, exact pending/secret/metadata/tombstone reconciliation, and held-descriptor witness under the same scope. Retain prior v1 signer histories untouched. Actual STATE/key provisioning, custody, runtime and authority writer fencing remain native HOLD.

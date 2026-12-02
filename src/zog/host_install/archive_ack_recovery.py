@@ -415,7 +415,15 @@ class ObservationJournal:
             import base64
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
             body=witness(dict(challenge),number,guard)
-            need(type(body) is dict and set(body)==ipc._ACK_FIELDS-{"signature_ed25519"},
+            expected=dict(schema=ipc.ACK_SCHEMA,kind=expected_kind,
+                **{k:policy[k] for k in ("host_id","registry_id","scope_id","installation_id",
+                    "state_volume_id","boot_id","invocation_id","credential_revision",
+                    "authority_revision","app_source_sha256")},
+                request_id=evidence["transfer"]["request_id"],delivery_id=evidence["transfer"]["delivery_id"],
+                sequence=number,fresh_nonce=challenge["nonce"],
+                witness=dict(status=expected_kind,installed_bytes_verified=expected_kind=="installed"))
+            need(type(body) is dict and set(body)==ipc._ACK_FIELDS-{"signature_ed25519"}
+                 and ipc._canonical(body)==ipc._canonical(expected),
                  "unsigned exact witness payload required")
             current()
             need("key_fd" in held,"missing held signer key")

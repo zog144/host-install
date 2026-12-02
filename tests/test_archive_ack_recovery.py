@@ -539,3 +539,24 @@ def test_terminal_recovery_denies_drift_during_signer_witness(joined_signer,drif
     assert sig.inspect()["high_water"]==1
     assert jnl.inspect()["pending_nonce"]
     t.unchanged()
+
+
+@pytest.mark.parametrize("damage",["same-bytes-key-replacement","foreign-witness"])
+def test_exact_signer_integration_refuses_changed_key_or_payload(joined_signer,damage):
+    t,jnl,sig,s,lock=joined_signer
+    key=sig.path/s.KEY
+    def witness(ch,n,scope):
+        body=t.sign(ch,n,unsigned=True)
+        if damage=="same-bytes-key-replacement":
+            data=key.read_bytes()
+            key.rename(key.with_name("retained-key"))
+            key.write_bytes(data);key.chmod(0o600)
+        else:
+            body["request_id"]=str(uuid.uuid4())
+        return body
+    with pytest.raises((owner.ReceiverHold,s.SignerHold,ValueError,OSError)):
+        jnl.observe_signer(**t.opts,signer=sig,witness=witness)
+    state=json.loads((sig.path/s.NAME).read_bytes())
+    assert state["high_water"]==1 and state["events"][-1]["ack"] is None
+    assert jnl.inspect()["pending_nonce"]
+    t.unchanged()
