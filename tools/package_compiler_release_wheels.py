@@ -111,7 +111,7 @@ def build(profile,companions,out):
     program="import zog.root_control, zog.box_control, zog.image_build, zog.image_build.remote_operations; from zog.root_control.build import authenticated_build_peer; assert authenticated_build_peer((0,0))==(0,0)"
     subprocess.run([str(python),"-I","-B","-c",program],check=True)
     if profile=="fonts":
-        subprocess.run([str(python),"-I","-B","-c","from zog.box_control import runtime_preflight"],check=True)
+        subprocess.run([str(python),"-I","-B","-c","import zog.image_build.box_control_adapter; from zog.box_control.build_jobs import BuildJobs"],check=True)
     launcher=runtime/"venv/bin/root-control"
     need(launcher.is_file() and not launcher.is_symlink() and os.access(launcher,os.X_OK),"missing actual root-control wrapper")
     (runtime/"bin").mkdir(mode=0o700);shutil.copy2(launcher,runtime/"bin/root-control")
