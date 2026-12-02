@@ -40,7 +40,9 @@ class Selection(unittest.TestCase):
                {"dependency_resolution_sha256":"0"*64}]
         for changes in cases:
             with self.subTest(changes=changes):
-                raw=v.canonical({**manifest,**changes})
+                selected={**manifest,**changes}
+                if selected["schema"]==v.SCHEMA:selected.pop("relocation_receipt_sha256")
+                raw=v.canonical(selected)
                 with self.assertRaisesRegex(v.Hold,"selection differs"):
                     v.verify("/must-not-open",raw,v.sha(raw))
 
