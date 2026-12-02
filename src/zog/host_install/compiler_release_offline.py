@@ -214,10 +214,10 @@ assert sys.version_info[:2]==(3,12) and Path(sys.prefix)==prefix
 assert Path(sys.executable)==prefix/"bin/python"
 assert sys.flags.isolated and sys.flags.dont_write_bytecode
 assert Path(sysconfig.get_path("purelib"))==site
-assert all(p and (Path(p).is_relative_to(prefix) or
-                   (Path(p).is_relative_to(Path(sys.base_prefix)/"lib") and
-                    "site-packages" not in Path(p).parts and "dist-packages" not in Path(p).parts))
-           for p in sys.path),sys.path
+stdlib={Path(sysconfig.get_path(k)) for k in ("stdlib","platstdlib")}
+stdlib.update({Path(sys.base_prefix)/"lib/python3.12",Path(sys.base_prefix)/"lib64/python3.12"})
+allowed=stdlib|{p/"lib-dynload" for p in stdlib}|{p.parent/"python312.zip" for p in stdlib}|{site}
+assert all(p and Path(p) in allowed for p in sys.path),sys.path
 roles=json.loads(sys.argv[2]);origins={}
 for role,row in roles.items():
     assert md.version(role)==row["version"]
