@@ -32,7 +32,9 @@ TERMINAL_CASES = ("receipt-before-commit", "receipt-after-commit",
                   "cancel-before-commit", "cancel-after-commit")
 WRITE_CASES = ("pending-intent-only", "installed-intent-only", "installed-ledger-visible",
                "torn-operation", "foreign-operation", "torn-ledger", "foreign-ledger")
-CASES = TERMINAL_CASES + WRITE_CASES
+AUTHORITY_CASES = ("cancel-expired-message-before-commit", "cancel-expired-message-after-commit",
+                   "cancel-expired-authority-after-commit", "cancel-revoked-after-commit")
+CASES = TERMINAL_CASES + WRITE_CASES + AUTHORITY_CASES
 UID = GID = 65534
 TOKEN = b"SYNTHETIC_TEST_ONLY_" + b"A"*32
 PREFIX = "zog-credential-v1-test-"
@@ -216,6 +218,18 @@ def django(root):
     need(settings.HOST_CREDENTIAL_V1_BROKER_ENABLED is False
          and settings.HOST_CREDENTIAL_V1_LIVE_ENABLED is False,"shipped gates changed")
 
+def protocol_clock(root, role):
+    # Advance only the selected canonical protocol clock, not OS/TLS or HTTP
+    # signature time. This simulates elapsed body/authority lifetime explicitly.
+    from types import SimpleNamespace
+    from zog.host_identify import credential_delivery as cd
+    marker = root / role / "protocol-clock.json"
+    if marker.exists():
+        moment = load(marker)["now"]
+        cd.time = SimpleNamespace(time=lambda: moment)
+        return moment
+    return None
+
 def broker(root):
     need(os.geteuid()==0,"broker must run as root")
     django(root)
@@ -226,6 +240,7 @@ def broker(root):
     from zog.station_access.host_registry.models import SecurityGate
     from zog.host_identify import credential_delivery as cd,signatures
     station=root/"station"
+    protocol_clock(root, "station")
     call_command("migrate",verbosity=0,interactive=False)
     SecurityGate.objects.get_or_create(pk=1)
     signer=key(station/"authority-key.pem")
@@ -237,8 +252,12 @@ def broker(root):
     # Explicit synthetic only, in this child process. No durable flag edits.
     settings.HOST_CREDENTIAL_V1_BROKER_ENABLED=True
     settings.HOST_CREDENTIAL_V1_LIVE_ENABLED=True
+    mode = load(station/"authority-test.json")["mode"] if (station/"authority-test.json").exists() else "normal"
     def selected(*,permit_revoked=False):
-        current=cd.verify_authorization(load(station/"authorization.json"),signer.public_key(),
+        envelope = station/"authorization.json"
+        if mode == "stale":
+            envelope = station/"prior-authorization.json"
+        current=cd.verify_authorization(load(envelope),signer.public_key(),
                     expected_issuer=original["issuer"],expected_binding=cd.binding(original))
         need(current["status"]=="approved" or permit_revoked,"synthetic authority revoked")
         return {"authorization_id":local_id},current,signer
@@ -252,6 +271,11 @@ def broker(root):
     authority._identity_and_authorization=selected
     authority._current=current
     authority.legacy._read_local_token=vault
+    if mode == "revoked":
+        # Exercise the actual root-only signed authority reconciliation.
+        status, revision = authority.reconcile_reviewed_authorization()
+        need((status, revision) == ("revoked", original["revision"]+1), "revocation not reconciled")
+        save(station/"revocation-reconciled.json", {"status":status,"revision":revision})
     real_handle=authority.handle
     real_save=authority.store._save
     def save_fault(row,auth,state):
@@ -268,7 +292,19 @@ def broker(root):
         value=json.loads(body)
         nonce,_=signatures.verify(original["issuer"]+route,"POST",headers,body,host,value["host_id"])
         save(station/("nonce-"+str(count(station/"post-count"))),{"nonce":nonce,"route":route})
-        status,data=real_handle(route,headers,body)
+        # Nonsecret terminal evidence only; never persist delivery bodies.
+        if route != PATH:
+            save(station/("terminal-"+str(count(station/"post-count"))),value)
+        try:
+            status,data=real_handle(route,headers,body)
+        except Exception as exc:
+            # Record only an allowlisted refusal code in this synthetic fixture.
+            code=str(exc)
+            allowed={"invalid-cancel-lifetime","invalid-authorization-lifetime",
+                     "synthetic authority revoked","authorization-rollback"}
+            if code in allowed:
+                save(station/("denied-"+str(count(station/"post-count"))),{"code":code})
+            raise
         if status==200:bump(station/"delivery-count")
         return status,data
     authority.handle=handle
@@ -341,6 +377,10 @@ def receiver(root,action):
     from zog.root_control.issuer_receipt_common import CredentialReceiptDenied
     from zog.host_identify import credential_delivery as cd,signatures
     data=root/"receiver"
+    moment=protocol_clock(root,"receiver")
+    if moment is not None:
+        from types import SimpleNamespace
+        r.time=SimpleNamespace(time=lambda:moment)
     original=load(data/"original.json")
     local=load(data/"local-approval.json")
     project=r.Project(data/"project")
@@ -409,7 +449,20 @@ def receiver(root,action):
         r._persist_state=ledger_then_exit
         action="receive"
     try:
-        if action=="receive":result=r.receive_and_install(project.path,**opts)
+        if action in ("probe-original-cancel", "probe-fresh-cancel"):
+            # Independently sign the retained body without the client-side
+            # cancellation validator, solely to exercise the actual sender's
+            # rejection. The regular recovery path still uses prepare_cancel.
+            op=r._operation(project)
+            payload=op["ack_payload"]
+            if action=="probe-fresh-cancel":
+                now=int(time.time())
+                payload=dict(payload,created_at=now,expires_at=now+60)
+            prepared=signatures.sign(original["issuer"]+r.CANCEL_PATH,cd.canonical(payload),
+                                     host,payload["host_id"])
+            r._post(profile,prepared,expected_status=204)
+            result={"status":"unexpected-acceptance"}
+        elif action=="receive":result=r.receive_and_install(project.path,**opts)
         elif action=="cancel":result=r.cancel_pending(project.path,**opts)
         else:
             op=r._operation(project)
@@ -428,8 +481,46 @@ def snapshot(root):
     need(TOKEN not in stored and base64.b64encode(TOKEN) not in stored,"secret persisted in station")
     nonces=list(ReplayRecord.objects.values_list("nonce",flat=True))
     print(json.dumps({"state":row.state,"operation_count":HttpsCredentialV1Operation.objects.count(),
-                      "nonces":nonces,"pid":os.getpid()}))
+                      "operation_request_id":str(op.request_id),"request":op.request,
+                      "delivery_metadata":op.delivery_metadata,"authorization_sha256":row.authorization_sha256,
+                      "nonces":sorted(nonces),"pid":os.getpid()}))
     connections.close_all()
+
+def station_evidence(snap):
+    return {k:v for k,v in snap.items() if k!="pid"}
+
+def agree_terminal(op, snap, original_delivery=None):
+    """Correlate actual ORM operation and ledger, not just status strings."""
+    row,=snap["state"]["requests"]
+    local,=op["ledger"]["requests"]
+    request=op["request"]
+    need(snap["operation_count"]==1 and snap["operation_request_id"]==request["request_id"]
+         and snap["request"]==request and row["request_id"]==local["request_id"]==request["request_id"],
+         "station and receiver request differ")
+    meta=snap["delivery_metadata"]
+    need(meta["request_id"]==request["request_id"] and meta["delivery_id"]==row["delivery_id"],
+         "station delivery identity differs")
+    if original_delivery is not None:
+        need(meta==original_delivery,"original station delivery metadata changed")
+    for k in ("authorization_revision","credential_revision","action","previous_delivery_id"):
+        need(row[k]==local[k]==request[k],"request revision or action differs")
+    if op["phase"]=="installed":
+        need(row["status"]==local["status"]=="installed"
+             and meta==op["delivery_metadata"]
+             and row["delivery_id"]==local["delivery_id"]==op["ack_payload"]["delivery_id"]
+             and row["receipt_id"]==local["receipt_id"]==op["ack_payload"]["receipt_id"]
+             and row["cancel_id"] is None and local["cancel_id"] is None
+             and snap["state"]["rotation_required"] is False and op["ledger"]["rotation_required"] is False,
+             "installation identity or rotation differs")
+    else:
+        # The signed delivery response was lost: station knows its delivery
+        # ID; the receiver has no authenticated delivery metadata to compare.
+        need(row["status"]=="cancelled-after-delivery" and local["status"]=="cancelled"
+             and row["cancel_id"]==local["cancel_id"]==op["ack_payload"]["cancel_id"]
+             and row["receipt_id"] is None and local["receipt_id"] is None
+             and local["delivery_id"] is None and not op["delivery_metadata"]
+             and snap["state"]["rotation_required"] is True and op["ledger"]["rotation_required"] is True,
+             "cancellation identity or conservative rotation differs")
 
 def child_env():
     return {"PATH":"/usr/bin:/bin","HOME":"/nonexistent","LANG":"C.UTF-8"}
@@ -694,6 +785,7 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
                         snap=call("snapshot")
                         need(snap["operation_count"]==1 and snap["state"]["requests"][0]["status"]=="installed",
                              "station terminal state differs")
+                        agree_terminal(final,snap)
                         need(posts==2 and call("receiver","recover")["status"]=="installed" and
                              count(root/"station/post-count")==posts,"terminal replay caused extra POST")
                         need(count(root/"station/vault-count")==count(root/"station/delivery-count")==
@@ -738,6 +830,118 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
                      op["request"]["request_id"]==retained["original_request_id"],
                      "retained terminal differs")
                 first_nonce=retained["first_nonce"]
+            if case in AUTHORITY_CASES:
+                # Fresh ephemeral fixtures only. Never edit persistent
+                # checkpoint contents or change the signed original expiry.
+                need(not retained and not fixture_id,"authority tests must be ephemeral")
+                replace(root/"station/fault.json",{"terminal":"receipt","before":False})
+                replace(root/"ingress/fault.json",{"drop_delivery":False,"drop_terminal":False})
+                original_cancel=op["ack_payload"]
+                initial=station_evidence(before)
+                original_delivery=before["delivery_metadata"]
+                old_nonce=first_nonce
+                expired_message="expired-message" in case
+                expired_authority="expired-authority" in case
+                if expired_message or expired_authority:
+                    moment=(original_cancel["expires_at"] if expired_message else original["expires_at"])+120
+                    save(root/"station/protocol-clock.json",{"now":moment})
+                    if expired_message:
+                        need(moment<original["expires_at"],"authority must still be current")
+                        save(root/"receiver/protocol-clock.json",{"now":moment})
+                else:
+                    # Station retains a higher signed revocation; receiver
+                    # retains its original independently signed approval.
+                    p=root/"station/authorization.json"
+                    save(root/"station/prior-authorization.json",p.read_bytes())
+                    revoked=dict(original,status="revoked",revision=original["revision"]+1,
+                                 revoked_at=int(time.time()))
+                    replace(p,cd.sign_authorization(revoked,key(root/"station/authority-key.pem")))
+                    save(root/"station/authority-test.json",{"mode":"revoked"})
+                b2=start_broker();i2=start_ingress()
+                if expired_message:
+                    need(call("receiver","probe-original-cancel")["status"]=="hold","expired original accepted")
+                    need(load(root/"station/denied-3")["code"]=="invalid-cancel-lifetime",
+                         "not original cancellation expiry refusal")
+                    need(station_evidence(call("snapshot"))==initial,"expired body modified durable sender")
+                    need(call("receiver","recover")["status"]=="cancelled","renewed cancel failed")
+                    final=operation(); snap=call("snapshot")
+                    need(final["acknowledged"] and final["ack_payload"]==original_cancel and
+                         final["send_payload"]==dict(original_cancel,created_at=moment,expires_at=moment+60),
+                         "renewal changed more than validity")
+                    need(load(root/"station/terminal-3")==original_cancel and
+                         load(root/"station/terminal-4")==final["send_payload"],"wire cancellation differs")
+                    n3=load(root/"station/nonce-3")["nonce"];n4=load(root/"station/nonce-4")["nonce"]
+                    need(len({old_nonce,n3,n4})==3 and n3 not in snap["nonces"] and n4 in snap["nonces"],
+                         "expiry nonce outcome differs")
+                    agree_terminal(final,snap,original_delivery)
+                    need(call("receiver","recover")["status"]=="cancelled" and
+                         count(root/"station/post-count")==4,"renewal repeated POST")
+                    outcome="renewed"
+                elif expired_authority:
+                    # The original body may still be current in real time,
+                    # but the station's protocol authority clock is expired.
+                    need(call("receiver","recover")["status"]=="hold","expired station authority admitted")
+                    need(load(root/"station/denied-3")["code"]=="invalid-authorization-lifetime",
+                         "not signed authority expiry refusal")
+                    need(station_evidence(call("snapshot"))==initial,"expired authority mutated sender")
+                    need(operation()==op,"expired station authority changed receiver")
+                    save(root/"receiver/protocol-clock.json",{"now":moment})
+                    need(call("receiver","recover")["status"]=="hold" and
+                         count(root/"station/post-count")==3 and operation()==op,
+                         "expired local authority reached sender or changed operation")
+                    snap=call("snapshot"); final=operation()
+                    agree_terminal(final,snap,original_delivery)
+                    outcome="authority-expired-hold"
+                else:
+                    need(load(root/"station/revocation-reconciled.json")==
+                         {"status":"revoked","revision":original["revision"]+1},"signed revocation not durable")
+                    revoked_snap=call("snapshot")
+                    expected=dict(before["state"],authorization_status="revoked",
+                                  authorization_revision=original["revision"]+1)
+                    need(revoked_snap["state"]==expected and
+                         revoked_snap["authorization_sha256"]==cd.digest(revoked) and
+                         revoked_snap["request"]==before["request"] and
+                         revoked_snap["delivery_metadata"]==original_delivery and
+                         revoked_snap["nonces"]==before["nonces"],"revocation changed original operation")
+                    need(call("receiver","recover")["status"]=="hold" and
+                         load(root/"station/denied-3")["code"]=="synthetic authority revoked",
+                         "revoked authority admitted")
+                    need(station_evidence(call("snapshot"))==station_evidence(revoked_snap) and operation()==op,
+                         "revocation refusal mutated records")
+                    stop(i2);stop(b2)
+                    (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+                    # Simulate a stale signed approved context without
+                    # replacing the persisted revoked envelope or ledger.
+                    replace(root/"station/authority-test.json",{"mode":"stale"})
+                    b2=start_broker();i2=start_ingress()
+                    need(call("receiver","recover")["status"]=="hold" and
+                         load(root/"station/denied-4")["code"]=="authorization-rollback",
+                         "stale authority bypassed durable revocation")
+                    snap=call("snapshot");final=operation()
+                    need(station_evidence(snap)==station_evidence(revoked_snap) and final==op and
+                         count(root/"station/post-count")==4,"stale authority mutated original state")
+                    agree_terminal(final,snap,original_delivery)
+                    outcome="revoked-hold"
+                if not expired_message:
+                    need(not final["acknowledged"],"refused terminal became acknowledged")
+                    for n in range(3,count(root/"station/post-count")+1):
+                        need(load(root/"station/nonce-"+str(n))["nonce"] not in snap["nonces"],
+                             "denied nonce committed")
+                need(count(root/"station/vault-count")==count(root/"station/delivery-count")==1
+                     and count(root/"receiver/install-count")==0,"authority recovery repeated release/install")
+                stop(i2);stop(b2)
+                (root/"socket/broker.sock").unlink();(root/"station/broker-ready").unlink()
+                retained_inventory(root)
+                return {"case":case,"status":"PASS_DISPOSABLE_AUTHORITY_RECOVERY_ONLY",
+                        "outcome":outcome,"request_id":op["request"]["request_id"],
+                        "cancel_id":original_cancel["cancel_id"],"station_delivery_id":original_delivery["delivery_id"],
+                        "receiver_delivery_id":None,"station_rotation":snap["state"]["rotation_required"],
+                        "receiver_rotation":final["ledger"]["rotation_required"],
+                        "station_authorization_status":snap["state"]["authorization_status"],
+                        "station_authorization_revision":snap["state"]["authorization_revision"],
+                        "posts":count(root/"station/post-count"),"vault_reads":1,"delivery_emissions":1,"installs":0,
+                        "protocol_clock_simulated":expired_message or expired_authority,
+                        "reboot":"NOT_RUN","native_admission":"SIMULATED","production_activation_authorized":False}
             replace(root/"station/fault.json",{"terminal":"receipt","before":False})
             replace(root/"ingress/fault.json",{"drop_delivery":False,"drop_terminal":False})
             b2=start_broker();i2=start_ingress()
@@ -748,9 +952,11 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
             snap=call("snapshot")
             need(snap["operation_count"]==1 and snap["state"]["requests"][0]["status"]==want,
                  "wrong durable station result")
+            agree_terminal(final,snap)
             nonce=load(root/"station/nonce-3")["nonce"]
             need(nonce!=first_nonce and nonce in snap["nonces"],"fresh nonce missing")
             posts=count(root/"station/post-count")
+            need(posts==3,"unexpected terminal POST count")
             need(call("receiver","recover")["status"]==expect and
                  count(root/"station/post-count")==posts,"confirmed recovery sent another POST")
             installs=int(expect=="installed")
