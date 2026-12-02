@@ -1,0 +1,51 @@
+name: Issuer receiver successor verifier
+on:
+  push:
+    branches: [regular/issuer-receiver-successor-verifier-20261202]
+  pull_request:
+    paths:
+      - tools/verify_issuer_receiver_successor_capsule.py
+      - tools/prepare_issuer_receiver_successor_diagnostic.py
+      - tests/test_issuer_receiver_successor_capsule.py
+      - .github/workflows/issuer-receiver-successor-verifier.yml
+permissions:
+  contents: read
+jobs:
+  successor:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: dc5838514ec4c35ebd6681ab593230e2e983eb3f
+          path: successor
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Exact selected source and predecessor refusal
+        env:
+          ROOT_CONTROL_SUCCESSOR_SOURCE: ${{ github.workspace }}/successor
+        run: |
+          test "$(git -C successor rev-parse HEAD)" = dc5838514ec4c35ebd6681ab593230e2e983eb3f
+          python -B tests/test_issuer_receiver_successor_capsule.py -v
+          sha256sum tools/verify_issuer_receiver_successor_capsule.py tools/prepare_issuer_receiver_successor_diagnostic.py
+      - name: Retain reviewed source for offline diagnostic verification
+        if: matrix.python == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: successor-verifier-source-only
+          path: |
+            tools/verify_issuer_receiver_successor_capsule.py
+            tools/verify_issuer_receiver_capsule.py
+            tools/prepare_issuer_receiver_successor_diagnostic.py
+            tests/test_issuer_receiver_successor_capsule.py
+          if-no-files-found: error
+          retention-days: 14
