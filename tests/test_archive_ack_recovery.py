@@ -474,3 +474,60 @@ def test_same_device_bind_mount_is_not_original_open_file(guarded_target,member)
             with pytest.raises(owner.ReceiverHold):jnl.observe(**t.opts,attest=witness)
     finally:subprocess.run(["umount",str(path)],check=True)
     t.unchanged()
+
+
+@pytest.mark.parametrize("boundary",["before-parent-fsync","after-parent-fsync","lost-response"])
+def test_terminal_recovery_after_sync_or_response_loss(joined_signer,boundary):
+    from zog.host_install import archive_terminal_recovery as terminal
+    t,jnl,sig,s,lock=joined_signer
+    receipt,path=original_receipt(t,lock)
+    args=dict(policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+              witness=lambda ch,n,guard:t.sign(ch,n),request=t.req,signed_delivery=t.signed_delivery,
+              receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+              verify_application=lambda *_:None)
+    pid=os.fork()
+    if pid==0:
+        real=os.fsync
+        root_inode=t.path.stat().st_ino
+        def interrupted(fd):
+            selected=(boundary!="lost-response" and os.fstat(fd).st_ino==root_inode and
+                      json.loads(t.ledger.read_bytes())["phase"]=="installed")
+            if selected and boundary=="before-parent-fsync":os._exit(73)
+            real(fd)
+            if selected and boundary=="after-parent-fsync":os._exit(73)
+        os.fsync=interrupted
+        try:terminal.recover(jnl,**args)
+        except BaseException:os._exit(74)
+        os._exit(73 if boundary=="lost-response" else 75)
+    _,status=os.waitpid(pid,0)
+    assert os.waitstatus_to_exitcode(status)==73
+    retained=t.ledger.read_bytes();inode=t.ledger.stat().st_ino
+    old=sig.inspect()["high_water"]
+    recovered=terminal.recover(jnl,**args)
+    assert recovered["receipt_id"]==receipt["receipt_id"] and recovered["sequence"]>old
+    assert t.ledger.read_bytes()==retained and t.ledger.stat().st_ino==inode
+
+
+@pytest.mark.parametrize("drift",["boot","signed-revocation","live"])
+def test_terminal_recovery_denies_drift_during_signer_witness(joined_signer,drift):
+    from zog.host_install import archive_terminal_recovery as terminal
+    t,jnl,sig,s,lock=joined_signer
+    receipt,path=original_receipt(t,lock)
+    def witness(ch,n,guard):
+        ack=t.sign(ch,n)
+        if drift=="boot":t.opts["policy"]["boot_id"]=str(uuid.uuid4())
+        elif drift=="signed-revocation":
+            newer=dict(t.auth,revision=t.auth["revision"]+1,status="revoked",
+                       revoked_at=t.opts["authority"]["now"])
+            t.opts["authority"]["signed_authorization"]=cd.sign_authorization(newer,t.authority)
+            t.opts["policy"]["authority_revision"]=newer["revision"]
+        else:t.gates["live"]=False
+        return ack
+    with pytest.raises((owner.ReceiverHold,ipc.ArchiveIpcHold,ValueError)):
+        terminal.recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+              witness=witness,request=t.req,signed_delivery=t.signed_delivery,
+              receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+              verify_application=lambda *_:None)
+    assert sig.inspect()["high_water"]==1
+    assert jnl.inspect()["pending_nonce"]
+    t.unchanged()
