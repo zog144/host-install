@@ -925,7 +925,7 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
                 if not expired_message:
                     need(not final["acknowledged"],"refused terminal became acknowledged")
                     for n in range(3,count(root/"station/post-count")+1):
-                        need(load(root/"station/nonce-"+str(n))["nonce"] not in snap["nonces"],
+                        need(load(root/"station"/("nonce-"+str(n)))["nonce"] not in snap["nonces"],
                              "denied nonce committed")
                 need(count(root/"station/vault-count")==count(root/"station/delivery-count")==1
                      and count(root/"receiver/install-count")==0,"authority recovery repeated release/install")
