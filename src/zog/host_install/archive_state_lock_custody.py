@@ -80,7 +80,7 @@ class StateLockCustody:
         self.backing=verify_backing
 
     @contextmanager
-    def hold(self):
+    def hold(self, owner_fds=None):
         with ExitStack() as stack:
             opened={}
             def track(fd):
@@ -114,6 +114,14 @@ class StateLockCustody:
                 need(False,"original app lock is busy")
             def guard():
                 self.backing()
+                if owner_fds is not None:
+                    from . import archive_provider_receiver as receiver
+                    directory,owner_lock,marker=owner_fds
+                    selected=opened[self.pin['owner']]
+                    need(identity(os.fstat(directory))==identity(os.fstat(selected)) and
+                         mount_id(directory)==mount_id(selected),"held owner directory differs from selected STATE")
+                    receiver._named_fd(directory,'archive-provider.lock',owner_lock)
+                    receiver._named_fd(directory,'archive-provider-lock-identity.json',marker)
                 for path,fd in opened.items():
                     check(fd,path)
                     if path!="/":
@@ -132,6 +140,27 @@ class StateLockCustody:
                         need(mount_id(fd)==state_mount and os.fstat(fd).st_dev==os.fstat(state).st_dev,
                              "foreign nested STATE mount")
                 need(mount_id(root)==root_mount,"root mount changed")
+            def verify_app_member(member,name):
+                # The original app lock's parent is the selected data
+                # directory. The app owner must use this exact open directory
+                # and member descriptor, not a parallel path lookup.
+                need(type(name) is str and name not in ("",".","..") and "/" not in name,
+                     "invalid selected application member")
+                parent=opened[str(Path(self.pin["app_lock"]).parent)]
+                guard()
+                held=os.fstat(member)
+                need(stat.S_ISREG(held.st_mode) and held.st_nlink==1 and
+                     mount_id(member)==mount_id(parent) and held.st_dev==os.fstat(parent).st_dev and
+                     (held.st_uid,held.st_gid)==(self.pin["app_uid"],self.pin["app_gid"]) and
+                     stat.S_IMODE(held.st_mode)==0o600,"foreign application member")
+                named=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=parent)
+                try:
+                    need(identity(os.fstat(named))==identity(held) and mount_id(named)==mount_id(member),
+                         "application member differs from held object")
+                finally:os.close(named)
+                guard()
+            guard.app_directory_fd=opened[str(Path(self.pin["app_lock"]).parent)]
+            guard.verify_app_member=verify_app_member
             guard()
             yield guard
             guard()
