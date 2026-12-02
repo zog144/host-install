@@ -20,6 +20,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("profile",choices=offline.PROFILES)
     p.add_argument("bundle",type=Path)
+    p.add_argument("--reviewed-wheelhouse",action="store_true")
     a=p.parse_args()
     assert Path("/.dockerenv").is_file() and os.geteuid()==0
     active=installer.UNIT_DIR/offline.SERVICE
@@ -53,7 +54,8 @@ def main():
             body=f"[Service]\nExecStart={installer.VERSIONS/rid/'bin/root-control'}\n".encode()
             unit.write_bytes(body)
             return dict(python=str(python),python_sha256=python_sha,unit_template=unit,unit_sha256=offline.sha(body),
-                        dropins_directory=drops,dropins_sha256=drop_hash,runner=manager)
+                        dropins_directory=drops,dropins_sha256=drop_hash,runner=manager,
+                        reviewed=a.reviewed_wheelhouse)
         def refuse(rid,path,hash_,opts,why):
             try:offline.stage(a.profile,rid,path,hash_,**opts)
             except (ValueError,installer.CompilerInstallerHold, OSError) as e:
@@ -61,7 +63,8 @@ def main():
             else:raise AssertionError("unexpected stage success: "+why)
         old_tree=installer._inventory(Path("/"),previous)
         opts=inputs(release)
-        refuse(release,bundle,"0"*64,opts,"independent manifest digest")
+        refuse(release,bundle,"0"*64,opts,"independently selected package run"
+               if a.reviewed_wheelhouse else "independent manifest digest")
         assert not (installer.VERSIONS/release).exists()
         refuse(release,bundle,digest,{**opts,"unit_sha256":"0"*64},"reviewed unit bytes")
         refuse(release,bundle,digest,{**opts,"dropins_sha256":"0"*64},"reviewed drop-in")
@@ -75,7 +78,8 @@ def main():
         altered=json.loads((bad_reference/"manifest.json").read_bytes())
         altered["reference_installed"]["root-control"]["module_sha256"]="0"*64
         raw=offline.canonical(altered);(bad_reference/"manifest.json").write_bytes(raw)
-        refuse(release,bad_reference,offline.sha(raw),opts,"reference module or RECORD identity differs")
+        refuse(release,bad_reference,offline.sha(raw),opts,"independently selected package run"
+               if a.reviewed_wheelhouse else "reference module or RECORD identity differs")
         linked=root/"linked";shutil.copytree(bundle,linked)
         (linked/"wheels"/filename).unlink();(linked/"wheels"/filename).symlink_to(bundle/"wheels"/filename)
         refuse(release,linked,digest,opts,"unsafe protected stage input")
@@ -87,13 +91,23 @@ def main():
             (missing/"wheels"/wheel["filename"]).unlink()
             changed["sources"].pop("build-record");changed["reference_installed"].pop("build-record")
             raw=offline.canonical(changed);(missing/"manifest.json").write_bytes(raw)
-            refuse(release,missing,offline.sha(raw),opts,"incomplete wheel set")
+            refuse(release,missing,offline.sha(raw),opts,"independently selected package run"
+                   if a.reviewed_wheelhouse else "incomplete wheel set")
             assert not (installer.VERSIONS/release).exists()
         report=offline.stage(a.profile,release,bundle,digest,**opts)
         dest=installer.VERSIONS/release
         assert report["installed_tree_sha256"]==installer._inventory(Path("/"),dest)
         assert report["stage_receipt_sha256"]==offline.sha((dest/"offline-stage.json").read_bytes())
         assert report["execution_authorized"] is False and report["installed_selection_reviewed"] is False
+        if a.reviewed_wheelhouse:
+            assert report["schema"]==offline.REVIEWED_STAGE_SCHEMA
+            assert report["independent_wheelhouse"]["run_id"]==offline.REVIEWED_RUN
+            assert report["independent_wheelhouse"]["artifact_id"]==offline.REVIEWED_PROFILES[a.profile][1]
+            with installer._lock(Path("/")):
+                assert offline.read_reviewed_stage(a.profile,release,report["stage_receipt_sha256"],
+                         report["installed_tree_sha256"])==json.loads((dest/"offline-stage.json").read_bytes())
+        else:
+            assert report["schema"]==offline.STAGED_SCHEMA and "independent_wheelhouse" not in report
         assert report["probe"]["executable"]==str(dest/"venv/bin/python")
         assert report["probe"]["provenance_fixture"]==(a.profile=="fonts")
         assert set(report["installed"])==set(offline.versions(a.profile))
