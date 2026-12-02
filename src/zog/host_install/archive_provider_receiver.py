@@ -201,10 +201,10 @@ class OfflineArchiveReceiver:
         for name, original in (("archive-provider.lock", lock),
                                ("archive-provider-lock-identity.json", marker)):
             held = _safe_fd(original)
-            _named_fd(fd,name,original)
             named = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
                 _hold("receiver writer identity replaced")
+            _named_fd(fd,name,original)
         current_fd=os.open(self.directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try:
             _same_mount(fd,current_fd)
