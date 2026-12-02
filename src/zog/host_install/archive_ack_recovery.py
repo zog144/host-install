@@ -51,7 +51,7 @@ def sha(value):
          all(c in "0123456789abcdef" for c in value), "invalid ACK digest")
 
 
-def read(fd):
+def read(fd, *, sync=False):
     # Reject FIFO/device/symlink/hardlink and noncanonical or changing bytes.
     try:
         member = os.open(NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
@@ -60,6 +60,7 @@ def read(fd):
         return None
     try:
         before = receiver._safe_fd(member)
+        receiver._named_fd(fd,NAME,member)
         need(0 < before.st_size <= receiver.MAX_LEDGER and
              before.st_dev == os.fstat(fd).st_dev, "invalid journal backing/size")
         raw = bytearray()
@@ -71,6 +72,8 @@ def read(fd):
         def witness(st):
             return (st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_gid,st.st_nlink,
                     st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if sync:os.fsync(member)
+        receiver._named_fd(fd,NAME,member)
         named = os.stat(NAME, dir_fd=fd, follow_symlinks=False)
         need(witness(before) == witness(os.fstat(member)) == witness(named)
              and len(raw) == before.st_size, "ACK journal replaced while reading")
@@ -148,7 +151,7 @@ class ObservationJournal:
     def _locked(self):
         fds = self.owner._open()
         try:
-            with (self.state_custody.hold() if self.state_custody is not None
+            with (self.state_custody.hold(fds) if self.state_custody is not None
                   else nullcontext(lambda:None)) as app_guard:
                 def guard():
                     self.owner._guard(*fds)
@@ -158,8 +161,11 @@ class ObservationJournal:
                     app_guard()
                     self.custody()
                     self.owner._guard(*fds)
+                if self.state_custody is not None:
+                    guard.app_directory_fd=app_guard.app_directory_fd
+                    guard.verify_app_member=app_guard.verify_app_member
                 guard()
-                state = receiver._load(fds[0])
+                state = receiver._load(fds[0],sync=True)
                 evidence = original(state)
                 need(digest(evidence) == self.pin["original_evidence_sha256"],
                      "foreign original delivery")
@@ -231,7 +237,7 @@ class ObservationJournal:
     def _save(self, fd, value, evidence, guard):
         self._validate(value,evidence)
         guard()
-        receiver._write(fd, NAME, value)  # one atomic replacement + parent fsync
+        receiver._write(fd, NAME, value,guard=guard)  # one atomic replacement + parent fsync
         guard()
         need(read(fd) == value, "ACK journal readback differs")
 
@@ -337,6 +343,90 @@ class ObservationJournal:
             return self._accept_locked(*locked,ack=ack,policy=policy,
                          expected_kind=expected_kind,authority=authority)
 
+    def _signer_context(self,locked,challenge,policy,kind,authority):
+        fd,state,evidence,guard=locked
+        def current():
+            guard()
+            need(receiver._load(fd,sync=True)==state,"owner state changed")
+            value=self._load(fd,evidence)
+            need(value["events"] and value["events"][-1]["status"]=="pending"
+                 and value["events"][-1]["challenge"]==challenge,
+                 "durable pending signer challenge differs")
+            auth=self._current(state,evidence,policy,kind,authority)
+            need(challenge["policy_sha256"]==digest(policy) and
+                 challenge["authority_sha256"]==digest(auth) and
+                 challenge["owner_sha256"]==digest(state),"signer context changed")
+            guard()
+            return auth
+        def closed(nonce):
+            current()
+            value=self._load(fd,evidence)
+            need(any(e["challenge"]["nonce"]==nonce and e["status"] in ("accepted","retired")
+                     for e in value["events"]),"previous signer nonce not closed")
+        return current,closed
+
+    def _observe_signer_locked(self,locked,*,policy,expected_kind,authority,signer,witness):
+        fd,state,evidence,guard=locked
+        challenge=self._begin_locked(*locked,policy=policy,expected_kind=expected_kind,authority=authority)
+        current,closed=self._signer_context(locked,challenge,policy,expected_kind,authority)
+        auth=current()
+        # Trusted adapter supplies exact independently selected signer and
+        # key/runtime observer; callback receives the original app data fd
+        # and must use verify_app_member on the actual bytes it witnesses.
+        def sign(number):
+            current()
+            ack=witness(dict(challenge),number,guard)
+            current()
+            return ack
+        ack=signer.attest(challenge=challenge,policy=policy,authority=auth,
+                 owner_ledger=state,original_transfer=evidence["transfer"],
+                 verify_context=current,verify_previous_closed=closed,witness=sign)
+        current()
+        return self._accept_locked(*locked,ack=ack,policy=policy,
+                                   expected_kind=expected_kind,authority=authority)
+
+    def observe_signer(self,*,policy,expected_kind,authority,signer,witness):
+        """Root-control signer acquired last; no path-based owner reopen."""
+        need(self.state_custody is not None and callable(witness),"selected custody and witness required")
+        with self._locked() as locked:
+            return self._observe_signer_locked(locked,policy=policy,expected_kind=expected_kind,
+                                               authority=authority,signer=signer,witness=witness)
+
+    def recover_signer_publication(self,*,policy,expected_kind,authority,signer):
+        """Recover exact complete pre-rename signer successor, no ACK replay.
+        Retire the receiver challenge only after the signer barrier returns.
+        """
+        need(self.state_custody is not None,"selected custody required")
+        with self._locked() as locked:
+            fd,state,evidence,guard=locked
+            value=self._load(fd,evidence)
+            need(value["events"] and value["events"][-1]["status"]=="pending","no pending signer challenge")
+            challenge=value["events"][-1]["challenge"]
+            current,_=self._signer_context(locked,challenge,policy,expected_kind,authority)
+            def verify(event):
+                auth=current()
+                payload=event["payload"]
+                need(event["challenge"]==challenge and payload["kind"]==expected_kind and
+                     payload["fresh_nonce"]==challenge["nonce"] and
+                     payload["request_id"]==evidence["transfer"]["request_id"] and
+                     payload["delivery_id"]==evidence["transfer"]["delivery_id"] and
+                     payload["sequence"]>=challenge["minimum_sequence"],
+                     "foreign signer successor")
+                for name in ("host_id","registry_id","scope_id","installation_id","state_volume_id",
+                             "boot_id","invocation_id","credential_revision","authority_revision","app_source_sha256"):
+                    need(payload[name]==policy[name],"foreign signer successor context")
+                if event["ack"] is not None:
+                    ipc.verify_native_signed_ack(event["ack"],policy=policy,transfer=evidence["transfer"],
+                        expected_kind=expected_kind,fresh_nonce=challenge["nonce"],
+                        minimum_sequence=challenge["minimum_sequence"],attester_public_key=self.key,
+                        original_evidence=evidence,current_authorization=auth,owner_ledger=state)
+                current()
+            signer.recover_publication(verify_pending_transition=verify)
+            current()
+            value["events"][-1]["status"]="retired"
+            self._save(fd,value,evidence,guard)
+            return self._summary(value,state)
+
     @staticmethod
     def _summary(value,state):
         return dict(status="observation-journal-only",last_accepted=value["last_accepted"],
@@ -353,6 +443,8 @@ class ObservationJournal:
             value=self._load(fd,evidence)
             # If replacement was visible but its parent fsync was interrupted,
             # reestablish durability before returning an accepted high-water.
+            need(read(fd,sync=True)==value and receiver._load(fd,sync=True)==state,
+                 "durable observation readback differs")
             os.fsync(fd)
             guard()
             return self._summary(value,state)
