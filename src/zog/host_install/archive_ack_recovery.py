@@ -392,7 +392,9 @@ class ObservationJournal:
             guard.verify_signer_state(**fds)
             signer.custody(**fds)
             guard.verify_signer_state(**fds)
-            held.clear();held.update(fds)
+            # Only the four scope descriptors survive each member publication.
+            # A transient journal member is closed by the signer on return.
+            held.clear();held.update({**fds,"member_fd":None,"member_name":None})
         bound=type(signer)(path,pin,digest(pin),public_key=self.key,verify_custody=custody)
         return bound,held
 
@@ -419,9 +421,21 @@ class ObservationJournal:
             need("key_fd" in held,"missing held signer key")
             guard.verify_signer_state(**held)
             signer.custody(**held)
-            raw=os.pread(held["key_fd"],33,0)
+            key_fd=held["key_fd"];directory_fd=held["directory_fd"]
+            receiver._named_fd(directory_fd,"signer-key.raw",key_fd)
+            before=os.fstat(key_fd)
+            raw=os.pread(key_fd,33,0)
             need(len(raw)==32,"invalid held signer key")
-            signature=Ed25519PrivateKey.from_private_bytes(raw).sign(ipc.ACK_DOMAIN+ipc._canonical(body))
+            private=Ed25519PrivateKey.from_private_bytes(raw)
+            from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
+            need(private.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)==self.key,
+                 "held signer public identity differs")
+            signature=private.sign(ipc.ACK_DOMAIN+ipc._canonical(body))
+            receiver._named_fd(directory_fd,"signer-key.raw",key_fd)
+            after=os.fstat(key_fd)
+            need((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)==
+                 (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns),
+                 "held signer key changed during signature")
             guard.verify_signer_state(**held)
             current()
             return dict(body,signature_ed25519=base64.b64encode(signature).decode("ascii"))
