@@ -1,7 +1,7 @@
 # #4/#6 — independently verified offline stage integration (first slice)
 
 Stacked on host-install PR65 ae264e9823f64e36c149018e97f3182a35f8bfc4.
-Fixed artifact run 46956947727; host-deploy PR69 ef5932ae1b3d123062af69266e1e61ef9e891af5
+Fixed artifact run 46956947727; host-deploy PR69 09bd7c939a3598c06e1ea6d29718c6c1aae29dae
 defines the independent verifier interface. These are source integration
 pins, not approval of a native installed host-deploy interpreter.
 
@@ -29,16 +29,62 @@ It cannot authorize selection and does not independently verify active
 systemd composition or predecessor. No new start/stop/select/restore CLI
 or change to historical Boot A selection behavior in this slice.
 
-## Remaining transaction integration (HOLD)
+## Guarded selection and restoration (successor)
 
-Host-deploy PR69 sibling predecessor/guard-aware restore request:
-https://github.com/zog144/host-deploy/pull/69#issuecomment-7360584903.
-The historical issuer binding accepts only a single retired runtime path;
-Fonts after R5 requires actual protected sibling predecessor validation,
-including the original selection/receipt and effective service composition.
-Do not bypass that check or remove the persistent guard before restored
-composition is independently read back. The installer issuer binding also
-needs the matching successor. Selection and restore must bind the exact
-reviewed stage receipt, candidate verifier and actual predecessor verifier
-to durable transaction state and reject conflicting retry. No current
-selection/rollback approval or live Host operation is implied.
+Verifier source pin: host-deploy PR69
+09bd7c939a3598c06e1ea6d29718c6c1aae29dae, independently installed and
+measured by the operator. Package inputs remain from run 46956947727.
+Historical verifier/default schema unchanged.
+
+1. Under owner-authorized exclusive writer/activation/mount fence, confirm
+   inactive/dead/no job, independently measure actual stage receipt and
+   installed tree. Only a reviewed-stage receipt is eligible; do not
+   retroactively adopt an old v1 receipt or partial directory.
+2. Preserve the actual effective predecessor with the existing
+   `--preserve <candidate> --service zog-certbot-seed-root.service
+   --original-runtime <actual-predecessor>` operation. Record the raw SHA256
+   of candidate-specific preservation.json; retain the original unchanged.
+3. Use the fixed verifier's installed inventory and the actual protected
+   effective unit/drop-ins to construct the externally reviewed canonical
+   selection. Its rollback.preservation_sha256 binds the raw preservation
+   bytes, installed_tree_sha256 binds the actual reviewed-stage receipt
+   and full tree; the independent profile pins bind the manifest and
+   sources. Keep lane.enabled=false. No selection authorizes a build.
+4. In the trusted operator Python (isolated, no bytecode), use:
+
+```sh
+<operator-python> -I -B -m zog.host_install.compiler_controller_versioned_install \
+  --select --profile r5 --selection <protected-canonical-selection.json> \
+  --expected-selection-sha256 <external-raw-selection-digest> \
+  --stage-receipt-sha256 <external-raw-stage-receipt-digest>
+```
+
+For rollback use the identical arguments with `--restore`. The durable
+transaction binds profile, stage digest, full tree, predecessor path and
+preservation digest. Wrong receipt/selection/profile, or conflicting retry
+refuses. Restoring installs the exact old unit and drop-ins, reloads the
+manager, confirms inactivity and the loaded guard, calls the independent
+`inspect_restored(selection)` while the guard still exists, then commits
+restored before guard cleanup and final staged inspection. Interrupted
+guarded restore can retry the same approved selection; never manually
+delete the guard, alter receipts or fabricate a startup permit.
+
+The disposable exact-artifact tests use both fixed profiles, actual pip
+installed trees, actual preservation, installer and independent verifier,
+with simulated manager readback; they do not start services or access real
+issuer storage. They inject failure after guarded restore readback and
+retry, and reject a rehashed wrong predecessor receipt before mutation.
+
+**Native startup remains separate.** The changed issuer binding policy must
+be independently reviewed and its installed bytes verified through the
+existing policy deployment mechanism, not copied over the live helper.
+The currently retained issuer startup helper still requires a unique selected
+transaction and the original unit hash to match its protected issuer baseline.
+Before R5 start, verify those conditions for the actual predecessor, installed
+helper and receipts. If an earlier selected transaction exists or the original
+unit differs from the issuer baseline, HOLD; do not rewrite the issuer
+baseline or retire old transaction evidence manually. The subsequent Fonts
+switch from R5 requires a separately reviewed multi-release startup-helper
+lineage policy if those conditions do not hold. Native storage, mount, grant,
+read-only path and startup gates remain independent. No live service action,
+resource release, Fonts submission, or merging is authorized by this source.
