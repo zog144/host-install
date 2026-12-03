@@ -771,3 +771,172 @@ def test_real_archive_publication_rejects_historical_lock_pin(guarded_target):
     pin["app_lock"]=str(old)
     with pytest.raises(owner.ReceiverHold,match="original archive application writer lock"):
         c.StateLockCustody(pin,j.digest(pin),verify_backing=lambda:None)
+
+
+@pytest.mark.parametrize("defect",[None,"process","runtime","public-key","signer-pin",
+                                  "state-pin","receipt-pin","lock-inode","backing"])
+def test_real_archive_publication_selected_role(joined_signer,defect,monkeypatch):
+    """Real app/signer/owner objects; synthetic supervisor process facts ONLY."""
+    import copy
+    import time
+    from pathlib import Path
+    from zog.host_install import archive_ack_recovery_role as role
+    from zog.host_install import archive_original_receipt_pin as original_pin
+    t,jnl,sig,s,lock=joined_signer
+    name,source_pin=_real_original_delivery(t,lock,True)
+    receipt=json.loads((lock.parent/name).read_bytes())
+    evidence=j.original(json.loads(t.ledger.read_bytes()))
+    pin=dict(schema=original_pin.SCHEMA,original_evidence_sha256=j.digest(evidence),
+             request_id=t.req["request_id"],delivery_id=t.delivery["delivery_id"],
+             receipt_id=receipt["receipt_id"],receipt_sha256=source_pin.read_text())
+    owner_pin=t.path/original_pin.NAME
+    owner_pin.write_bytes(ipc._canonical(pin));owner_pin.chmod(0o600)
+    # Separate original-channel test exercises actual protected pin publication.
+    # This role test substitutes supervisor facts, not application/signer code.
+    runtime=t.path.parent/"selected-runtime"
+    runtime.mkdir(mode=0o700)
+    exe=runtime/"interpreter";exe.write_bytes(b"disposable selected interpreter identity")
+    module=runtime/"archive_ack_recovery_role.py";module.write_bytes(Path(role.__file__).read_bytes())
+    monkeypatch.setattr(role,"__file__",str(module))
+    process=dict(pid=os.getpid(),starttime="1",boot_id="fixture",invocation_id="fixture",
+                 cgroup="fixture",uid=0,gid=0,groups=[],executable=str(exe),
+                 executable_sha256=role._file_sha(str(exe)),cmdline_sha256="c"*64,
+                 mount_ns="fixture",network_ns="fixture",private_mount=True,
+                 private_network=True,interfaces=["lo"],capabilities={},no_new_privs="1",
+                 seccomp="2",core_limit=[0,0],isolated=True)
+    monkeypatch.setattr(role,"_process",lambda:copy.deepcopy(process))
+    # pytest retains capture and runner fds; supervisor fd allowlist is a
+    # separate native gate. Only substitute enumeration in this source test.
+    real_listdir=os.listdir
+    monkeypatch.setattr(os,"listdir",lambda p: ["0","1","2"] if p=="/proc/self/fd" else real_listdir(p))
+    monkeypatch.setattr(role,"_used_pid",None)
+    grant=dict(schema=role.SCHEMA,entrypoint=role.ENTRYPOINT,process=copy.deepcopy(process),
+               runtime={str(exe):role._file_sha(str(exe)),str(module):role._file_sha(str(module))},
+               unit_sha256="a"*64,owner_pin_sha256=j.digest(jnl.pin),
+               state_pin_sha256=j.digest(jnl.state_custody.pin),signer_pin_sha256=j.digest(sig.pin),
+               public_key_sha256=hashlib.sha256(jnl.key).hexdigest(),
+               original_delivery_sha256=j.digest(t.signed_delivery),original_request_sha256=j.digest(t.req),
+               policy_sha256=j.digest(t.opts["policy"]),
+               authority_sha256=j.digest(t.opts["authority"]["signed_authorization"]),
+               original_receipt_pin_sha256=j.digest(pin),receipt_sha256=pin["receipt_sha256"],
+               expires_at=int(time.time())+120)
+    if defect=="process":process["pid"]+=1
+    if defect=="runtime":module.write_bytes(b"foreign runtime")
+    if defect=="public-key":grant["public_key_sha256"]="0"*64
+    if defect=="signer-pin":grant["signer_pin_sha256"]="0"*64
+    if defect=="state-pin":grant["state_pin_sha256"]="0"*64
+    if defect=="receipt-pin":grant["original_receipt_pin_sha256"]="0"*64
+    if defect=="lock-inode":
+        lock.rename(lock.with_name("retained-lock"));lock.touch(mode=0o600);os.chown(lock,993,993)
+    if defect=="backing":
+        def denied():j.need(False,"selected backing differs")
+        monkeypatch.setattr(jnl.state_custody,"backing",denied)
+    opts=dict(jnl=jnl,signer=sig,policy=t.opts["policy"],authority=t.opts["authority"],
+              request=t.req,signed_delivery=t.signed_delivery)
+    if defect:
+        with pytest.raises((owner.ReceiverHold,ValueError,OSError)):
+            role.run_selected(grant,j.digest(grant),**opts)
+        t.unchanged()
+        assert sig.inspect()["high_water"]==0
+    else:
+        result=role.run_selected(grant,j.digest(grant),**opts)
+        assert result["receipt_id"]==receipt["receipt_id"] and result["redelivery_authorized"] is False
+        assert json.loads(t.ledger.read_bytes())["phase"]=="installed"
+        with pytest.raises(owner.ReceiverHold,match="already consumed"):
+            role.run_selected(grant,j.digest(grant),**opts)
+
+
+@pytest.mark.parametrize("after",[False,True])
+def test_real_archive_publication_original_socket_pin(after):
+    """Real nonroot app and one SCM_RIGHTS delivery; app send hook is test-only."""
+    import array
+    import fcntl
+    import socket
+    import tempfile
+    from pathlib import Path
+    from zog.host_install import archive_original_receipt_pin as pins
+    provider,adapter=_real_archive_modules()
+    if os.geteuid()!=0:pytest.skip("root-owned disposable source fixture")
+    with tempfile.TemporaryDirectory(dir="/var/lib",prefix="zog-original-channel-") as base:
+        state=Path(base);state.chmod(0o711)
+        app_root=state/"app";app_root.mkdir(mode=0o700);os.chown(app_root,993,993)
+        app=app_root/"provider-credentials";app.mkdir(mode=0o700);os.chown(app,993,993)
+        listener=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        address=str(state/"original.sock");listener.bind(address);os.chmod(address,0o666)
+        listener.listen(1);listener.settimeout(5)
+        info_r,info_w=os.pipe()
+        pid=os.fork()
+        if pid==0:
+            os.close(info_w);listener.close()
+            try:
+                _drop_app_identity()
+                with os.fdopen(info_r,"rb") as source:info=json.load(source)
+                scope=info["scope"]
+                provider.configuration=lambda:{"root":str(app_root),"collections":scope["collections"]}
+                provider.lease=lambda:{"host_id":scope["host_id"],"desired":{
+                    "selected":True,"revision":scope["role_revision"]}}
+                with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as peer:
+                    peer.connect(address);peer.settimeout(5)
+                    data,anc,flags,_=peer.recvmsg(4096,socket.CMSG_SPACE(4),socket.MSG_CMSG_CLOEXEC)
+                    assert not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC)
+                    assert json.loads(data)==info["transfer"] and len(anc)==1
+                    ints=array.array("i");ints.frombytes(anc[0][2]);assert len(ints)==1
+                    fd=ints[0]
+                    publish=provider._publish_original_receipt
+                    def interrupted(*a,**k):
+                        if not after:os._exit(73)
+                        name,receipt=publish(*a,**k)
+                        raw=ipc._canonical({"schema":pins.FRAME_SCHEMA,"receipt":receipt})
+                        assert peer.send(raw)==len(raw)
+                        os._exit(73)
+                    provider._publish_original_receipt=interrupted
+                    try:provider.install_verified_fd(scope,info["auth"],info["request"],info["metadata"],fd,
+                                                     now=info["now"],enabled=True)
+                    finally:os.close(fd)
+            except BaseException:
+                import traceback;traceback.print_exc();os._exit(74)
+            os._exit(75)
+        os.close(info_r)
+        try:
+            t=make_target(state,app_pid=pid)
+            evidence=j.original(json.loads(t.ledger.read_bytes()))
+            meta={k:v for k,v in t.delivery.items() if k not in ("secret","secret_format")}
+            meta["schema"]=adapter.METADATA_SCHEMA
+            with os.fdopen(info_w,"wb") as out:
+                out.write(ipc._canonical(dict(scope=t.opts["authority"]["scope"],auth=t.auth,
+                    request=t.req,metadata=meta,transfer=evidence["transfer"],now=t.opts["authority"]["now"])))
+            conn,_=listener.accept()
+            with conn:
+                conn.settimeout(5)
+                channel=pins.OriginalPublicationChannel(t.r,conn,policy=t.opts["policy"],
+                    transfer=evidence["transfer"],request=t.req,signed_delivery=t.signed_delivery)
+                fd=os.memfd_create("original-channel-fixture",os.MFD_ALLOW_SEALING|os.MFD_CLOEXEC)
+                try:
+                    os.write(fd,cd.secret_bytes(t.delivery))
+                    fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_SHRINK|
+                               fcntl.F_SEAL_GROW|fcntl.F_SEAL_SEAL)
+                    channel.dispatch_once(fd)
+                    with pytest.raises(owner.ReceiverHold):channel.dispatch_once(fd)
+                    if after:
+                        pin=channel.retain(now=t.opts["authority"]["now"])
+                        scope=ac.provider_scope(t.opts["authority"]["scope"])
+                        receipt=app/provider.original_receipt_name(scope,t.delivery["delivery_id"])
+                        assert hashlib.sha256(receipt.read_bytes()).hexdigest()==pin["receipt_sha256"]
+                        assert json.loads((t.path/pins.NAME).read_bytes())==pin
+                        directory,lock,marker=t.r._open()
+                        try:assert pins.verify_retained(directory,evidence,j.digest(pin),pin["receipt_sha256"])==pin
+                        finally:t.r._close(directory,lock,marker)
+                    else:
+                        with pytest.raises((owner.ReceiverHold,OSError,ValueError)):
+                            channel.retain(now=t.opts["authority"]["now"])
+                        assert not (t.path/pins.NAME).exists()
+                    with pytest.raises(owner.ReceiverHold):channel.retain(now=t.opts["authority"]["now"])
+                finally:os.close(fd)
+            _,status=os.waitpid(pid,0);pid=None
+            assert os.waitstatus_to_exitcode(status)==73
+            t.unchanged()
+        finally:
+            listener.close()
+            if pid is not None:
+                import signal
+                os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
