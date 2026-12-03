@@ -163,6 +163,7 @@ class ObservationJournal:
                     self.owner._guard(*fds)
                 if self.state_custody is not None:
                     guard.app_directory_fd=app_guard.app_directory_fd
+                    guard.app_lock_fd=app_guard.app_lock_fd
                     guard.verify_app_member=app_guard.verify_app_member
                     guard.verify_signer_state=app_guard.verify_signer_state
                     guard.state_path=app_guard.state_path

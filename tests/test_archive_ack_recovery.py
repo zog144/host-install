@@ -240,11 +240,13 @@ def guarded_target():
     from zog.host_install import archive_state_lock_custody as c
     if os.geteuid()!=0:
         pytest.skip("root-owned disposable STATE ancestry fixture")
-    with tempfile.TemporaryDirectory(dir="/root",prefix="zog-ack-custody-") as base:
+    with tempfile.TemporaryDirectory(dir="/var/lib",prefix="zog-ack-custody-") as base:
+        os.chmod(base,0o711)
         state=Path(base)/"state";state.mkdir(mode=0o755)
         t=make_target(state)
-        app=state/"app";app.mkdir(mode=0o700);os.chown(app,993,993)
-        lock=app/"original.lock";lock.write_bytes(b"");lock.chmod(0o600);os.chown(lock,993,993)
+        app_root=state/"app";app_root.mkdir(mode=0o700);os.chown(app_root,993,993)
+        app=app_root/"provider-credentials";app.mkdir(mode=0o700);os.chown(app,993,993)
+        lock=app/"original-application.lock";lock.write_bytes(b"");lock.chmod(0o600);os.chown(lock,993,993)
         paths={str(p) for leaf in (t.path,lock) for p in (leaf,*leaf.parents)}
         pin=dict(schema=1,state=str(state),backend="root-directory",owner=str(t.path),
                  app_lock=str(lock),app_uid=993,app_gid=993,
@@ -417,13 +419,13 @@ def test_terminal_recovery_preserves_exact_receipt_across_rename(joined_signer,n
               receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
               verify_application=application)
     original=json.loads(t.ledger.read_bytes())["original_ack_evidence"]
-    kill_at_replace(name,lambda:terminal.recover(jnl,**args),after)
-    result=terminal.recover(jnl,**args)
+    kill_at_replace(name,lambda:terminal._recover(jnl,**args),after)
+    result=terminal._recover(jnl,**args)
     assert result["receipt_id"]==receipt["receipt_id"] and not result["redelivery_authorized"]
     state=json.loads(t.ledger.read_bytes())
     assert state["receipt_id"]==receipt["receipt_id"] and state["original_ack_evidence"]==original
     retained=t.ledger.read_bytes();owner_inode=t.ledger.stat().st_ino
-    assert terminal.recover(jnl,**args)["receipt_id"]==receipt["receipt_id"]
+    assert terminal._recover(jnl,**args)["receipt_id"]==receipt["receipt_id"]
     assert t.ledger.read_bytes()==retained and t.ledger.stat().st_ino==owner_inode
     assert path.stat().st_ino==inode
 
@@ -442,7 +444,7 @@ def test_terminal_recovery_does_not_promote_ambiguous_application(joined_signer,
         p=t.path/("."+terminal.INTENT+".terminal-pending")
         p.write_bytes(b"{");p.chmod(0o600)
     with pytest.raises((owner.ReceiverHold,ipc.ArchiveIpcHold,ValueError)):
-        terminal.recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+        terminal._recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
               witness=lambda ch,n,guard:t.sign(ch,n,unsigned=True),request=t.req,signed_delivery=t.signed_delivery,
               receipt_name=path.name,approved_receipt_sha256=digest,verify_application=application)
     assert sig.inspect()["high_water"]==0
@@ -504,14 +506,14 @@ def test_terminal_recovery_after_sync_or_response_loss(joined_signer,boundary):
             real(fd)
             if selected and boundary=="after-parent-fsync":os._exit(73)
         os.fsync=interrupted
-        try:terminal.recover(jnl,**args)
+        try:terminal._recover(jnl,**args)
         except BaseException:os._exit(74)
         os._exit(73 if boundary=="lost-response" else 75)
     _,status=os.waitpid(pid,0)
     assert os.waitstatus_to_exitcode(status)==73
     retained=t.ledger.read_bytes();inode=t.ledger.stat().st_ino
     old=sig.inspect()["high_water"]
-    recovered=terminal.recover(jnl,**args)
+    recovered=terminal._recover(jnl,**args)
     assert recovered["receipt_id"]==receipt["receipt_id"] and recovered["sequence"]>old
     assert t.ledger.read_bytes()==retained and t.ledger.stat().st_ino==inode
 
@@ -532,7 +534,7 @@ def test_terminal_recovery_denies_drift_during_signer_witness(joined_signer,drif
         else:t.gates["live"]=False
         return ack
     with pytest.raises((owner.ReceiverHold,ipc.ArchiveIpcHold,ValueError)):
-        terminal.recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+        terminal._recover(jnl,policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
               witness=witness,request=t.req,signed_delivery=t.signed_delivery,
               receipt_name=path.name,approved_receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
               verify_application=lambda *_:None)

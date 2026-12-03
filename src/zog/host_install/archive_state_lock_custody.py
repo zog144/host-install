@@ -56,6 +56,8 @@ class StateLockCustody:
         self.state=parts(pin["state"])
         self.owner=parts(pin["owner"])
         self.app=parts(pin["app_lock"])
+        need(self.app[-2:]==("provider-credentials","original-application.lock"),
+             "pin must identify the original archive application writer lock")
         need(self.owner[:len(self.state)]==self.state and
              self.app[:len(self.state)]==self.state and
              len(self.owner)>len(self.state) and len(self.app)>len(self.state)
@@ -92,7 +94,7 @@ class StateLockCustody:
                 st=os.fstat(fd)
                 need(identity(st)==self.pin["identities"][path],"original custody identity differs: "+path)
                 if path==self.pin["app_lock"]:
-                    need(stat.S_ISREG(st.st_mode) and st.st_nlink==1,"unsafe application lock")
+                    need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size==0,"unsafe application lock")
                 else:need(stat.S_ISDIR(st.st_mode),"unsafe custody ancestor")
             check(root,"/")
             for chain in (self.owner,self.app):
@@ -174,6 +176,7 @@ class StateLockCustody:
             guard.state_path=self.pin["state"]
             guard.state_backend=self.pin["backend"]
             guard.app_directory_fd=opened[str(Path(self.pin["app_lock"]).parent)]
+            guard.app_lock_fd=lock
             guard.verify_app_member=verify_app_member
             guard()
             yield guard

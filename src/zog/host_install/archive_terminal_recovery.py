@@ -12,7 +12,7 @@ import os
 from . import archive_ack_recovery as journal
 from . import archive_provider_receiver as receiver
 from . import archive_provider_protected_ipc as ipc
-from zog.host_identify import credential_delivery as cd
+from zog.host_identify import credential_delivery as cd, archive_credentials as ac
 
 INTENT="archive-terminal-recovery.json"
 OWNER="archive-provider-ledger.json"
@@ -69,7 +69,41 @@ def publish_exact(fd,name,before,after,guard):
 
 
 def recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
-            receipt_name,approved_receipt_sha256,verify_application):
+            receipt_name,approved_receipt_sha256):
+    """Recover only the actual selected archive writer's original publication.
+
+    The caller supplies the original independently retained receipt digest,
+    never a digest measured for the first time during recovery. The original
+    scope and delivery are checked under the held owner/application locks.
+    No callback override, new credential delivery or historical enrollment.
+    """
+    from zog.archive_mirror import application_publication_recovery as app
+    from zog.archive_mirror import provider_credentials as provider
+    scope=copy.deepcopy(authority["scope"])
+    selected=ac.provider_scope(scope)
+    journal.need(receipt_name==provider.original_receipt_name(
+        selected,signed_delivery["delivery"]["delivery_id"]),
+        "receipt name differs from original delivery")
+    def verify_application(receipt,request,delivery,guard):
+        report=app.verify_original_publication(
+            receipt,request,delivery,guard,scope=scope,receipt_name=receipt_name,
+            enabled=True,finalize_exact_pending=True)
+        journal.need(report["status"]=="original-application-publication-verified"
+                     and report["scope_id"]==selected["scope_id"]
+                     and report["request_id"]==request["request_id"]
+                     and report["delivery_id"]==delivery["delivery"]["delivery_id"]
+                     and report["receipt_id"]==receipt["receipt_id"]
+                     and report["redelivery_authorized"] is False
+                     and report["native_accepted"] is False,
+                     "original application publication report differs")
+    return _recover(jnl,policy=policy,authority=authority,signer=signer,witness=witness,
+                    request=request,signed_delivery=signed_delivery,receipt_name=receipt_name,
+                    approved_receipt_sha256=approved_receipt_sha256,
+                    verify_application=verify_application)
+
+
+def _recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
+             receipt_name,approved_receipt_sha256,verify_application):
     """Bind a pre-existing authenticated original receipt to the owner row.
 
     verify_application(receipt, request, signed_delivery, guard) must use
@@ -94,8 +128,11 @@ def recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
         journal.need(request["request_id"]==evidence["transfer"]["request_id"] and
                      delivery["delivery_id"]==evidence["transfer"]["delivery_id"] and
                      cd.binding(request)==evidence["binding"],"original receipt binding differs")
-        member=os.open(receipt_name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
-                       dir_fd=guard.app_directory_fd)
+        try:
+            member=os.open(receipt_name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
+                           dir_fd=guard.app_directory_fd)
+        except FileNotFoundError:
+            journal.need(False,"original receipt not published; terminal recovery on hold")
         try:
             def read_receipt():
                 guard.verify_app_member(member,receipt_name)
