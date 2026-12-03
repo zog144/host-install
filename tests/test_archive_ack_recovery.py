@@ -16,14 +16,14 @@ from zog.host_install import archive_provider_receiver as owner
 from test_archive_provider_receiver_owner import fixtures
 
 
-def make_target(tmp_path):
+def make_target(tmp_path, *, app_pid=None):
     path,r,args,auth,authority,req=fixtures(tmp_path)
     r.claim(**args)
     scope=ac.provider_scope(args["scope"])
     policy=dict(schema=ipc.POLICY_SCHEMA,
                 **{k:scope[k] for k in ("host_id","registry_id","scope_id","installation_id",
                                         "state_volume_id","consumer","purpose","credential_revision")},
-                authority_revision=auth["revision"],app_uid=993,app_gid=993,app_pid=os.getpid(),
+                authority_revision=auth["revision"],app_uid=993,app_gid=993,app_pid=os.getpid() if app_pid is None else app_pid,
                 app_source_sha256="sha256:"+"c"*64,boot_id=str(uuid.uuid4()),
                 invocation_id=str(uuid.uuid4()))
     delivery=dict(schema=cd.DELIVERY_SCHEMA,request_id=req["request_id"],delivery_id=str(uuid.uuid4()),
@@ -678,21 +678,21 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
     monkeypatch.setattr(provider,"install_verified_fd",forbidden)
     if case!="after":
         with pytest.raises((owner.ReceiverHold,ValueError,OSError)):
-            terminal.recover(jnl,**args)
+            terminal._recover_original(jnl,**args)
         assert pending.read_bytes()==pending_bytes and pending.stat().st_ino==pending_inode
         assert receipt.exists()==(case!="before")
         assert sig.inspect()["high_water"]==0
         assert not (t.path/terminal.INTENT).exists()
         t.unchanged()
     else:
-        report=terminal.recover(jnl,**args)
+        report=terminal._recover_original(jnl,**args)
         assert report["receipt_id"]==json.loads(receipt.read_bytes())["receipt_id"]
         assert report["receipt_sha256"]==pin.read_text()
         assert report["redelivery_authorized"] is False
         assert not pending.exists()
         assert json.loads(t.ledger.read_bytes())["phase"]=="installed"
         retained=t.ledger.read_bytes()
-        assert terminal.recover(jnl,**args)["receipt_id"]==report["receipt_id"]
+        assert terminal._recover_original(jnl,**args)["receipt_id"]==report["receipt_id"]
         assert t.ledger.read_bytes()==retained
     assert snapshot()==before
 
@@ -750,7 +750,7 @@ def test_real_archive_publication_competing_revocation(joined_signer):
         return t.sign(ch,n,unsigned=True)
     args["witness"]=witness
     try:
-        result=terminal.recover(jnl,**args)
+        result=terminal._recover_original(jnl,**args)
         assert started and result["redelivery_authorized"] is False
         assert select.select([done_r],[],[],5)[0] and os.read(done_r,1)==b"D"
         _,status=os.waitpid(pid,0);pid=None

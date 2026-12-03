@@ -78,7 +78,9 @@ class OriginalPublicationChannel:
                    "request_id":self.transfer["request_id"],"delivery_id":self.transfer["delivery_id"]}
             guard=lambda:self.owner._guard(directory,lock,marker)
             journal.need(receiver._read(directory,NAME) is None and
-                         receiver._read(directory,"archive-original-dispatch.json") is None,
+                         receiver._read(directory,"archive-original-dispatch.json") is None
+                         and receiver._read(directory,".archive-original-dispatch.json.terminal-pending") is None
+                         and receiver._read(directory,"."+NAME+".terminal-pending") is None,
                          "original dispatch already recorded")
             publish_exact(directory,"archive-original-dispatch.json",None,fence,guard)
         finally:self.owner._close(directory,lock,marker)
@@ -130,7 +132,9 @@ class OriginalPublicationChannel:
                      "receipt_id":receipt["receipt_id"],
                      "receipt_sha256":hashlib.sha256(ipc._canonical(receipt)).hexdigest()}
                 guard=lambda:self.owner._guard(directory,lock,marker)
-                journal.need(receiver._read(directory,NAME) is None,"original receipt pin already recorded")
+                journal.need(receiver._read(directory,NAME) is None and
+                             receiver._read(directory,"."+NAME+".terminal-pending") is None,
+                             "original receipt pin already recorded or uncertain")
                 publish_exact(directory,NAME,None,pin,guard)
                 return pin
             finally:self.owner._close(directory,lock,marker)

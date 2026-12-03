@@ -68,7 +68,7 @@ def publish_exact(fd,name,before,after,guard):
     finally:os.close(member)
 
 
-def recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
+def _recover_original(jnl,*,policy,authority,signer,witness,request,signed_delivery,
             receipt_name,approved_receipt_sha256,_owner_pin_sha256=None):
     """Recover only the actual selected archive writer's original publication.
 

@@ -7,6 +7,8 @@ on:
       - src/zog/host_install/archive_ack_recovery.py
       - src/zog/host_install/archive_state_lock_custody.py
       - src/zog/host_install/archive_terminal_recovery.py
+      - src/zog/host_install/archive_ack_recovery_role.py
+      - src/zog/host_install/archive_original_receipt_pin.py
       - src/zog/host_install/archive_provider_receiver.py
       - tests/test_archive_ack_recovery.py
       - .github/workflows/archive-ack-recovery.yml

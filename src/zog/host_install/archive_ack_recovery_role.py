@@ -19,6 +19,7 @@ from . import archive_terminal_recovery as terminal
 
 SCHEMA="zog-archive-ack-recovery-role-v1"
 ENTRYPOINT="zog.host_install.archive_ack_recovery_role.run_selected"
+_used_pid=None
 
 
 def _file_sha(path):
@@ -67,14 +68,14 @@ def _process():
 
 def verify_role(grant,approved_sha256,*,initial=False):
     """Read back actual process and approved runtime files before key access."""
-    journal.exact(grant,"schema entrypoint process runtime unit_sha256 owner_pin_sha256 state_pin_sha256 signer_pin_sha256 public_key_sha256 original_delivery_sha256 original_request_sha256 original_receipt_pin_sha256 receipt_sha256 expires_at")
+    journal.exact(grant,"schema entrypoint process runtime unit_sha256 owner_pin_sha256 state_pin_sha256 signer_pin_sha256 public_key_sha256 original_delivery_sha256 original_request_sha256 policy_sha256 authority_sha256 original_receipt_pin_sha256 receipt_sha256 expires_at")
     journal.sha(approved_sha256)
     journal.need(journal.digest(grant)==approved_sha256 and grant["schema"]==SCHEMA
                  and grant["entrypoint"]==ENTRYPOINT and type(grant["expires_at"]) is int
                  and 0<grant["expires_at"]-time.time()<=900,"unapproved or expired recovery role")
     for key in ("unit_sha256","owner_pin_sha256","state_pin_sha256","signer_pin_sha256",
                 "public_key_sha256","original_delivery_sha256","original_request_sha256",
-                "original_receipt_pin_sha256","receipt_sha256"):
+                "policy_sha256","authority_sha256","original_receipt_pin_sha256","receipt_sha256"):
         journal.sha(grant[key])
     actual=_process()
     journal.need(actual==grant["process"],"recovery process identity differs")
@@ -112,7 +113,10 @@ def run_selected(grant,approved_sha256,*,jnl,signer,policy,authority,request,sig
     """
     def role(initial=False):
         verify_role(grant,approved_sha256,initial=initial)
+    global _used_pid
     role(True)
+    journal.need(_used_pid!=os.getpid(),"selected recovery process already consumed")
+    _used_pid=os.getpid()
     journal.need(jnl.state_custody is not None
                  and journal.digest(jnl.pin)==grant["owner_pin_sha256"]
                  and journal.digest(jnl.state_custody.pin)==grant["state_pin_sha256"]
@@ -120,7 +124,9 @@ def run_selected(grant,approved_sha256,*,jnl,signer,policy,authority,request,sig
                  and hashlib.sha256(jnl.key).hexdigest()==grant["public_key_sha256"]
                  and signer.public==jnl.key
                  and journal.digest(signed_delivery)==grant["original_delivery_sha256"]
-                 and journal.digest(request)==grant["original_request_sha256"],
+                 and journal.digest(request)==grant["original_request_sha256"]
+                 and journal.digest(policy)==grant["policy_sha256"]
+                 and journal.digest(authority["signed_authorization"])==grant["authority_sha256"],
                  "recovery role owner, key, backing or delivery selection differs")
     def custody(**fds):
         role()
@@ -146,7 +152,7 @@ def run_selected(grant,approved_sha256,*,jnl,signer,policy,authority,request,sig
     from zog.host_identify import archive_credentials as ac
     name=provider.original_receipt_name(ac.provider_scope(authority["scope"]),
                                         signed_delivery["delivery"]["delivery_id"])
-    return terminal.recover(jnl,policy=policy,authority=authority,signer=bound,witness=witness,
+    return terminal._recover_original(jnl,policy=policy,authority=authority,signer=bound,witness=witness,
                             request=request,signed_delivery=signed_delivery,receipt_name=name,
                             approved_receipt_sha256=grant["receipt_sha256"],
                             _owner_pin_sha256=grant["original_receipt_pin_sha256"])
