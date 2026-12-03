@@ -562,3 +562,212 @@ def test_exact_signer_integration_refuses_changed_key_or_payload(joined_signer,d
     assert state["high_water"]==1 and state["events"][-1]["ack"] is None
     assert jnl.inspect()["pending_nonce"]
     t.unchanged()
+
+
+# Actual archive-mirror be7581dc writer and recovery, nonroot app process,
+# root receiving owner, real sealed FD and exact same original app lock.
+def _real_archive_modules():
+    import django
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure(INSTALLED_APPS=["zog.archive_mirror"], SECRET_KEY="disposable")
+        django.setup()
+    from zog.archive_mirror import provider_credentials as provider
+    from zog.archive_mirror import provider_fd_adapter as adapter
+    return provider,adapter
+
+
+def _drop_app_identity():
+    os.setgroups([])
+    os.setgid(993)
+    os.setuid(993)
+
+
+def _real_original_delivery(t,lock,after):
+    import fcntl
+    provider,adapter=_real_archive_modules()
+    scope=t.opts["authority"]["scope"]
+    selected=ac.provider_scope(scope)
+    name=provider.original_receipt_name(selected,t.delivery["delivery_id"])
+    read,write=os.pipe()
+    # One sealed delivery only. Child crashes before or after the genuine
+    # receipt publication, not by manufacturing a receipt or marker.
+    fd=os.memfd_create("disposable-original-delivery",os.MFD_ALLOW_SEALING|os.MFD_CLOEXEC)
+    os.write(fd,cd.secret_bytes(t.delivery))
+    fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_SHRINK|
+                fcntl.F_SEAL_GROW|fcntl.F_SEAL_SEAL)
+    pid=os.fork()
+    if pid==0:
+        os.close(read)
+        try:
+            _drop_app_identity()
+            provider.configuration=lambda: {"root":str(lock.parent.parent),"collections":scope["collections"]}
+            provider.lease=lambda: {"host_id":scope["host_id"],"desired":{
+                "selected":True,"revision":scope["role_revision"]}}
+            publish=provider._publish_original_receipt
+            def interrupted(*args,**kwargs):
+                if not after:os._exit(73)
+                published,receipt=publish(*args,**kwargs)
+                assert published==name
+                # Original owner observes digest at publication time through
+                # this synthetic authenticated parent/child channel, before
+                # loss. It is not first computed by terminal recovery.
+                os.write(write,hashlib.sha256(cd.canonical(receipt)).hexdigest().encode("ascii"))
+                os._exit(73)
+            provider._publish_original_receipt=interrupted
+            metadata={k:v for k,v in t.delivery.items() if k not in ("secret","secret_format")}
+            metadata["schema"]=adapter.METADATA_SCHEMA
+            provider.install_verified_fd(scope,t.auth,t.req,metadata,fd,
+                                        now=t.opts["authority"]["now"],enabled=True)
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            os._exit(74)
+        os._exit(75)
+    os.close(write)
+    os.close(fd)
+    raw=os.read(read,128)
+    os.close(read)
+    _,status=os.waitpid(pid,0)
+    assert os.waitstatus_to_exitcode(status)==73
+    assert len(raw)==(64 if after else 0)
+    # Keep the original owner's pin OUTSIDE the app credential directory.
+    pin=t.path/"original-fixture-receipt.sha256"
+    if after:
+        pin.write_bytes(raw);pin.chmod(0o600)
+    return name,pin
+
+
+def _real_recovery_args(t,sig,name,digest):
+    return dict(policy=t.opts["policy"],authority=t.opts["authority"],signer=sig,
+                witness=lambda ch,n,guard:t.sign(ch,n,unsigned=True),
+                request=t.req,signed_delivery=t.signed_delivery,receipt_name=name,
+                approved_receipt_sha256=digest)
+
+
+@pytest.mark.parametrize("case",["before","after","wrong-digest","foreign-marker","foreign-lock"])
+def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
+    from zog.host_install import archive_terminal_recovery as terminal
+    t,jnl,sig,s,lock=joined_signer
+    original_lock=lock.stat().st_ino
+    name,pin=_real_original_delivery(t,lock,case!="before")
+    assert lock.stat().st_ino==original_lock
+    provider,_=_real_archive_modules()
+    scope=ac.provider_scope(t.opts["authority"]["scope"])
+    pending=lock.parent/provider._names(scope)[2]
+    receipt=lock.parent/name
+    assert pending.exists()
+    members=[lock.parent/p for p in provider._names(scope)[:2]]
+    if receipt.exists():members.append(receipt)
+    snapshot=lambda:{p:(p.stat().st_ino,p.read_bytes()) for p in members}
+    before=snapshot()
+    digest=pin.read_text() if pin.exists() else "0"*64
+    if case=="wrong-digest":digest="f"*64
+    if case=="foreign-marker":
+        altered=json.loads(pending.read_bytes());altered["delivery_id"]=str(uuid.uuid4())
+        pending.write_bytes(cd.canonical(altered))
+    if case=="foreign-lock":
+        lock.rename(lock.with_name("retained-lock"))
+        lock.touch(mode=0o600);os.chown(lock,993,993)
+    pending_bytes=pending.read_bytes()
+    pending_inode=pending.stat().st_ino
+    args=_real_recovery_args(t,sig,name,digest)
+    # Recovery must never allocate a second credential FD or invoke writer.
+    def forbidden(*a,**k):pytest.fail("second credential delivery attempted")
+    monkeypatch.setattr(os,"memfd_create",forbidden)
+    monkeypatch.setattr(provider,"install_verified_fd",forbidden)
+    if case!="after":
+        with pytest.raises((owner.ReceiverHold,ValueError,OSError)):
+            terminal.recover(jnl,**args)
+        assert pending.read_bytes()==pending_bytes and pending.stat().st_ino==pending_inode
+        assert receipt.exists()==(case!="before")
+        assert sig.inspect()["high_water"]==0
+        assert not (t.path/terminal.INTENT).exists()
+        t.unchanged()
+    else:
+        report=terminal.recover(jnl,**args)
+        assert report["receipt_id"]==json.loads(receipt.read_bytes())["receipt_id"]
+        assert report["receipt_sha256"]==pin.read_text()
+        assert report["redelivery_authorized"] is False
+        assert not pending.exists()
+        assert json.loads(t.ledger.read_bytes())["phase"]=="installed"
+        retained=t.ledger.read_bytes()
+        assert terminal.recover(jnl,**args)["receipt_id"]==report["receipt_id"]
+        assert t.ledger.read_bytes()==retained
+    assert snapshot()==before
+
+
+def test_real_archive_publication_competing_revocation(joined_signer):
+    import fcntl
+    import select
+    import signal
+    from zog.host_install import archive_terminal_recovery as terminal
+    t,jnl,sig,s,lock=joined_signer
+    name,pin=_real_original_delivery(t,lock,True)
+    provider,_=_real_archive_modules()
+    scope=t.opts["authority"]["scope"]
+    now=t.opts["authority"]["now"]
+    revoked=dict(t.auth,status="revoked",revision=t.auth["revision"]+1,revoked_at=now)
+    envelope=cd.sign_authorization(revoked,t.authority)
+    start_r,start_w=os.pipe()
+    ready_r,ready_w=os.pipe()
+    done_r,done_w=os.pipe()
+    # Fork before the installer holds any owner/app/signer descriptor.
+    pid=os.fork()
+    if pid==0:
+        os.close(start_w);os.close(ready_r);os.close(done_r)
+        try:
+            _drop_app_identity()
+            provider.configuration=lambda: {"root":str(lock.parent.parent),"collections":scope["collections"]}
+            real_flock=fcntl.flock
+            def signal_flock(fd,mode):
+                assert os.fstat(fd).st_ino==lock.stat().st_ino
+                os.write(ready_w,b"R")
+                return real_flock(fd,mode)
+            fcntl.flock=signal_flock
+            assert os.read(start_r,1)==b"S"
+            provider.apply_signed_revocation(scope,envelope,t.authority.public_key(),
+                expected_issuer=t.auth["issuer"],now=now)
+            os.write(done_w,b"D")
+            os._exit(0)
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            os._exit(1)
+    os.close(start_r);os.close(ready_w);os.close(done_w)
+    started=False
+    args=_real_recovery_args(t,sig,name,pin.read_text())
+    def witness(ch,n,guard):
+        nonlocal started
+        assert os.fstat(guard.app_lock_fd).st_ino==lock.stat().st_ino
+        guard.verify_app_member(guard.app_lock_fd,provider.ORIGINAL_APP_LOCK)
+        if not started:
+            started=True
+            os.write(start_w,b"S")
+            assert select.select([ready_r],[],[],5)[0]
+            assert os.read(ready_r,1)==b"R"
+            assert not select.select([done_r],[],[],0.25)[0]
+        return t.sign(ch,n,unsigned=True)
+    args["witness"]=witness
+    try:
+        result=terminal.recover(jnl,**args)
+        assert started and result["redelivery_authorized"] is False
+        assert select.select([done_r],[],[],5)[0] and os.read(done_r,1)==b"D"
+        _,status=os.waitpid(pid,0);pid=None
+        assert os.waitstatus_to_exitcode(status)==0
+        assert (lock.parent/provider._revocation_name(ac.provider_scope(scope))).exists()
+    finally:
+        if pid is not None:
+            os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
+        for fd in (start_w,ready_r,done_r):os.close(fd)
+
+
+def test_real_archive_publication_rejects_historical_lock_pin(guarded_target):
+    from zog.host_install import archive_state_lock_custody as c
+    t,_,lock,pin,_=guarded_target
+    old=lock.with_name("original.lock")
+    lock.rename(old)
+    pin["identities"][str(old)]=pin["identities"].pop(str(lock))
+    pin["app_lock"]=str(old)
+    with pytest.raises(owner.ReceiverHold,match="original archive application writer lock"):
+        c.StateLockCustody(pin,j.digest(pin),verify_backing=lambda:None)
