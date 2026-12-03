@@ -1,0 +1,152 @@
+"""Bounded archive ACK recovery role; internal trusted-supervisor entrypoint.
+
+The root-control supervisor must select this exact entrypoint and supply an
+independently approved immutable role grant and independently constructed
+owner/signer context, NOT caller arguments or plugins. No CLI/RPC. This
+source gate is not a native sandbox or a replacement for supervisor policy.
+"""
+import hashlib
+import os
+from pathlib import Path
+import resource
+import stat
+import sys
+import time
+
+from . import archive_ack_recovery as journal
+from . import archive_provider_protected_ipc as ipc
+from . import archive_terminal_recovery as terminal
+
+SCHEMA="zog-archive-ack-recovery-role-v1"
+ENTRYPOINT="zog.host_install.archive_ack_recovery_role.run_selected"
+
+
+def _file_sha(path):
+    p=Path(path)
+    journal.need(p.is_absolute() and str(p)==path and ".." not in p.parts,
+                 "noncanonical selected runtime path")
+    for parent in p.parents:
+        info=parent.lstat()
+        journal.need(stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not info.st_mode&0o022,
+                     "unprotected selected runtime ancestry")
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    try:
+        before=os.fstat(fd)
+        journal.need(stat.S_ISREG(before.st_mode) and before.st_uid==0 and not before.st_mode&0o022,
+                     "unprotected selected runtime file")
+        with os.fdopen(os.dup(fd),"rb") as stream:
+            result=hashlib.file_digest(stream,"sha256").hexdigest()
+        after=os.fstat(fd)
+        named=p.lstat()
+        witness=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+        journal.need(witness(before)==witness(after)==witness(named),"selected runtime changed")
+        return result
+    finally:os.close(fd)
+
+
+def _process():
+    status=dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    # /proc stat comm may contain spaces and parentheses.
+    start=Path("/proc/self/stat").read_text().rsplit(")",1)[1].split()[19]
+    exe=os.readlink("/proc/self/exe")
+    return dict(pid=os.getpid(),starttime=start,boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                invocation_id=os.environ.get("INVOCATION_ID",""),
+                cgroup=Path("/proc/self/cgroup").read_text(),
+                uid=os.geteuid(),gid=os.getegid(),groups=os.getgroups(),
+                executable=exe,executable_sha256=_file_sha(exe),
+                cmdline_sha256=hashlib.sha256(Path("/proc/self/cmdline").read_bytes()).hexdigest(),
+                mount_ns=os.readlink("/proc/self/ns/mnt"),network_ns=os.readlink("/proc/self/ns/net"),
+                private_mount=os.readlink("/proc/self/ns/mnt")!=os.readlink("/proc/1/ns/mnt"),
+                private_network=os.readlink("/proc/self/ns/net")!=os.readlink("/proc/1/ns/net"),
+                interfaces=sorted(line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]),
+                capabilities={k:status[k].strip() for k in ("CapInh","CapPrm","CapEff","CapBnd","CapAmb")},
+                no_new_privs=status["NoNewPrivs"].strip(),seccomp=status["Seccomp"].strip(),
+                core_limit=list(resource.getrlimit(resource.RLIMIT_CORE)),
+                isolated=bool(sys.flags.isolated and sys.dont_write_bytecode))
+
+
+def verify_role(grant,approved_sha256,*,initial=False):
+    """Read back actual process and approved runtime files before key access."""
+    journal.exact(grant,"schema entrypoint process runtime unit_sha256 owner_pin_sha256 state_pin_sha256 signer_pin_sha256 public_key_sha256 original_delivery_sha256 original_request_sha256 original_receipt_pin_sha256 receipt_sha256 expires_at")
+    journal.sha(approved_sha256)
+    journal.need(journal.digest(grant)==approved_sha256 and grant["schema"]==SCHEMA
+                 and grant["entrypoint"]==ENTRYPOINT and type(grant["expires_at"]) is int
+                 and 0<grant["expires_at"]-time.time()<=900,"unapproved or expired recovery role")
+    for key in ("unit_sha256","owner_pin_sha256","state_pin_sha256","signer_pin_sha256",
+                "public_key_sha256","original_delivery_sha256","original_request_sha256",
+                "original_receipt_pin_sha256","receipt_sha256"):
+        journal.sha(grant[key])
+    actual=_process()
+    journal.need(actual==grant["process"],"recovery process identity differs")
+    journal.need(actual["uid"]==actual["gid"]==0 and set(actual["groups"])<={0}
+                 and actual["private_mount"] and actual["private_network"] and actual["interfaces"]==["lo"]
+                 and actual["invocation_id"] and actual["cgroup"]
+                 and actual["no_new_privs"]=="1" and actual["seccomp"]=="2"
+                 and actual["core_limit"]==[0,0] and actual["isolated"],
+                 "restricted recovery process constraints unavailable")
+    runtime=grant["runtime"]
+    journal.need(type(runtime) is dict and runtime.get(actual["executable"])==actual["executable_sha256"]
+                 and str(Path(__file__).resolve()) in runtime and 1<len(runtime)<=8192,
+                 "incomplete selected runtime inventory")
+    for path,expected in runtime.items():
+        journal.sha(expected)
+        journal.need(_file_sha(path)==expected,"selected recovery runtime differs")
+    if initial:
+        # The trusted supervisor passes no unrelated inherited descriptors.
+        # /proc enumeration itself may briefly expose its now-closed fd.
+        for name in os.listdir("/proc/self/fd"):
+            if name.isdigit() and int(name)>2:
+                try:os.fstat(int(name))
+                except OSError:continue
+                journal.need(False,"unrelated inherited descriptor in recovery role")
+    return True
+
+
+def run_selected(grant,approved_sha256,*,jnl,signer,policy,authority,request,signed_delivery):
+    """One terminal recovery operation, no unsigned witness callback input.
+
+    Only the trusted root-control supervisor constructs this context from
+    fixed protected owner selection; the verified runtime and unit/backing
+    proof, capability minimality, no fork/exec/trace and isolation from other
+    ordinary root roles must additionally be enforced by that supervisor.
+    """
+    def role(initial=False):
+        verify_role(grant,approved_sha256,initial=initial)
+    role(True)
+    journal.need(jnl.state_custody is not None
+                 and journal.digest(jnl.pin)==grant["owner_pin_sha256"]
+                 and journal.digest(jnl.state_custody.pin)==grant["state_pin_sha256"]
+                 and journal.digest(signer.pin)==grant["signer_pin_sha256"]
+                 and hashlib.sha256(jnl.key).hexdigest()==grant["public_key_sha256"]
+                 and signer.public==jnl.key
+                 and journal.digest(signed_delivery)==grant["original_delivery_sha256"]
+                 and journal.digest(request)==grant["original_request_sha256"],
+                 "recovery role owner, key, backing or delivery selection differs")
+    def custody(**fds):
+        role()
+        signer.custody(**fds)
+        role()
+    # Existing signer checks exact actual held key/lock/STATE before reading
+    # the key. The role guard wraps that descriptor check, not a path reopen.
+    bound=type(signer)(Path(signer.pin["directory"]),signer.pin,grant["signer_pin_sha256"],
+                       public_key=jnl.key,verify_custody=custody)
+    def witness(challenge,number,guard):
+        role()
+        guard()
+        # terminal._recover independently verifies actual app publication
+        # immediately before and after this fixed-domain witness.
+        return dict(schema=ipc.ACK_SCHEMA,kind="installed",
+            **{k:policy[k] for k in ("host_id","registry_id","scope_id","installation_id",
+                "state_volume_id","boot_id","invocation_id","credential_revision",
+                "authority_revision","app_source_sha256")},
+            request_id=request["request_id"],delivery_id=signed_delivery["delivery"]["delivery_id"],
+            sequence=number,fresh_nonce=challenge["nonce"],
+            witness={"status":"installed","installed_bytes_verified":True})
+    from zog.archive_mirror import provider_credentials as provider
+    from zog.host_identify import archive_credentials as ac
+    name=provider.original_receipt_name(ac.provider_scope(authority["scope"]),
+                                        signed_delivery["delivery"]["delivery_id"])
+    return terminal.recover(jnl,policy=policy,authority=authority,signer=bound,witness=witness,
+                            request=request,signed_delivery=signed_delivery,receipt_name=name,
+                            approved_receipt_sha256=grant["receipt_sha256"],
+                            _owner_pin_sha256=grant["original_receipt_pin_sha256"])

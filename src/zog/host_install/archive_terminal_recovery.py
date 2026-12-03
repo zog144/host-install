@@ -69,7 +69,7 @@ def publish_exact(fd,name,before,after,guard):
 
 
 def recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
-            receipt_name,approved_receipt_sha256):
+            receipt_name,approved_receipt_sha256,_owner_pin_sha256=None):
     """Recover only the actual selected archive writer's original publication.
 
     The caller supplies the original independently retained receipt digest,
@@ -99,11 +99,11 @@ def recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
     return _recover(jnl,policy=policy,authority=authority,signer=signer,witness=witness,
                     request=request,signed_delivery=signed_delivery,receipt_name=receipt_name,
                     approved_receipt_sha256=approved_receipt_sha256,
-                    verify_application=verify_application)
+                    verify_application=verify_application,owner_pin_sha256=_owner_pin_sha256)
 
 
 def _recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
-             receipt_name,approved_receipt_sha256,verify_application):
+             receipt_name,approved_receipt_sha256,verify_application,owner_pin_sha256=None):
     """Bind a pre-existing authenticated original receipt to the owner row.
 
     verify_application(receipt, request, signed_delivery, guard) must use
@@ -145,6 +145,12 @@ def _recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
                 cd.validate_receipt(receipt,request,delivery,now=authority["now"])
                 return receipt
             receipt=read_receipt()
+            def original_pin():
+                if owner_pin_sha256 is not None:
+                    from .archive_original_receipt_pin import verify_retained
+                    pin=verify_retained(fd,evidence,owner_pin_sha256,approved_receipt_sha256)
+                    journal.need(pin["receipt_id"]==receipt["receipt_id"],"original owner receipt ID differs")
+            original_pin()
             policy_sha=journal.digest(policy)
             auth_sha=journal.digest(jnl._current(state,evidence,policy,"installed",authority))
             def context():
@@ -154,6 +160,7 @@ def _recover(jnl,*,policy,authority,signer,witness,request,signed_delivery,
             def current():
                 guard()
                 context()
+                original_pin()
                 journal.need(read_receipt()==receipt,"original receipt changed")
                 verify_application(copy.deepcopy(receipt),request,signed_delivery,guard)
                 journal.need(read_receipt()==receipt,"application receipt changed during witness")
