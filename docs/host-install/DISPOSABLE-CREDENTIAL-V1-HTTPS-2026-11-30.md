@@ -65,3 +65,21 @@ Never install on the real issuer or Command Center. CI tests separate
 process and namespace resume, same-boot refusal and second-resume refusal;
 actual reboot and the remaining expiry/revocation/interrupted-record
 matrix are Work gates, not claimed by this source test.
+
+## Fresh persistent validity selection (2026-12-03)
+
+Fresh persistent terminal fixtures require an explicit `--fixture-validity-hours`
+integer from 2 through 72. This is a proposed disposable-only bounded range,
+not an owner-approved duration. CI uses 24 hours as a test value; Work must
+obtain the owner's chosen duration before creating fresh fixtures. Signed
+authority and local approval expire at the same original deadline, both TLS
+certificates one hour later. Ephemeral cases retain their original one-hour
+authority and two-hour TLS validity, including all expiry/revocation tests.
+Request/delivery/cancellation protocol lifetimes are unchanged. The checkpoint
+output exposes all three absolute Unix-time deadlines. Resume rejects any
+validity override, checks original retained file hashes and launcher identity,
+and refuses expired authority/local/TLS before writing resume-intent. Do not
+edit old checkpoints or regenerate their signed authorization, local approval,
+TLS files, keys or receipt. Old expired fixtures remain evidence only. A new
+fixture requires a new identity, fresh reviewed launcher and separate reboot
+authorization; no live activation.

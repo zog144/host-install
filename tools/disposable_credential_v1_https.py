@@ -130,7 +130,7 @@ def private_bytes(k):
     from cryptography.hazmat.primitives.serialization import Encoding,PrivateFormat,NoEncryption
     return k.private_bytes(Encoding.PEM,PrivateFormat.PKCS8,NoEncryption())
 
-def tls(root):
+def tls(root, validity_hours):
     from datetime import datetime,timedelta,timezone
     from cryptography import x509
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -143,7 +143,7 @@ def tls(root):
     def cert(subject, signer, public, is_ca):
         b=(x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
            .public_key(public).serial_number(x509.random_serial_number())
-           .not_valid_before(now-timedelta(minutes=1)).not_valid_after(now+timedelta(hours=2))
+           .not_valid_before(now-timedelta(minutes=1)).not_valid_after(now+timedelta(hours=validity_hours+1))
            .add_extension(x509.BasicConstraints(ca=is_ca,path_length=0 if is_ca else None),critical=True))
         if not is_ca:
             b=b.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),critical=False)
@@ -154,7 +154,7 @@ def tls(root):
     save(p,private_bytes(server))
     os.chown(p,UID,GID)
 
-def prepare(root,port,case):
+def prepare(root,port,case,validity_hours=1):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from zog.host_identify import credential_delivery as cd, signatures
     from zog.root_control import issuer_credentials as credentials
@@ -162,7 +162,7 @@ def prepare(root,port,case):
         (root/n).mkdir(mode=0o700)
     for n in ("ingress","socket"):
         os.chown(root/n,0,GID);(root/n).chmod(0o750)
-    tls(root)
+    tls(root,validity_hours)
     host,authority=Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate()
     now=int(time.time())
     guid=lambda:str(uuid.uuid4())
@@ -172,7 +172,7 @@ def prepare(root,port,case):
        "state_volume_id":guid(),"registry_id":"primary","consumer":"certify-manage",
        "purpose":"issuer-cloudflare-dns01","credential_id":"cloudflare-test-"+uuid.uuid4().hex,
        "credential_revision":4,"authorization_id":guid(),"revision":2,"status":"approved",
-       "approved_at":now-10,"revoked_at":None,"expires_at":now+3600}
+       "approved_at":now-10,"revoked_at":None,"expires_at":now+validity_hours*3600}
     # Signed canonical authorization is separately retained on both sides.
     envelope=cd.sign_authorization(a,authority)
     save(root/"station/authority-key.pem",private_bytes(authority))
@@ -195,7 +195,7 @@ def prepare(root,port,case):
            "certificate_id":"station-web","assignment_id":guid(),"assignment_revision":3,
            "credential_id":guid(),"credential_revision":4,"zone_id":"synthetic_zone",
            "zone_name":"example.test","grant_id":"1"*32,"storage_id":"2"*32,
-           "policy_sha256":"3"*64,"receipt_sha256":"4"*64,"expires_at":now+3600}
+           "policy_sha256":"3"*64,"receipt_sha256":"4"*64,"expires_at":now+validity_hours*3600}
     save(root/"receiver/local-approval.json",local)
     save(root/"station/local-id.json",{"id":credentials._authorization_id(local)})
     # Fixed scenario control, contains no credentials.
@@ -601,8 +601,38 @@ def fixture_identity(root):
         return {"dev":st.st_dev,"ino":st.st_ino,"uid":st.st_uid,"gid":st.st_gid,"mode":stat.S_IMODE(st.st_mode)}
     return {"root":row(root),"lock":row(lock),"parent":row(root.parent)}
 
+def retained_validity(root, *, now=None):
+    """Report original deadlines; never refresh a checkpoint or its files."""
+    from cryptography import x509
+    moment=int(time.time()) if now is None else now
+    original=load(root/"receiver/original.json")
+    local=load(root/"receiver/local-approval.json")
+    deadline=original["expires_at"]
+    need(type(deadline) is int and local["expires_at"]==deadline,
+         "retained authority and local approval deadlines differ")
+    ca=x509.load_pem_x509_certificate((root/"receiver/ca.pem").read_bytes())
+    server=x509.load_pem_x509_certificate((root/"ingress/cert.pem").read_bytes())
+    tls_deadline=min(int(c.not_valid_after_utc.timestamp()) for c in (ca,server))
+    need(moment<deadline and moment<tls_deadline,"retained fixture validity expired; HOLD")
+    return {"authority_expires_at":deadline,"local_approval_expires_at":deadline,
+            "tls_expires_at":tls_deadline}
+
+
+def fixture_validity(case,fixture_id,resume_sha,hours):
+    if resume_sha:
+        need(hours is None,"cannot change retained fixture validity")
+        return 1
+    if fixture_id:
+        need(case in TERMINAL_CASES and type(hours) is int and 2<=hours<=72,
+             "fresh persistent fixture requires explicit --fixture-validity-hours (2..72)")
+        return hours
+    need(hours is None,"validity override is only for fresh persistent fixtures")
+    return 1
+
+
 def checkpoint(root, case, op, before, first_nonce):
     # Broker and ingress have stopped; socket and ready marker removed.
+    deadlines=retained_validity(root)
     value={"schema":"zog-credential-v1-persistent-fixture-v1","case":case,
            "boot_id":boot_id(),"identity":fixture_identity(root),"operation_sha256":hashlib.sha256(canonical(op)).hexdigest(),
            "original_request_id":op["request"]["request_id"],"first_nonce":first_nonce,
@@ -614,7 +644,7 @@ def checkpoint(root, case, op, before, first_nonce):
             "fixture_id":root.name.removeprefix(PREFIX),"boot_id":value["boot_id"],
             "request_id":value["original_request_id"],
             "checkpoint_sha256":hashlib.sha256((root/"checkpoint.json").read_bytes()).hexdigest(),
-            "production_activation_authorized":False}
+            **deadlines,"production_activation_authorized":False}
 
 def reopen_checkpoint(root, case, expected_sha, require_reboot):
     need(not (root/"resume-intent.json").exists() and not (root/"completed.json").exists(),
@@ -631,11 +661,13 @@ def reopen_checkpoint(root, case, expected_sha, require_reboot):
     need(fixture_identity(root)==value["identity"],"retained root/lock identity differs")
     need(retained_inventory(root)==value["inventory"],"retained fixture identity or bytes differ")
     need((root/"launcher.py").read_bytes()==Path(__file__).read_bytes(),"selected launcher changed")
+    retained_validity(root)
     save(root/"resume-intent.json",{"checkpoint_sha256":expected_sha,"boot_id":boot_id()})
     sync_dir(root)
     return value
 
-def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
+def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False, validity_hours=None):
+    hours=fixture_validity(case,fixture_id,resume_sha,validity_hours)
     check_installed()
     selected=(persistent_root(fixture_id,bool(resume_sha)) if fixture_id else
               tempfile.TemporaryDirectory(prefix=PREFIX,dir="/run"))
@@ -654,7 +686,7 @@ def run_case(case, fixture_id=None, resume_sha=None, require_reboot=False):
         original=load(root/"receiver/original.json") if retained else None
         port=int(original["issuer"].rsplit(":",1)[1]) if retained else 0
         listener.bind(("127.0.0.1",port));listener.listen(8)
-        if original is None:original=prepare(root,listener.getsockname()[1],case)
+        if original is None:original=prepare(root,listener.getsockname()[1],case,hours)
         children=[]
         def command(role,*args):
             return [sys.executable,"-I","-B",str(script),"--child",role,str(root),*args]
@@ -1005,12 +1037,14 @@ def main():
     parser.add_argument("--disposable",action="store_true")
     parser.add_argument("--case",choices=CASES)
     parser.add_argument("--fixture-id")
+    parser.add_argument("--fixture-validity-hours",type=int,help="explicit fresh persistent fixture validity (2..72); TLS one hour longer")
     parser.add_argument("--resume-checkpoint-sha256")
     parser.add_argument("--require-reboot",action="store_true")
     parser.add_argument("--child",nargs="+",help=argparse.SUPPRESS)
     args=parser.parse_args()
     check_network()
     if args.child:
+        need(args.fixture_validity_hours is None,"child cannot select fixture validity")
         role,name,*extra=args.child
         root=Path(name)
         need(root.parent in (Path("/run"),PERSISTENT_PARENT) and root.name.startswith(PREFIX) and
@@ -1030,7 +1064,7 @@ def main():
     need(args.case in TERMINAL_CASES or not args.fixture_id,"write-interruption cases use fresh ephemeral fixtures only")
     need(not args.resume_checkpoint_sha256 or args.fixture_id,"resume requires retained fixture ID")
     need(not args.require_reboot or args.resume_checkpoint_sha256,"reboot gate requires resume")
-    print(json.dumps(run_case(args.case,args.fixture_id,args.resume_checkpoint_sha256,args.require_reboot),sort_keys=True))
+    print(json.dumps(run_case(args.case,args.fixture_id,args.resume_checkpoint_sha256,args.require_reboot,args.fixture_validity_hours),sort_keys=True))
 
 if __name__=="__main__":
     try:
