@@ -8,6 +8,7 @@ not a listener, a generic receipt import or authorization to send credentials.
 """
 import array
 import hashlib
+import hmac
 import json
 import os
 import socket
@@ -48,7 +49,11 @@ class OriginalPublicationChannel:
 
     def _verify_owner(self):
         status=self.owner.inspect_handoff()
-        ipc.validate_transfer(self.transfer,self.policy,handoff_state=status)
+        ipc._validate_original_transfer(self.transfer,self.policy)
+        journal.need(status["status"]=="delivered" and status["revoked"] is False
+                     and status["request_id"]==self.transfer["request_id"]
+                     and status["delivery_id"]==self.transfer["delivery_id"],
+                     "original channel requires fresh undisbursed delivery")
         journal.need(self.request["request_id"]==self.transfer["request_id"]
                      and self.signed_delivery["delivery"]["delivery_id"]==self.transfer["delivery_id"],
                      "original receipt channel delivery differs")
@@ -63,6 +68,15 @@ class OriginalPublicationChannel:
         """Source-only original dispatch, never available from recovery."""
         journal.need(not self.dispatched and not self.used,"original dispatch already attempted")
         self._verify_socket()
+        size=ipc.check_sealed_secret_fd(fd)
+        original=cd.secret_bytes(self.signed_delivery["delivery"])
+        journal.need(size==len(original) and hmac.compare_digest(os.pread(fd,size,0),original),
+                     "original sealed delivery bytes differ")
+        # Only the fresh delivered->installing transition permits dispatch.
+        # An old installing row (including loss before dispatch-fence write)
+        # cannot construct or resume an original channel.
+        self.owner.begin_install_handoff(request=self.request,
+            delivery=self.signed_delivery["delivery"],signed_delivery=self.signed_delivery)
         # Commit a create-once dispatch fence before the side effect. A lost
         # send or process is uncertain; never reconnect or retry it.
         directory,lock,marker=self.owner._open()
