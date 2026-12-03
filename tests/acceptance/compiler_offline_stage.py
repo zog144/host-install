@@ -16,6 +16,147 @@ from unittest.mock import patch
 from zog.host_install import compiler_release_offline as offline
 from zog.host_install import compiler_controller_versioned_install as installer
 
+def reviewed_transaction(profile, report, active, previous):
+    """Actual installer and fixed independent verifier; only manager simulated."""
+    from zog.host_deploy import fonts_unit_composition as composition
+    from zog.host_deploy import fonts_versioned_runtime as core
+    from zog.host_deploy.compiler_release_profiles import pins
+    verifier = offline.reviewed_verifier(profile)
+    release = report["release_id"]
+    dest = installer.VERSIONS/release
+    backup = installer.BACKUPS/release
+    service = offline.SERVICE
+    drops = active.with_name(service+".d")
+    drops.mkdir()
+    staged_drops = dest/"systemd"/(service+".d")
+    for name in ("gateway-mounts.conf", "issuer-persistence.conf"):
+        shutil.copy2(staged_drops/name, drops/name)
+    (drops/"60-retiring.conf").write_bytes(
+        ("[Service]\nReadOnlyPaths="+str(previous)+"\n").encode())
+    old_exe = previous/"bin/root-control"
+    old_exe.parent.mkdir()
+    old_exe.write_bytes(b"disposable old compiler executable")
+    old_exe.chmod(0o755)
+    active.chmod(0o644)
+    original = active.read_bytes()
+    staged = (dest/"systemd"/service).read_bytes()
+    def command(path, argv=None):
+        return dict(path=str(path),argv=argv or str(path),
+                    flags=dict(ignore_errors="no",flags=""))
+    def effective(exe, *, old):
+        return dict(ExecStart=[command(exe)],
+                    ExecStartPre=[command("/usr/bin/test","/usr/bin/test -d /state/issuer")],
+                    ReadOnlyPaths="/state/issuer"+(" "+str(previous) if old else ""),
+                    Requires="state.mount",After="state.mount")
+    original_effective=effective(old_exe,old=True)
+    selected_effective=effective(dest/"bin/root-control",old=False)
+    original_dropins=installer._dropins(Path("/"),drops)
+    loaded={}
+    def refresh():
+        loaded["masked"]=active.is_symlink()
+        loaded["body"]=None if loaded["masked"] else active.read_bytes()
+        loaded["names"]=sorted(p.name for p in drops.iterdir())
+    refresh()
+    def manager(args,**kwargs):
+        if args==["/usr/bin/systemctl","daemon-reload"]:
+            refresh()
+            return subprocess.CompletedProcess(args,0)
+        if args==["/usr/bin/systemctl","--no-pager","--all","show",
+                  "--property=Id,LoadState,ActiveState,SubState,Job",service]:
+            state="masked" if loaded["masked"] else "loaded"
+            return subprocess.CompletedProcess(args,0,stdout=
+                f"Id={service}\nLoadState={state}\nActiveState=inactive\nSubState=dead\nJob=\n")
+        if args==["/usr/bin/systemctl","show","--no-pager",
+                  "--property=DropInPaths","--property=LoadState",service]:
+            return subprocess.CompletedProcess(args,0,stdout=
+                "LoadState=loaded\nDropInPaths="+" ".join(str(drops/n) for n in loaded["names"])+"\n")
+        raise AssertionError("unexpected simulated manager request: "+repr(args))
+    checks=[]
+    def verify_loaded(name,*,fragment,names,expected):
+        assert name==service and fragment==str(active) and not loaded["masked"]
+        assert sorted(names)==loaded["names"]
+        assert loaded["body"]==active.read_bytes()
+        assert expected==(original_effective if loaded["body"]==original else selected_effective)
+        checks.append((loaded["body"],tuple(loaded["names"])))
+        return {"process_metadata":{}}
+    with patch.object(installer,"_current_manager_composition",
+                      return_value=(original_effective,{})), patch.object(
+                      composition,"verify_loaded",verify_loaded):
+        custody=installer.preserve(release,service=service,original_runtime=str(previous),runner=manager)
+        receipt_path=backup/"preservation.json"
+        receipt=receipt_path.read_bytes()
+        capture=verifier.capture_installed_inventory(release)
+        assert capture["installed_tree_sha256"]==report["installed_tree_sha256"]
+        files=[]
+        for role in verifier.SELECTED_SOURCES:
+            files.append(dict(role=role+"-module",**capture["modules"][role+"-module"]))
+            record=dest/report["installed"][role]["record"]
+            files.append(dict(role=role+"-record",path=str(record),
+                              sha256=offline.sha(record.read_bytes()),size=record.stat().st_size))
+        launcher=dest/"bin/root-control"
+        files.append(dict(role="launcher",path=str(launcher),
+                          sha256=offline.sha(launcher.read_bytes()),size=launcher.stat().st_size))
+        staged_unit=dest/"systemd"/service
+        selection=dict(schema=verifier.SCHEMA,contract=verifier.CONTRACT,release_id=release,
+            sources=verifier.SELECTED_SOURCES,wheelhouse_manifest_sha256=report["manifest_sha256"],
+            service=dict(name=service,active_unit=str(active),staged_unit=str(staged_unit),
+                         staged_sha256=offline.sha(staged),exec_start=str(launcher)),
+            rollback=dict(saved_unit=str(backup/service),saved_runtime_root=str(backup/"previous-runtime"),
+                preservation_sha256=offline.sha(receipt),**{k:custody[k] for k in (
+                    "original_runtime","unit_sha256","runtime_tree_sha256","legacy_inventory_schema",
+                    "legacy_inventory_sha256","python_interpreter_chain")}),
+            composition=dict(original_fragment=custody["original_fragment"],
+                selected_fragment=dict(path=str(staged_unit),sha256=offline.sha(staged),
+                    size=len(staged),mode=0o644,uid=0,gid=0),
+                original_dropins=original_dropins,selected_dropins=report["dropins"],
+                original_effective=original_effective,selected_effective=selected_effective),
+            files=files,installed_tree_sha256=capture["installed_tree_sha256"],
+            lane=dict(name=pins(profile)["lane"],specification_sha256="a"*64,enabled=False))
+        selection_dir=Path(core.SELECTIONS)
+        selection_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+        approval=selection_dir/(release+".json")
+        raw=verifier.selection_bytes(selection)
+        approval.write_bytes(raw);approval.chmod(0o600)
+        digest=offline.sha(raw)
+        opts=dict(profile=profile,stage_receipt_sha256=report["stage_receipt_sha256"],runner=manager)
+        # A rehashed foreign receipt still cannot substitute the actual predecessor.
+        foreign=dict(custody,original_runtime=str(installer.VERSIONS/("e"*32)))
+        receipt_path.write_bytes(installer._json(foreign))
+        bad=dict(selection,rollback=dict(selection["rollback"],
+                 preservation_sha256=offline.sha(receipt_path.read_bytes())))
+        bad_raw=verifier.selection_bytes(bad);approval.write_bytes(bad_raw)
+        try:
+            installer.select(approval,offline.sha(bad_raw),**opts)
+        except installer.CompilerInstallerHold as error:
+            assert "foreign predecessor" in str(error),str(error)
+        else:
+            raise AssertionError("foreign predecessor accepted")
+        assert active.read_bytes()==original and not (backup/"selection-transaction.json").exists()
+        receipt_path.write_bytes(receipt);approval.write_bytes(raw)
+        tx=installer.select(approval,digest,**opts)
+        assert tx["state"]=="selected" and active.read_bytes()==staged
+        assert tx["release_review"]["preservation_sha256"]==offline.sha(receipt)
+        actual_inspect=verifier.inspect_restored
+        guard=drops/composition.GUARD_NAME
+        def interrupt(selection):
+            assert guard.is_file() and active.read_bytes()==original
+            actual_inspect(selection)
+            raise OSError("interrupted after guarded rollback verification")
+        with patch.object(verifier,"inspect_restored",interrupt):
+            try:installer.restore(approval,digest,**opts)
+            except OSError as error:assert "interrupted after guarded" in str(error)
+            else:raise AssertionError("rollback interruption not injected")
+        assert guard.is_file() and active.read_bytes()==original
+        assert json.loads((backup/"selection-transaction.json").read_bytes())["state"]=="restoring"
+        tx=installer.restore(approval,digest,**opts)
+        assert tx["state"]=="restored" and not guard.exists()
+        assert active.read_bytes()==original and installer._dropins(Path("/"),drops)==original_dropins
+        assert receipt_path.read_bytes()==receipt
+        assert any(body==original and composition.GUARD_NAME in names for body,names in checks)
+        assert checks[-1]==(original,tuple(sorted(p.name for p in drops.iterdir())))
+        print("ZOG_FIXED_PROFILE_GUARDED_ROLLBACK_PASS",profile,release,flush=True)
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("profile",choices=offline.PROFILES)
@@ -46,7 +187,10 @@ def main():
         release=offline.sha((m["reference_release_id"]+"native-stage-test").encode())[:32]
         unit=root/"candidate.service"
         drops=root/"dropins";drops.mkdir()
-        (drops/"gateway-mounts.conf").write_bytes(b"[Unit]\nAfter=state.mount\n")
+        (drops/"gateway-mounts.conf").write_bytes(b"[Unit]\nAfter=state.mount\nRequires=state.mount\n")
+        if a.reviewed_wheelhouse:
+            (drops/"issuer-persistence.conf").write_bytes(
+                b"[Service]\nExecStartPre=/usr/bin/test -d /state/issuer\nReadOnlyPaths=/state/issuer\n")
         drop_hash=offline.sha(offline.canonical(installer._dropins(Path("/"),drops)))
         python=Path("/usr/bin/python3.12")
         python_sha=offline.sha(python.resolve().read_bytes())
@@ -136,6 +280,8 @@ def main():
         refuse(partial,bundle,digest,partial_opts,"release or rollback already exists")
         assert (incomplete/"partial").read_bytes()==b"retained uncertain bytes"
         assert installer._inventory(Path("/"),previous)==old_tree and active.read_bytes()==original
+        if a.reviewed_wheelhouse:
+            reviewed_transaction(a.profile,report,active,previous)
         # Deliberately retain evidence in artifact output, never the venv.
         output=Path("/work")/(a.profile+"-offline-stage-evidence.json")
         output.write_bytes(offline.canonical(report))
