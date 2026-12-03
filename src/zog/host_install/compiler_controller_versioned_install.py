@@ -840,8 +840,15 @@ def _switch_dropins(root, active_dir, existing, wanted_dir, wanted, guard):
 
 
 
-def _reviewed(selection_file, expected_sha256):
-    """Use the actual host-deploy PR35 independently reviewed inspector."""
+def _reviewed(selection_file, expected_sha256, *, profile=None):
+    """Use an explicitly selected fixed verifier; default remains historical."""
+    if profile is not None:
+        from .compiler_release_offline import reviewed_verifier
+        verifier = reviewed_verifier(profile)
+        require(callable(getattr(verifier, "inspect_restored", None)),
+                "independent verifier lacks guarded restoration support")
+        selection = verifier.load_reviewed_selection(str(selection_file), expected_sha256)
+        return verifier, selection
     from zog.host_deploy import fonts_versioned_runtime as verifier
     require(verifier.SCHEMA == "zog-first-fonts-versioned-controller-selection-v1"
             and verifier.CONTRACT == "zog-build-inherited-peer-v2"
@@ -851,6 +858,62 @@ def _reviewed(selection_file, expected_sha256):
             "installed host-deploy verifier does not match selected compiler contract")
     selection = verifier.load_reviewed_selection(str(selection_file), expected_sha256)
     return verifier, selection
+
+
+def _release_review(root, profile, selection, stage_receipt_sha256):
+    """Bind the actual stage and candidate-specific preservation before mutation.
+
+    The approved selection already binds the entire candidate tree (including
+    its receipt), service composition, and predecessor receipt digest. Caller
+    holds the installer lock and the external privileged-writer fence.
+    """
+    if profile is None:
+        require(stage_receipt_sha256 is None, "stage receipt requires explicit profile")
+        return None
+    from . import compiler_release_offline as offline
+    release = selection["release_id"]
+    rollback = selection["rollback"]
+    report = offline.read_reviewed_stage(
+        profile, release, stage_receipt_sha256,
+        selection["installed_tree_sha256"], root=root)
+    require(report["service"] == selection["service"]["name"]
+            and report["manifest_sha256"] == selection["wheelhouse_manifest_sha256"]
+            and report["sources"] == selection["sources"]
+            and report["unit_sha256"] == selection["service"]["staged_sha256"]
+            and report["dropins"] == selection["composition"]["selected_dropins"],
+            "reviewed offline stage differs from selected service or sources")
+    receipt_raw = _regular(root, host_path(root, BACKUPS / release / "preservation.json"))
+    receipt_digest = hashlib.sha256(receipt_raw).hexdigest()
+    require(receipt_digest == rollback["preservation_sha256"],
+            "preservation receipt differs from reviewed digest")
+    receipt = json.loads(receipt_raw)
+    require(receipt.get("original_runtime") == rollback["original_runtime"]
+            and receipt.get("release_id") == release
+            and receipt.get("service") == selection["service"]["name"]
+            and receipt.get("runtime_tree_sha256") == rollback["runtime_tree_sha256"],
+            "foreign predecessor preservation receipt")
+    return {"profile": profile, "stage_receipt_sha256": stage_receipt_sha256,
+            "installed_tree_sha256": selection["installed_tree_sha256"],
+            "preservation_sha256": receipt_digest,
+            "predecessor_runtime": rollback["original_runtime"]}
+
+
+def _check_release_review(tx, binding):
+    require(tx.get("release_review") == binding
+            and (binding is not None or "release_review" not in tx),
+            "transaction release or predecessor approval differs")
+
+
+def _inspect_guarded_restore(verifier, selection, profile):
+    if profile is not None:
+        report = verifier.inspect_restored(selection)
+        require(report.get("phase") == "restored"
+                and report.get("startup_guard_verified") is True
+                and report.get("rollback_preserved") is True
+                and report.get("execution_authorized") is False
+                and report.get("predecessor_runtime") == selection["rollback"]["original_runtime"]
+                and report.get("preservation_sha256") == selection["rollback"]["preservation_sha256"],
+                "independent guarded restoration evidence differs")
 
 
 def _umask_reduced_mode(observed, reviewed):
@@ -925,15 +988,18 @@ def _issuer_replacement_binding(root, selection, approval_digest, custody,
         raise CompilerInstallerHold(str(error)) from error
 
 
-def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess.run):
+def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess.run,
+           profile=None, stage_receipt_sha256=None):
     """Guarded multi-file selection, with persistent mask and durable recovery."""
     root = _require_root(root)
-    verifier, selection = _reviewed(selection_file, expected_sha256)
+    verifier, selection = (_reviewed(selection_file, expected_sha256) if profile is None
+                           else _reviewed(selection_file, expected_sha256, profile=profile))
     release = selection["release_id"]
     service = selection["service"]["name"]
     composition = selection["composition"]
     with _lock(root):
         _inactive(root, service, runner)
+        release_review = _release_review(root, profile, selection, stage_receipt_sha256)
         backup = host_path(root, BACKUPS / release)
         transaction_path = backup / "selection-transaction.json"
         previous_bytes = None
@@ -958,6 +1024,7 @@ def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess
                     and previous_tx.get("new_dropins") ==
                         composition["selected_dropins"],
                     "previous or interrupted compiler selection requires recovery")
+            _check_release_review(previous_tx, release_review)
         verifier.inspect_installed(selection, phase="staged")
         active = host_path(root, selection["service"]["active_unit"])
         current = _regular(root, active)
@@ -1061,6 +1128,8 @@ def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess
               "old_dropins": composition["original_dropins"],
               "new_dropins": composition["selected_dropins"],
               "state": "arming"}
+        if release_review is not None:
+            tx["release_review"] = release_review
         if issuer_binding is not None:
             # This is an independently re-verifiable selection binding, NOT
             # permission to bypass the existing issuer persistence guard.
@@ -1113,10 +1182,11 @@ def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess
 
 
 def restore(selection_file, expected_sha256, *, root=Path("/"),
-            runner=subprocess.run):
+            runner=subprocess.run, profile=None, stage_receipt_sha256=None):
     """Recover original unit+all drop-ins, including interrupted transactions."""
     root = _require_root(root)
-    verifier, selection = _reviewed(selection_file, expected_sha256)
+    verifier, selection = (_reviewed(selection_file, expected_sha256) if profile is None
+                           else _reviewed(selection_file, expected_sha256, profile=profile))
     release = selection["release_id"]
     service = selection["service"]["name"]
     composition = selection["composition"]
@@ -1127,6 +1197,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
         backup = host_path(root, BACKUPS / release)
         transaction_path = backup / "selection-transaction.json"
         tx = json.loads(_regular(root, transaction_path))
+        release_review = _release_review(root, profile, selection, stage_receipt_sha256)
+        _check_release_review(tx, release_review)
         require(tx.get("schema") == SCHEMA and tx.get("release_id") == release
                 and tx.get("service") == service
                 and tx.get("selection_sha256") == expected_sha256
@@ -1209,6 +1281,10 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                 _inactive(root, service, runner)
                 _reload(root, runner)
                 _confirm_guard_loaded(root, service, active_dir, runner)
+                if profile is not None:
+                    _reload(root, runner)
+                    _inactive(root, service, runner)
+                    _confirm_guard_loaded(root, service, active_dir, runner)
                 if root == Path("/"):
                     try:
                         check.verify_loaded(
@@ -1221,6 +1297,7 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                         raise CompilerInstallerHold(str(error)) from error
                 _verify_original_fragment(root, active, original,
                                           composition["original_fragment"])
+                _inspect_guarded_restore(verifier, selection, profile)
                 _remove_guard(root, release, active_dir, service, runner)
             else:
                 _dropin_names(root, active_dir, composition["original_dropins"])
@@ -1235,6 +1312,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                     raise CompilerInstallerHold(str(error)) from error
             _verify_original_fragment(root, active, original,
                                       composition["original_fragment"])
+            if profile is not None:
+                verifier.inspect_installed(selection, phase="staged")
             tx["state"] = "aborted"
             _atomic(transaction_path, _json(tx))
             return tx
@@ -1247,12 +1326,17 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
             # Independently re-attest loaded original properties before
             # permitting any startup; never rely on a stale pre-reboot check.
             from zog.host_deploy import fonts_unit_composition as check
-            guarded = (active_dir / check.GUARD_NAME).exists()
+            guard_path = active_dir / check.GUARD_NAME
+            guarded = guard_path.exists() or guard_path.is_symlink()
             if guarded:
                 guard = _startup_guard(root, release, active_dir)
                 _dropin_names(root, active_dir, sorted(
                     [*composition["original_dropins"], guard],
                     key=lambda entry: entry["name"]))
+                if profile is not None:
+                    _reload(root, runner)
+                    _inactive(root, service, runner)
+                    _confirm_guard_loaded(root, service, active_dir, runner)
                 if root == Path("/"):
                     try:
                         check.verify_loaded(
@@ -1265,6 +1349,7 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                         raise CompilerInstallerHold(str(error)) from error
                 _verify_original_fragment(root, active, original,
                                           composition["original_fragment"])
+                _inspect_guarded_restore(verifier, selection, profile)
                 _remove_guard(root, release, active_dir, service, runner)
             _dropin_names(root, active_dir, composition["original_dropins"])
             if root == Path("/"):
@@ -1278,6 +1363,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                     raise CompilerInstallerHold(str(error)) from error
             _verify_original_fragment(root, active, original,
                                       composition["original_fragment"])
+            if profile is not None:
+                verifier.inspect_installed(selection, phase="staged")
             return tx
         if not _already_masked(active):
             current = _regular(root, active)
@@ -1329,6 +1416,7 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                 raise CompilerInstallerHold(str(error)) from error
         _verify_original_fragment(root, active, original,
                                   composition["original_fragment"])
+        _inspect_guarded_restore(verifier, selection, profile)
         tx["state"] = "restored"
         _atomic(transaction_path, _json(tx))
         _verify_original_fragment(root, active, original,
@@ -1342,6 +1430,8 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                     expected=composition["original_effective"])
             except check.CompositionHold as error:
                 raise CompilerInstallerHold(str(error)) from error
+        if profile is not None:
+            verifier.inspect_installed(selection, phase="staged")
         return tx
 
 
@@ -1365,7 +1455,13 @@ def main(argv=None):
     parser.add_argument("--original-runtime")
     parser.add_argument("--selection")
     parser.add_argument("--expected-selection-sha256")
+    parser.add_argument("--profile", choices=("r5", "fonts"),
+                        help="fixed offline-release verifier; omit only for historical selection")
+    parser.add_argument("--stage-receipt-sha256")
     args = parser.parse_args(argv)
+    if args.profile or args.stage_receipt_sha256:
+        if not (args.select or args.restore) or not (args.profile and args.stage_receipt_sha256):
+            parser.error("--profile and --stage-receipt-sha256 are required together for select/restore")
     if args.stage:
         if not all((args.root_control_source, args.box_control_source,
                     args.image_build_source, args.python, args.unit_template,
@@ -1387,8 +1483,9 @@ def main(argv=None):
     else:
         if not args.selection or not args.expected_selection_sha256:
             parser.error("--select/--restore require independently reviewed selection and SHA256")
-        result = (select(args.selection, args.expected_selection_sha256)
-                  if args.select else restore(args.selection, args.expected_selection_sha256))
+        operation = select if args.select else restore
+        result = operation(args.selection, args.expected_selection_sha256,
+                           profile=args.profile, stage_receipt_sha256=args.stage_receipt_sha256)
     print(json.dumps(result, sort_keys=True))
     return 0
 
