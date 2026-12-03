@@ -151,3 +151,52 @@ witness/backing. No native acceptance or fixture start.
 Repin exact root-control 363d0ce2f42c41589f8a42e2ee65902fa8527b7e. The installer binds the actual held signer STATE descriptor and each directory, lock, key and journal member mount/device to the existing held owner STATE. The independently approved signer pin and independent descriptor-aware backing and uniqueness observer are required; no v1 fallback. The installer constructs a per-call signer adapter, not a new key or journal. The independent witness callback for this new integration returns the exact unsigned observed payload, not a separately signed ACK. The trusted adapter checks exact original/current payload, signs using the selected actual held raw key descriptor, and checks named inode, public identity and metadata around signature. Only the four live scope descriptors are retained between signer callbacks, never a closed temp member. The signer still independently validates its durable signature and sequence. This is an offline source contract proposal requiring root-control independent review, not authority to give an installer or application process a real key.
 
 Archive-mirror has not yet supplied a selected application recovery adapter. Existing terminal tests therefore still use a synthetic application witness under the original lock. Do not claim application recovery acceptance. The app owner must return authenticated original receipt, exact pending/secret/metadata/tombstone reconciliation, and held-descriptor witness under the same scope. Retain prior v1 signer histories untouched. Actual STATE/key provisioning, custody, runtime and authority writer fencing remain native HOLD.
+
+
+## 2026-12-03 — exact original archive writer integration
+
+Archive-mirror PR6 be7581dc767377117e442289b1e6b097bd2f41de
+is selected for the combined source tests. The supported
+`archive_terminal_recovery.recover()` entry point uses
+`application_publication_recovery.verify_original_publication` directly;
+it no longer accepts a caller-supplied application callback. The internal
+`_recover` seam is retained only for isolated earlier owner-journal
+regression tests. This remains a fresh isolated binding, not native approval.
+
+StateLockCustody requires the independently retained original pin to name
+the exact app-owned `provider-credentials/original-application.lock`
+empty, private, regular single-link inode. Existing pins naming any other
+lock HOLD; do not silently regenerate a pin from the current path.
+The actual flocked descriptor is forwarded from hold() through _locked()
+as guard.app_lock_fd, together with its held parent directory and member
+checks. Owner -> app -> signer ordering is unchanged. The original scope
+is independently checked against the retained evidence/current authority
+before the application callback; the original delivery determines the
+receipt filename. The owner must supply the original independently
+retained SHA256 from outside the application tree. No pin from a first
+recovery-time lookup, no synthesized receipt or second FD.
+
+If interrupted before the actual writer publishes the receipt, the
+installer holds the installing owner row and marker; it must not
+reconstruct the receipt or promote the journal. After publication, the
+real application callback authenticates original secret/metadata/receipt,
+checks the matching pending marker and absent revocation, retires only
+that marker and re-verifies under the same original writer lock. The
+receiving owner still requires a fresh independently guarded signer
+observation and commits exact terminal intent and owner state. No
+credential bytes go in recovery evidence or logs.
+
+Combined fixture: one actual sealed memfd delivered to an app process
+running as UID/GID 993; original application writer exits before or after
+receipt publication; parent retains the receipt digest from the original
+publication event in a synthetic owner-only channel. Real app files,
+receipt, lock, signer and recovery; synthetic role/configuration, authority,
+live observation and physical backing. Negative tests cover wrong receipt
+digest, foreign pending marker, replaced lock inode and historical lock
+name. A separate actual signed revocation writer waits on the same inode
+while recovery holds the lock and completes after release. No additional
+FD may be allocated or writer called on recovery/retry. The fixture does
+not prove the native original owner receipt-pin transport or establish a
+live key, STATE, process or runtime binding. Those and independent
+archive/root-control review remain gates. Existing historical cases
+without the original receipt/pin remain HOLD.
