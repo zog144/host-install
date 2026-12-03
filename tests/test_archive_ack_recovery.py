@@ -16,7 +16,7 @@ from zog.host_install import archive_provider_receiver as owner
 from test_archive_provider_receiver_owner import fixtures
 
 
-def make_target(tmp_path, *, app_pid=None):
+def make_target(tmp_path, *, app_pid=None, begin_handoff=True):
     path,r,args,auth,authority,req=fixtures(tmp_path)
     r.claim(**args)
     scope=ac.provider_scope(args["scope"])
@@ -39,7 +39,7 @@ def make_target(tmp_path, *, app_pid=None):
                               "authority_public_key","expected_issuer","now")}
     r.verify_and_record_delivery(**dargs,request=req,signed_delivery=signed,
                                  original_policy=policy,original_transfer=transfer)
-    r.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
+    if begin_handoff:r.begin_install_handoff(request=req,delivery=delivery,signed_delivery=signed)
     ledger=path/"archive-provider-ledger.json"
     original=ledger.read_bytes()
     evidence=json.loads(original)["original_ack_evidence"][req["request_id"]]
@@ -898,8 +898,8 @@ def test_real_archive_publication_original_socket_pin(after):
             os._exit(75)
         os.close(info_r)
         try:
-            t=make_target(state,app_pid=pid)
-            evidence=j.original(json.loads(t.ledger.read_bytes()))
+            t=make_target(state,app_pid=pid,begin_handoff=False)
+            evidence=json.loads(t.ledger.read_bytes())["original_ack_evidence"][t.req["request_id"]]
             meta={k:v for k,v in t.delivery.items() if k not in ("secret","secret_format")}
             meta["schema"]=adapter.METADATA_SCHEMA
             with os.fdopen(info_w,"wb") as out:
@@ -917,6 +917,9 @@ def test_real_archive_publication_original_socket_pin(after):
                                fcntl.F_SEAL_GROW|fcntl.F_SEAL_SEAL)
                     channel.dispatch_once(fd)
                     with pytest.raises(owner.ReceiverHold):channel.dispatch_once(fd)
+                    with pytest.raises(owner.ReceiverHold,match="fresh undisbursed delivery"):
+                        pins.OriginalPublicationChannel(t.r,conn,policy=t.opts["policy"],
+                            transfer=evidence["transfer"],request=t.req,signed_delivery=t.signed_delivery)
                     if after:
                         pin=channel.retain(now=t.opts["authority"]["now"])
                         scope=ac.provider_scope(t.opts["authority"]["scope"])
@@ -934,7 +937,8 @@ def test_real_archive_publication_original_socket_pin(after):
                 finally:os.close(fd)
             _,status=os.waitpid(pid,0);pid=None
             assert os.waitstatus_to_exitcode(status)==73
-            t.unchanged()
+            assert j.original(json.loads(t.ledger.read_bytes()))==evidence
+            assert t.r.inspect_handoff()["status"]=="installing"
         finally:
             listener.close()
             if pid is not None:
