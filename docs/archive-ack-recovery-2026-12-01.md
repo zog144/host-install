@@ -200,3 +200,72 @@ not prove the native original owner receipt-pin transport or establish a
 live key, STATE, process or runtime binding. Those and independent
 archive/root-control review remain gates. Existing historical cases
 without the original receipt/pin remain HOLD.
+
+
+## Restricted archive ACK recovery role (2026-12-03, source candidate)
+
+Root-control PR31 custody decision 7389505527 selects a short-lived,
+owner-approved root-control-managed process. The internal fixed entrypoint
+`zog.host_install.archive_ack_recovery_role.run_selected` takes only the
+trusted supervisor's selected context, not CLI arguments, arbitrary key
+path, callback payload or caller-selected signer. The immutable grant
+binds the actual PID/starttime/boot/invocation/cgroup, executable and
+command-line digest, root identity, capability set, namespaces, selected
+runtime-file inventory and independently approved unit digest, plus
+owner/STATE/v2 signer pin digests, public fingerprint, original request
+and delivery, current policy and signed authority, receipt pin and
+receipt digest. The grant expires within fifteen minutes and a process
+may execute only one selected operation. This is a proposed bounded
+source contract, not an owner-approved native runtime.
+
+Recheck role identity/runtime before signer construction and around
+actual signer descriptor custody and witness. The fixed witness builds
+the exact installed ACK domain only after the terminal recovery code
+independently checks actual original app files under the existing owner
+-> app -> signer lock order. No generic sign API or new RPC. The public
+terminal recovery convenience function from the previous source slice
+is now private (_recover_original); previous isolated journal regressions
+use private seams. This does not restrict arbitrary privileged Python
+imports. Root-control MUST provide the dedicated supervisor launch,
+pre-import full runtime/ELF closure and effective unit attestation,
+minimal exact capability allowlist, no-fork/exec/trace and no-dump
+sandbox, and exclude key directory/fds/process memory from general
+installer, sender, application and other ordinary root roles. A root
+process with unrestricted filesystem or ptrace access is NOT isolated
+by this source or root DAC. Supervisor/administrator remain TCB.
+No native execution until these constraints and actual backing are proven.
+
+Original-time receipt pin: the owner constructs
+`archive_original_receipt_pin.OriginalPublicationChannel` only from
+a fresh delivered owner row on the original authenticated connected
+AF_UNIX SOCK_SEQPACKET. It checks the exact sealed credential bytes,
+durably advances the one-time installing fence and publishes the
+create-once original dispatch record before the sole SCM_RIGHTS send.
+Any loss or old installing row refuses a new channel or retry.
+The application must send the canonical frame
+{schema:"zog-archive-original-receipt-publication-v1",receipt:<canonical receipt>}
+on THAT original socket, after original receipt sync/readback, before
+retiring pending. Owner reads once within a finite timeout, rejects
+ancillary descriptors and foreign identity, validates against original
+request/delivery and stores the exact receipt SHA256, receipt ID and
+original evidence commitment under its protected owner directory.
+No receipt or dispatch temp promotion after uncertainty. No receipt
+pin can be obtained by reading the app tree on recovery. The recovery
+role checks the independently selected owner pin digest and exact
+receipt ID under the original owner/app scope repeatedly before terminal
+commit. App-side frame hook in the combined fixture is deliberately
+test-only; archive-mirror must supply the reviewed actual writer/FD
+adapter hook. Root-control must bind original socket/peer/process
+provenance and integrate original owner delivery path. Do not enable
+this original dispatch source primitive in a native sender until review.
+
+The new tests use an actual original nonroot writer and actual SCM_RIGHTS
+socket; a disposable hook emits the original receipt. The separate role
+test exercises real held app and signer descriptors and receipt using
+synthetic supervisor process facts/fd enumeration, unit and backing
+proof. No claim of actual systemd sandbox isolation or native key
+custody. Process/runtime, public fingerprint, signer/STATE pin, original
+receipt pin, lock inode and backing mismatch hold. Actual native grant
+issuance, scope selection, closure, key isolation and end-to-end
+original-time publisher remain root-control/archive-mirror integration
+and independent review gates; historical rows never adopted.
