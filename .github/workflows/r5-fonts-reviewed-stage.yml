@@ -1,0 +1,73 @@
+name: R5 and Fonts reviewed offline staging
+on:
+  push:
+    branches: [regular/r5-fonts-verifier-staging-20261202]
+  pull_request:
+    paths:
+      - src/zog/host_install/compiler_release_offline.py
+      - src/zog/host_install/compiler_controller_versioned_install.py
+      - src/zog/host_install/compiler_issuer_persistence_binding.py
+      - src/zog/host_install/issuer_guard_deploy.py
+      - tests/test_compiler_release_reviewed_stage.py
+      - tests/acceptance/compiler_offline_stage.py
+      - .github/workflows/r5-fonts-reviewed-stage.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  adapter:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install . pytest
+      - run: python -I -B -m pytest -q tests/test_compiler_release_reviewed_stage.py
+  exact-artifact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [r5, fonts]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-deploy
+          ref: 09bd7c939a3598c06e1ea6d29718c6c1aae29dae
+          path: independent-verifier
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: zog144/host-install
+          run-id: 46956947727
+          name: compiler-${{ matrix.profile }}-offline-wheelhouse
+          path: approved-wheelhouse
+      - name: Independent verification and actual final-prefix install on disposable AL2023
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          docker run --rm -e PROFILE -v "$PWD:/work" -w /work amazonlinux:2023 bash -euc '
+            dnf -y install python3.12 python3.12-pip
+            /usr/bin/python3.12 -m venv --copies /root/stage-operator
+            /root/stage-operator/bin/python -m pip install /work /work/independent-verifier
+            /root/stage-operator/bin/python -I -B /work/tests/acceptance/compiler_offline_stage.py "$PROFILE" /work/approved-wheelhouse --reviewed-wheelhouse
+            sha256sum /work/"$PROFILE"-offline-stage-evidence.json
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-${{ matrix.profile }}-reviewed-stage-evidence
+          path: ${{ matrix.profile }}-offline-stage-evidence.json
+          if-no-files-found: error
+          retention-days: 30

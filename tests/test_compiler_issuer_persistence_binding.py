@@ -418,3 +418,35 @@ def test_canonical_original_compiler_root_and_descendants_still_retirable():
     assert result["issuer_prestart_checks_preserved"] is True
     assert result["issuer_readonly_mounts_preserved"] is True
     assert result["startup_authorized"] is False
+
+
+@pytest.mark.parametrize("schema", [
+    "zog-r5-recovery-controller-selection-v1",
+    "zog-native-fonts-controller-selection-v1",
+])
+@pytest.mark.parametrize("defect", [None, "foreign-receipt", "wrong-digest",
+                                    "self", "issuer", "wrong-command"])
+def test_fixed_profile_issuer_binding_uses_actual_predecessor(schema, defect):
+    selection, receipt, issuer = fixture()
+    selection["schema"] = schema
+    prior = "/opt/zog/compiler-runtime/versions/" + "b"*32
+    if defect == "self":
+        prior = "/opt/zog/compiler-runtime/versions/" + selection["release_id"]
+    elif defect == "issuer":
+        prior = "/opt/zog/certbot-seed-oct21"
+    selection["rollback"]["original_runtime"] = prior
+    receipt["original_runtime"] = prior if defect != "foreign-receipt" else "/foreign"
+    command = prior+"/bin/root-control" if defect != "wrong-command" else "/foreign/bin/root-control"
+    selection["composition"]["original_effective"]["ExecStart"] = [
+        dict(path=command, argv=command, flags=dict(ignore_errors="no", flags=""))]
+    selection["composition"]["original_effective"]["ReadOnlyPaths"] += " "+prior
+    raw = (json.dumps(receipt, sort_keys=True, separators=(",", ":"))+"\n").encode()
+    selection["rollback"]["preservation_sha256"] = (
+        "0"*64 if defect == "wrong-digest" else hashlib.sha256(raw).hexdigest())
+    if defect is None:
+        result = binding.reviewed_replacement_binding(selection, "f"*64, receipt, issuer, issuer)
+        assert result["startup_authorized"] is False
+        assert result["issuer_readonly_mounts_preserved"] is True
+    else:
+        with pytest.raises(binding.IssuerBindingHold):
+            binding.reviewed_replacement_binding(selection, "f"*64, receipt, issuer, issuer)

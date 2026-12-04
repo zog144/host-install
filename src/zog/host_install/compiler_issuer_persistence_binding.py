@@ -87,12 +87,46 @@ def _guards_from_dropin(body):
     return pres, readonly
 
 
-def _retiring_compiler(selection):
+def _retiring_compiler(selection, receipt):
     rollback = selection["rollback"]
     path = rollback.get("original_runtime")
-    # Exact reviewed compiler tree, never the issuer application tree.
-    _need(type(path) is str and path == RETIRED_COMPILER_RUNTIME,
-          "original runtime is not the reviewed retiring compiler")
+    # Historical schema keeps its original path policy. Fixed release
+    # schemas require the candidate-specific protected receipt. The independent
+    # installer verifier checks actual path ownership, mount aliases and bytes.
+    fixed = selection.get("schema") in (
+        "zog-r5-recovery-controller-selection-v1",
+        "zog-native-fonts-controller-selection-v1")
+    if not fixed:
+        _need(type(path) is str and path == RETIRED_COMPILER_RUNTIME,
+              "original runtime is not the reviewed retiring compiler")
+        return path
+    release = selection.get("release_id")
+    _need(type(release) is str and re.fullmatch(r"[0-9a-f]{32,64}", release),
+          "invalid selected compiler release")
+    sibling = (type(path) is str and re.fullmatch(
+        r"/opt/zog/compiler-runtime/versions/[0-9a-f]{32,64}", path)
+        and path.rsplit("/", 1)[1] != release)
+    _need(path == RETIRED_COMPILER_RUNTIME or sibling,
+          "original runtime is not a distinct reviewed compiler predecessor")
+    # preserve() writes canonical sorted compact JSON plus newline. Require
+    # that exact receipt identity, not merely a caller-provided retiring path.
+    raw = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    _need(hashlib.sha256(raw).hexdigest() == _digest(rollback.get("preservation_sha256"))
+          and receipt.get("original_runtime") == path
+          and receipt.get("release_id") == release
+          and receipt.get("service") == COMPILER_UNIT,
+          "foreign predecessor preservation receipt")
+    starts = selection["composition"]["original_effective"].get("ExecStart")
+    _need(type(starts) is list and len(starts) == 1,
+          "ambiguous predecessor effective ExecStart")
+    start = starts[0]
+    try:
+        argv = shlex.split(start["argv"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise IssuerBindingHold("invalid predecessor effective ExecStart") from error
+    _need(argv and argv[0] == start.get("path")
+          and argv[0] != path and _within_compiler(argv[0], path),
+          "effective executable does not belong to predecessor")
     return path
 
 
@@ -128,9 +162,9 @@ def _effective_prestarts(effective):
     return validated
 
 
-def _issuer_and_retirement_checks(selection, pres, mounts,
+def _issuer_and_retirement_checks(selection, receipt, pres, mounts,
                                   original_effective, selected_effective):
-    old_root = _retiring_compiler(selection)
+    old_root = _retiring_compiler(selection, receipt)
     old = _effective_prestarts(original_effective)
     new = _effective_prestarts(selected_effective)
     issuer_flags = {"ignore_errors": "no", "flags": ""}
@@ -217,7 +251,7 @@ def reviewed_replacement_binding(selection, approved_sha256, receipt,
           type(selected_effective) is dict,
           "missing approved issuer effective restrictions")
     _issuer_and_retirement_checks(
-        selection, prestart, mounts, original_effective, selected_effective)
+        selection, receipt, prestart, mounts, original_effective, selected_effective)
     return {
         "schema": SCHEMA,
         "service": COMPILER_UNIT,

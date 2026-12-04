@@ -1,0 +1,57 @@
+name: Compiler issuer lineage upgrade and sequential rollback
+on:
+  push:
+    branches: [regular/r5-fonts-verifier-staging-20261202]
+  pull_request:
+    paths:
+      - src/zog/host_install/issuer_guard_lineage*.py
+      - src/zog/host_install/compiler_controller_versioned_install.py
+      - src/zog/host_install/compiler_issuer_persistence_binding.py
+      - tests/acceptance/compiler_issuer_lineage.py
+      - tests/acceptance/compiler_offline_stage.py
+      - .github/workflows/compiler-issuer-lineage.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sequential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-deploy
+          ref: 09bd7c939a3598c06e1ea6d29718c6c1aae29dae
+          path: independent-verifier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 60417036dc91c566edb8e5baf94bfbff0e6729bc
+          path: previous-installer
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: zog144/host-install
+          run-id: 46956947727
+          name: compiler-r5-offline-wheelhouse
+          path: approved-r5
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: zog144/host-install
+          run-id: 46956947727
+          name: compiler-fonts-offline-wheelhouse
+          path: approved-fonts
+      - name: One actual final-prefix sequence, installed helper and guarded restore
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work amazonlinux:2023 bash -euc '
+            dnf -y install python3.12 python3.12-pip
+            /usr/bin/python3.12 -m venv --copies /root/stage-operator
+            /root/stage-operator/bin/python -m pip install /work /work/independent-verifier
+            /root/stage-operator/bin/python -I -B -c "import sys,runpy; sys.path.insert(0,\"/work/tests/acceptance\"); sys.argv=[\"compiler_issuer_lineage.py\",\"/work/approved-r5\",\"/work/approved-fonts\",\"/work/previous-installer/src/zog/host_install/compiler_issuer_persistence_binding.py\"]; runpy.run_path(\"/work/tests/acceptance/compiler_issuer_lineage.py\",run_name=\"__main__\")"
+          '
