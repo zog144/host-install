@@ -16,7 +16,7 @@ from unittest.mock import patch
 from zog.host_install import compiler_release_offline as offline
 from zog.host_install import compiler_controller_versioned_install as installer
 
-def reviewed_transaction(profile, report, active, previous):
+def reviewed_transaction(profile, report, active, previous, *, sequential=False, startup=None):
     """Actual installer and fixed independent verifier; only manager simulated."""
     from zog.host_deploy import fonts_unit_composition as composition
     from zog.host_deploy import fonts_versioned_runtime as core
@@ -27,16 +27,19 @@ def reviewed_transaction(profile, report, active, previous):
     backup = installer.BACKUPS/release
     service = offline.SERVICE
     drops = active.with_name(service+".d")
-    drops.mkdir()
+    drops.mkdir(exist_ok=sequential)
     staged_drops = dest/"systemd"/(service+".d")
-    for name in ("gateway-mounts.conf", "issuer-persistence.conf"):
-        shutil.copy2(staged_drops/name, drops/name)
-    (drops/"60-retiring.conf").write_bytes(
-        ("[Service]\nReadOnlyPaths="+str(previous)+"\n").encode())
+    if not sequential:
+        for name in ("gateway-mounts.conf", "issuer-persistence.conf"):
+            shutil.copy2(staged_drops/name, drops/name)
+        (drops/"60-retiring.conf").write_bytes(
+            ("[Service]\nReadOnlyPaths="+str(previous)+"\n").encode())
     old_exe = previous/"bin/root-control"
-    old_exe.parent.mkdir()
-    old_exe.write_bytes(b"disposable old compiler executable")
-    old_exe.chmod(0o755)
+    if not sequential:
+        old_exe.parent.mkdir()
+        old_exe.write_bytes(b"disposable old compiler executable")
+        old_exe.chmod(0o755)
+    else:assert old_exe.is_file()
     active.chmod(0o644)
     original = active.read_bytes()
     staged = (dest/"systemd"/service).read_bytes()
@@ -44,9 +47,10 @@ def reviewed_transaction(profile, report, active, previous):
         return dict(path=str(path),argv=argv or str(path),
                     flags=dict(ignore_errors="no",flags=""))
     def effective(exe, *, old):
+        prestart=command("/usr/bin/test","/usr/bin/test -d /state/issuer") if not sequential else command("/usr/bin/python3.12","/usr/bin/python3.12 /opt/zog/host-install-issuer-persistence-20261023/guard.py verify")
         return dict(ExecStart=[command(exe)],
-                    ExecStartPre=[command("/usr/bin/test","/usr/bin/test -d /state/issuer")],
-                    ReadOnlyPaths="/state/issuer"+(" "+str(previous) if old else ""),
+                    ExecStartPre=[prestart],
+                    ReadOnlyPaths="/state/issuer"+(" "+str(previous) if old and not sequential else ""),
                     Requires="state.mount",After="state.mount")
     original_effective=effective(old_exe,old=True)
     selected_effective=effective(dest/"bin/root-control",old=False)
@@ -136,25 +140,36 @@ def reviewed_transaction(profile, report, active, previous):
         tx=installer.select(approval,digest,**opts)
         assert tx["state"]=="selected" and active.read_bytes()==staged
         assert tx["release_review"]["preservation_sha256"]==offline.sha(receipt)
+        if startup is not None:startup(release,selected_effective)
         actual_inspect=verifier.inspect_restored
         guard=drops/composition.GUARD_NAME
-        def interrupt(selection):
+        def rollback_now():
+            refresh()
+            def interrupt(selection):
+                assert guard.is_file() and active.read_bytes()==original
+                actual_inspect(selection)
+                raise OSError("interrupted after guarded rollback verification")
+            with patch.object(composition,"verify_loaded",verify_loaded), patch.object(verifier,"inspect_restored",interrupt):
+                try:installer.restore(approval,digest,**opts)
+                except OSError as error:assert "interrupted after guarded" in str(error)
+                else:raise AssertionError("rollback interruption not injected")
             assert guard.is_file() and active.read_bytes()==original
-            actual_inspect(selection)
-            raise OSError("interrupted after guarded rollback verification")
-        with patch.object(verifier,"inspect_restored",interrupt):
-            try:installer.restore(approval,digest,**opts)
-            except OSError as error:assert "interrupted after guarded" in str(error)
-            else:raise AssertionError("rollback interruption not injected")
-        assert guard.is_file() and active.read_bytes()==original
-        assert json.loads((backup/"selection-transaction.json").read_bytes())["state"]=="restoring"
-        tx=installer.restore(approval,digest,**opts)
-        assert tx["state"]=="restored" and not guard.exists()
-        assert active.read_bytes()==original and installer._dropins(Path("/"),drops)==original_dropins
-        assert receipt_path.read_bytes()==receipt
-        assert any(body==original and composition.GUARD_NAME in names for body,names in checks)
-        assert checks[-1]==(original,tuple(sorted(p.name for p in drops.iterdir())))
-        print("ZOG_FIXED_PROFILE_GUARDED_ROLLBACK_PASS",profile,release,flush=True)
+            assert json.loads((backup/"selection-transaction.json").read_bytes())["state"]=="restoring"
+            if startup is not None:
+                try:startup(previous.name,original_effective)
+                except AssertionError as error:assert "interrupted" in str(error)
+                else:raise AssertionError("interrupted startup unexpectedly passed")
+            with patch.object(composition,"verify_loaded",verify_loaded):
+                tx=installer.restore(approval,digest,**opts)
+            assert tx["state"]=="restored" and not guard.exists()
+            assert active.read_bytes()==original and installer._dropins(Path("/"),drops)==original_dropins
+            assert receipt_path.read_bytes()==receipt
+            assert any(body==original and composition.GUARD_NAME in names for body,names in checks)
+            assert checks[-1]==(original,tuple(sorted(p.name for p in drops.iterdir())))
+            if startup is not None:startup(previous.name,original_effective)
+            print("ZOG_FIXED_PROFILE_GUARDED_ROLLBACK_PASS",profile,release,flush=True)
+        if sequential:return rollback_now
+        rollback_now()
 
 
 def main():
