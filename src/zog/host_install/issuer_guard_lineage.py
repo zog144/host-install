@@ -139,11 +139,14 @@ def _dropins(directory,expected):
 
 def _effective_equal(a,b):
  assert type(a) is dict and type(b) is dict and set(a)==set(b),'compiler effective property set differs'
- return all(set(a[k].split())==set(b[k].split()) if k in ('Requires','After') else a[k]==b[k] for k in a)
+ return all(sorted(a[k].split())==sorted(b[k].split()) if k in ('Requires','After') else a[k]==b[k] for k in a)
 
 
 def _edge(directory,tx,raw,anchor,live,live_meta):
- from compiler_issuer_persistence_binding import verify_selected_replacement_digest
+ if __package__:
+  from .compiler_issuer_persistence_binding import verify_selected_replacement_digest
+ else:
+  from compiler_issuer_persistence_binding import verify_selected_replacement_digest
  approved=_protected(directory/'approved-selection.json')
  selection=_json_strict(approved)
  receipt_raw=_protected(directory/'preservation.json')
@@ -153,7 +156,7 @@ def _edge(directory,tx,raw,anchor,live,live_meta):
  assert selection['release_id']==rid and service['name']==SERVICE and service['active_unit']==str(UNIT) and service['staged_unit']==str(staged),'foreign selection path'
  assert comp['original_fragment']['path']==str(UNIT) and comp['selected_fragment']['path']==str(staged),'foreign fragment path'
  assert receipt['release_id']==rid and receipt['service']==SERVICE and receipt['original_runtime']==rollback['original_runtime'],'foreign preservation receipt'
- assert receipt['original_effective']==comp['original_effective'] or _effective_equal(receipt['original_effective'],comp['original_effective']),'preserved effective composition differs'
+ assert receipt['original_loaded_properties']==comp['original_effective'] or _effective_equal(receipt['original_loaded_properties'],comp['original_effective']),'preserved effective composition differs'
  old=_fragment(directory/SERVICE,comp['original_fragment'])
  new=_fragment(staged,comp['selected_fragment'])
  _dropins(directory/(SERVICE+'.d'),comp['original_dropins'])
@@ -167,7 +170,7 @@ def _edge(directory,tx,raw,anchor,live,live_meta):
  assert evidence['selected_transaction_verified'] and evidence['live_issuer_dropin_verified'],'issuer edge denied'
  if rid==anchor['release_id']:
   assert sha(raw)==anchor['transaction_sha256'] and sha(approved)==anchor['selection_sha256'] and sha(receipt_raw)==anchor['preservation_sha256'],'anchor evidence changed'
-  assert selection.get('schema') not in PROFILES,'anchor must be historical selected release'
+  assert selection.get('schema')=='zog-first-fonts-versioned-controller-selection-v1','anchor must be historical selected release'
  else:
   assert selection.get('schema') in PROFILES,'unexpected successor profile'
   index=PROFILES.index(selection['schema'])
@@ -221,7 +224,136 @@ def verify_lineage(actual,expected,anchor):
  assert not edges,'unexpected or ambiguous selected history'
  assert sha(new)==actual['hashes'][key] and _fragment(UNIT,chosen['composition']['selected_fragment'])==new,'live unit is not unique lineage tip'
  _dropins(UNIT.parent/(SERVICE+'.d'),chosen['composition']['selected_dropins'])
+ _verify_loaded(chosen['composition'])
  return rid
+
+
+# Stable command parser copied from host-deploy PR69 09bd7c93
+# fonts_systemd_command_identity.py; exact stable/volatile separation.
+import re
+import shlex
+
+EXEC_KEYS = ("ExecStart", "ExecStartPre")
+PROCESS_KEYS = frozenset({
+    "pid", "start_time", "stop_time", "code", "status",
+    "start_timestamp", "stop_timestamp",
+})
+COMMAND_KEYS = frozenset({"path", "argv[]", "ignore_errors", "flags"})
+_RECORD = re.compile(r"\{\s*([^{}]*?)\s*\}")
+
+
+class CommandIdentityHold(ValueError):
+    """Invalid or changed configured systemd executable/argv/flags."""
+
+
+def _command_require(ok, reason):
+    if not ok:
+        raise CommandIdentityHold(reason)
+
+
+def parse_property(name, raw):
+    """Parse manager records to stable command arrays and volatile evidence.
+
+    Preserve the systemd-serialized argv[] verbatim as the selected argv
+    representation; never collapse it into a shell string derived from the
+    process command line. Observed timing/PID/exit fields are returned
+    separately, never used as immutable selection keys.
+    """
+    _command_require(name in EXEC_KEYS and type(raw) is str
+            and len(raw) <= 65536 and "\n" not in raw and "\r" not in raw,
+            "invalid systemd command property")
+    if not raw.strip():
+        _command_require(name == "ExecStartPre", "missing effective ExecStart")
+        return [], []
+    stable, evidence = [], []
+    end = 0
+    for match in _RECORD.finditer(raw):
+        _command_require(not raw[end:match.start()].strip(),
+                "ambiguous " + name + " systemd command separator")
+        end = match.end()
+        body = match.group(1).strip()
+        if body.endswith(" ;"):
+            body = body[:-2].rstrip()
+        fields = {}
+        for entry in body.split(" ; "):
+            key, sep, value = entry.partition("=")
+            _command_require(bool(sep) and bool(value) and key not in fields
+                    and key in COMMAND_KEYS | PROCESS_KEYS,
+                    "unknown or incomplete " + name + " command field")
+            fields[key] = value
+        _command_require({"path", "argv[]", "ignore_errors"}.issubset(fields),
+                "incomplete " + name + " executable/argv/flags")
+        path, argv = fields["path"], fields["argv[]"]
+        _command_require(path.startswith("/") and path.strip() == path
+                and not any(ch in path for ch in " \t\n\r")
+                and 0 < len(path) <= 1024 and 0 < len(argv) <= 8192
+                and fields["ignore_errors"] in ("yes", "no"),
+                "invalid " + name + " executable/argv/flags")
+        stable.append({"path": path, "argv": argv,
+                       "flags": {"ignore_errors": fields["ignore_errors"],
+                                 "flags": fields.get("flags", "")}})
+        evidence.append({key: fields[key] for key in sorted(PROCESS_KEYS & fields.keys())})
+    _command_require(bool(stable) and not raw[end:].strip(),
+            "ambiguous " + name + " command records")
+    validate_commands(name, stable)
+    return stable, evidence
+
+
+def validate_commands(name, commands):
+    _command_require(name in EXEC_KEYS and type(commands) is list
+            and (len(commands) == 1 if name == "ExecStart"
+                 else len(commands) <= 64),
+            "invalid reviewed " + name + " command count")
+    for command in commands:
+        _command_require(type(command) is dict
+                and set(command) == {"path", "argv", "flags"},
+                "invalid reviewed " + name + " command fields")
+        _command_require(type(command["path"]) is str
+                and command["path"].startswith("/")
+                and 0 < len(command["path"]) <= 1024
+                and type(command["argv"]) is str
+                and 0 < len(command["argv"]) <= 8192,
+                "invalid reviewed " + name + " executable/argv")
+        flags = command["flags"]
+        _command_require(type(flags) is dict
+                and set(flags) == {"ignore_errors", "flags"}
+                and flags["ignore_errors"] in ("yes", "no")
+                and type(flags["flags"]) is str
+                and len(flags["flags"]) <= 128,
+                "invalid reviewed " + name + " execution flags")
+
+
+def normalize_effective(raw, keys):
+    """Return immutable effective selection and separate process evidence."""
+    _command_require(type(raw) is dict and set(raw) == set(keys),
+            "incomplete manager-effective properties")
+    stable, evidence = {}, {}
+    for name in keys:
+        if name in EXEC_KEYS:
+            stable[name], evidence[name] = parse_property(name, raw[name])
+        else:
+            value = raw[name]
+            _command_require(type(value) is str and len(value) < 8192
+                    and "\n" not in value and "\r" not in value,
+                    "invalid manager-effective " + name)
+            stable[name] = value
+    return stable, evidence
+
+
+
+def _verify_loaded(comp):
+ keys=('ExecStart','ExecStartPre','ReadOnlyPaths','Requires','After')
+ fields=(*keys,'FragmentPath','DropInPaths','LoadState')
+ out=subprocess.check_output(['/usr/bin/systemctl','show','--no-pager','--property='+','.join(fields),SERVICE],text=True)
+ values={}
+ for line in out.splitlines():
+  key,sep,value=line.partition('=')
+  assert sep and key not in values,'ambiguous loaded compiler properties'
+  values[key]=value
+ assert set(values)==set(fields) and values['LoadState']=='loaded' and values['FragmentPath']==str(UNIT),'loaded compiler fragment differs'
+ assert set(values['DropInPaths'].split())=={str(UNIT)+'.d/'+x['name'] for x in comp['selected_dropins']},'loaded compiler drop-ins differ'
+ stable,_=normalize_effective({k:values[k] for k in keys},keys)
+ assert _effective_equal(stable,comp['selected_effective']),'loaded compiler effective composition differs'
 
 
 def approved_anchor(baseline_raw):
