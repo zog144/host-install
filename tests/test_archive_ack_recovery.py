@@ -617,6 +617,9 @@ def _real_original_delivery(t,lock,after):
             provider._publish_original_receipt=interrupted
             metadata={k:v for k,v in t.delivery.items() if k not in ("secret","secret_format")}
             metadata["schema"]=adapter.METADATA_SCHEMA
+            # Count actual entry into the original FD writer, not merely
+            # construction of a delivery ID or an attempted dispatch.
+            os.write(write,b"D")
             provider.install_verified_fd(scope,t.auth,t.req,metadata,fd,
                                         now=t.opts["authority"]["now"],enabled=True)
         except BaseException:
@@ -626,16 +629,35 @@ def _real_original_delivery(t,lock,after):
         os._exit(75)
     os.close(write)
     os.close(fd)
-    raw=os.read(read,128)
-    os.close(read)
+    with os.fdopen(read,"rb") as report:
+        raw=report.read()
     _,status=os.waitpid(pid,0)
     assert os.waitstatus_to_exitcode(status)==73
-    assert len(raw)==(64 if after else 0)
+    # The first byte is an independent writer-entry observation. The
+    # remaining bytes are the original-time receipt pin, if published.
+    assert raw[:1]==b"D" and len(raw)==(65 if after else 1)
+    deliveries=[t.delivery["delivery_id"] for marker in raw[:1] if marker==ord("D")]
+    raw=raw[1:]
     # Keep the original owner's pin OUTSIDE the app credential directory.
     pin=t.path/"original-fixture-receipt.sha256"
     if after:
         pin.write_bytes(raw);pin.chmod(0o600)
-    return name,pin
+    return name,pin,deliveries
+
+
+def _assert_recovery_counts(jnl,sig,deliveries,delivery_id,count):
+    signer=sig.inspect()
+    observation=jnl.inspect()
+    assert signer["high_water"]==count
+    assert observation["last_accepted"]==count
+    assert observation["accepted_count"]==count
+    assert observation["retired_count"]==0 and observation["pending_nonce"] is None
+    assert [e["sequence"] for e in signer["events"]]==list(range(1,count+1))
+    assert all(e["signed"] for e in signer["events"])
+    nonces=[e["nonce"] for e in signer["events"]]
+    assert len(set(nonces))==count
+    assert deliveries==[delivery_id]
+    return nonces
 
 
 def _real_recovery_args(t,sig,name,digest):
@@ -650,7 +672,7 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
     from zog.host_install import archive_terminal_recovery as terminal
     t,jnl,sig,s,lock=joined_signer
     original_lock=lock.stat().st_ino
-    name,pin=_real_original_delivery(t,lock,case!="before")
+    name,pin,deliveries=_real_original_delivery(t,lock,case!="before")
     assert lock.stat().st_ino==original_lock
     provider,_=_real_archive_modules()
     scope=ac.provider_scope(t.opts["authority"]["scope"])
@@ -672,16 +694,25 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
     pending_bytes=pending.read_bytes()
     pending_inode=pending.stat().st_ino
     args=_real_recovery_args(t,sig,name,digest)
-    # Recovery must never allocate a second credential FD or invoke writer.
-    def forbidden(*a,**k):pytest.fail("second credential delivery attempted")
+    # Count any additional writer/transport entry as an attempted delivery,
+    # and refuse immediately. The original child entry was counted above.
+    def forbidden(*a,**k):
+        deliveries.append("unexpected-redelivery")
+        pytest.fail("second credential delivery attempted")
     monkeypatch.setattr(os,"memfd_create",forbidden)
     monkeypatch.setattr(provider,"install_verified_fd",forbidden)
+    monkeypatch.setattr(ipc,"send_synthetic_fd_once",forbidden)
+    _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
     if case!="after":
-        with pytest.raises((owner.ReceiverHold,ValueError,OSError)):
-            terminal._recover_original(jnl,**args)
+        if case=="before":
+            with pytest.raises(owner.ReceiverHold,match="original receipt not published"):
+                terminal._recover_original(jnl,**args)
+        else:
+            with pytest.raises((owner.ReceiverHold,ValueError,OSError)):
+                terminal._recover_original(jnl,**args)
         assert pending.read_bytes()==pending_bytes and pending.stat().st_ino==pending_inode
         assert receipt.exists()==(case!="before")
-        assert sig.inspect()["high_water"]==0
+        _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
         assert not (t.path/terminal.INTENT).exists()
         t.unchanged()
     else:
@@ -692,8 +723,14 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
         assert not pending.exists()
         assert json.loads(t.ledger.read_bytes())["phase"]=="installed"
         retained=t.ledger.read_bytes()
-        assert terminal._recover_original(jnl,**args)["receipt_id"]==report["receipt_id"]
-        assert t.ledger.read_bytes()==retained
+        assert report["sequence"]==1
+        first=_assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],1)
+        retry=terminal._recover_original(jnl,**args)
+        assert retry["receipt_id"]==report["receipt_id"] and retry["receipt_sha256"]==report["receipt_sha256"]
+        assert retry["sequence"]==2 and retry["redelivery_authorized"] is False
+        second=_assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],2)
+        assert second[:1]==first and second[1]!=first[0]
+        assert not pending.exists() and t.ledger.read_bytes()==retained
     assert snapshot()==before
 
 
@@ -703,7 +740,7 @@ def test_real_archive_publication_competing_revocation(joined_signer):
     import signal
     from zog.host_install import archive_terminal_recovery as terminal
     t,jnl,sig,s,lock=joined_signer
-    name,pin=_real_original_delivery(t,lock,True)
+    name,pin,deliveries=_real_original_delivery(t,lock,True)
     provider,_=_real_archive_modules()
     scope=t.opts["authority"]["scope"]
     now=t.opts["authority"]["now"]
@@ -752,6 +789,7 @@ def test_real_archive_publication_competing_revocation(joined_signer):
     try:
         result=terminal._recover_original(jnl,**args)
         assert started and result["redelivery_authorized"] is False
+        assert deliveries==[t.delivery["delivery_id"]] and result["sequence"]==1
         assert select.select([done_r],[],[],5)[0] and os.read(done_r,1)==b"D"
         _,status=os.waitpid(pid,0);pid=None
         assert os.waitstatus_to_exitcode(status)==0
@@ -783,7 +821,7 @@ def test_real_archive_publication_selected_role(joined_signer,defect,monkeypatch
     from zog.host_install import archive_ack_recovery_role as role
     from zog.host_install import archive_original_receipt_pin as original_pin
     t,jnl,sig,s,lock=joined_signer
-    name,source_pin=_real_original_delivery(t,lock,True)
+    name,source_pin,deliveries=_real_original_delivery(t,lock,True)
     receipt=json.loads((lock.parent/name).read_bytes())
     evidence=j.original(json.loads(t.ledger.read_bytes()))
     pin=dict(schema=original_pin.SCHEMA,original_evidence_sha256=j.digest(evidence),
@@ -841,9 +879,12 @@ def test_real_archive_publication_selected_role(joined_signer,defect,monkeypatch
     else:
         result=role.run_selected(grant,j.digest(grant),**opts)
         assert result["receipt_id"]==receipt["receipt_id"] and result["redelivery_authorized"] is False
+        assert result["sequence"]==1
+        _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],1)
         assert json.loads(t.ledger.read_bytes())["phase"]=="installed"
         with pytest.raises(owner.ReceiverHold,match="already consumed"):
             role.run_selected(grant,j.digest(grant),**opts)
+        _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],1)
 
 
 @pytest.mark.parametrize("after",[False,True])
