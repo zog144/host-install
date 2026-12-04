@@ -334,6 +334,11 @@ def test_inconsistent_owner_terminal_readback_holds(target,damage):
 
 @pytest.fixture
 def joined_signer(guarded_target):
+    t,c,lock,_,_=guarded_target
+    return _join_signer(t,c,lock)
+
+
+def _join_signer(t,c,lock):
     import importlib.util
     from pathlib import Path
     selected=os.environ.get("ZOG_ARCHIVE_SIGNER_SOURCE")
@@ -343,7 +348,6 @@ def joined_signer(guarded_target):
         pytest.skip("exact companion signer lane")
     spec=importlib.util.spec_from_file_location("selected_signer",Path(selected)/"tools/archive_provider_signer_journal.py")
     signer=importlib.util.module_from_spec(spec);spec.loader.exec_module(signer)
-    t,c,lock,_,_=guarded_target
     jnl=t.journal(c)
     path=t.path.parent/"signer";path.mkdir(mode=0o700)
     (path/signer.LOCK).touch(mode=0o600)
@@ -897,7 +901,7 @@ def test_real_archive_publication_selected_role(joined_signer,defect,monkeypatch
 
 @pytest.mark.parametrize("after",[False,True])
 def test_real_archive_publication_original_socket_pin(after):
-    """Real nonroot app and one SCM_RIGHTS delivery; app send hook is test-only."""
+    """Real nonroot app and one SCM_RIGHTS delivery; successor uses real sender."""
     import array
     import fcntl
     import socket
@@ -905,6 +909,7 @@ def test_real_archive_publication_original_socket_pin(after):
     from pathlib import Path
     from zog.host_install import archive_original_receipt_pin as pins
     provider,adapter=_real_archive_modules()
+    real_callback=os.environ.get("ZOG_REAL_ARCHIVE_CALLBACK")=="1"
     if os.geteuid()!=0:pytest.skip("root-owned disposable source fixture")
     with tempfile.TemporaryDirectory(dir="/var/lib",prefix="zog-original-channel-") as base:
         state=Path(base);state.chmod(0o711)
@@ -914,9 +919,11 @@ def test_real_archive_publication_original_socket_pin(after):
         address=str(state/"original.sock");listener.bind(address);os.chmod(address,0o666)
         listener.listen(1);listener.settimeout(5)
         info_r,info_w=os.pipe()
+        count_r,count_w=os.pipe()
+        sender_pid=os.getpid()
         pid=os.fork()
         if pid==0:
-            os.close(info_w);listener.close()
+            os.close(info_w);os.close(count_r);listener.close()
             try:
                 _drop_app_identity()
                 with os.fdopen(info_r,"rb") as source:info=json.load(source)
@@ -926,6 +933,28 @@ def test_real_archive_publication_original_socket_pin(after):
                     "selected":True,"revision":scope["role_revision"]}}
                 with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as peer:
                     peer.connect(address);peer.settimeout(5)
+                    if real_callback:
+                        actual_writer=provider.install_verified_fd
+                        def counted_writer(*a,**k):
+                            os.write(count_w,b"D")
+                            return actual_writer(*a,**k)
+                        provider.install_verified_fd=counted_writer
+                        if not after:
+                            provider._publish_original_receipt=lambda *a,**k:os._exit(73)
+                        else:
+                            # Interrupt the real writer after the real adapter
+                            # frame, before retiring the original pending marker.
+                            unlink=provider.os.unlink
+                            pending=ac.provider_scope(scope)["scope_id"]+".pending.json"
+                            def stop_after_frame(name,*a,**k):
+                                if name==pending:os._exit(73)
+                                return unlink(name,*a,**k)
+                            provider.os.unlink=stop_after_frame
+                        adapter.receive_verified_fd(peer,policy=info["policy"],
+                            selected_sender=info["sender"],scope=scope,authorization=info["auth"],
+                            request=info["request"],delivery_metadata=info["metadata"],
+                            handoff_state=info["handoff"],enabled=True,now=info["now"])
+                        os._exit(75)
                     data,anc,flags,_=peer.recvmsg(4096,socket.CMSG_SPACE(4),socket.MSG_CMSG_CLOEXEC)
                     assert not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC)
                     assert json.loads(data)==info["transfer"] and len(anc)==1
@@ -939,13 +968,14 @@ def test_real_archive_publication_original_socket_pin(after):
                         assert peer.send(raw)==len(raw)
                         os._exit(73)
                     provider._publish_original_receipt=interrupted
+                    os.write(count_w,b"D")
                     try:provider.install_verified_fd(scope,info["auth"],info["request"],info["metadata"],fd,
                                                      now=info["now"],enabled=True)
                     finally:os.close(fd)
             except BaseException:
                 import traceback;traceback.print_exc();os._exit(74)
             os._exit(75)
-        os.close(info_r)
+        os.close(info_r);os.close(count_w)
         try:
             t=make_target(state,app_pid=pid,begin_handoff=False)
             evidence=json.loads(t.ledger.read_bytes())["original_ack_evidence"][t.req["request_id"]]
@@ -953,7 +983,9 @@ def test_real_archive_publication_original_socket_pin(after):
             meta["schema"]=adapter.METADATA_SCHEMA
             with os.fdopen(info_w,"wb") as out:
                 out.write(ipc._canonical(dict(scope=t.opts["authority"]["scope"],auth=t.auth,
-                    request=t.req,metadata=meta,transfer=evidence["transfer"],now=t.opts["authority"]["now"])))
+                    request=t.req,metadata=meta,transfer=evidence["transfer"],now=t.opts["authority"]["now"],
+                    policy=t.opts["policy"],sender=dict(pid=sender_pid,uid=os.geteuid(),gid=os.getegid()),
+                    handoff=dict(status="installing",request_id=t.req["request_id"],delivery_id=t.delivery["delivery_id"],revoked=False))))
             conn,_=listener.accept()
             with conn:
                 conn.settimeout(5)
@@ -988,7 +1020,50 @@ def test_real_archive_publication_original_socket_pin(after):
             assert os.waitstatus_to_exitcode(status)==73
             assert j.original(json.loads(t.ledger.read_bytes()))==evidence
             assert t.r.inspect_handoff()["status"]=="installing"
+            assert os.read(count_r,16)==b"D"
+            assert os.read(count_r,1)==b""
+            deliveries=[t.delivery["delivery_id"]]
+            # Join the actual signer and real recovery callback to the same
+            # original socket delivery. No synthetic receipt pin in this path.
+            from zog.host_install import archive_state_lock_custody as c
+            from zog.host_install import archive_terminal_recovery as terminal
+            lock=app/provider.ORIGINAL_APP_LOCK
+            paths={str(p) for leaf in (t.path,lock) for p in (leaf,*leaf.parents)}
+            state_pin=dict(schema=1,state=str(state),backend="root-directory",owner=str(t.path),
+                           app_lock=str(lock),app_uid=993,app_gid=993,
+                           identities={p:c.identity(os.lstat(p)) for p in paths})
+            custody=c.StateLockCustody(state_pin,j.digest(state_pin),verify_backing=lambda:None)
+            t,jnl,sig,_,lock=_join_signer(t,custody,lock)
+            scope=ac.provider_scope(t.opts["authority"]["scope"])
+            pending=app/provider._names(scope)[2]
+            name=provider.original_receipt_name(scope,t.delivery["delivery_id"])
+            receipt=app/name
+            original_pending=(pending.stat().st_ino,pending.read_bytes())
+            _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
+            from unittest.mock import patch
+            def forbidden(*a,**k):
+                deliveries.append("unexpected-redelivery")
+                pytest.fail("second credential delivery attempted")
+            with patch.object(os,"memfd_create",forbidden),patch.object(provider,"install_verified_fd",forbidden),patch.object(ipc,"send_synthetic_fd_once",forbidden):
+                if after:
+                    args=_real_recovery_args(t,sig,name,pin["receipt_sha256"])
+                    args["_owner_pin_sha256"]=j.digest(pin)
+                    first=terminal._recover_original(jnl,**args)
+                    assert first["sequence"]==1 and first["receipt_id"]==pin["receipt_id"]
+                    nonces=_assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],1)
+                    retained=t.ledger.read_bytes()
+                    second=terminal._recover_original(jnl,**args)
+                    assert second["sequence"]==2 and second["receipt_id"]==first["receipt_id"]
+                    assert _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],2)[:1]==nonces
+                    assert t.ledger.read_bytes()==retained and not pending.exists()
+                else:
+                    args=_real_recovery_args(t,sig,name,"0"*64)
+                    with pytest.raises(owner.ReceiverHold,match="original receipt not published"):
+                        terminal._recover_original(jnl,**args)
+                    assert not receipt.exists() and (pending.stat().st_ino,pending.read_bytes())==original_pending
+                    _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
         finally:
+            os.close(count_r)
             listener.close()
             if pid is not None:
                 import signal
