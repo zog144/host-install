@@ -154,12 +154,13 @@ def stage(profile,bundle):
     release=offline.sha((profile+"-sequential-fixture").encode())[:32]
     with tempfile.TemporaryDirectory(dir="/root",prefix="lineage-stage-") as tmp:
         directory=Path(tmp)
+        protected=directory/"bundle";shutil.copytree(bundle,protected)
         unit=write(directory/"candidate.service",("[Service]\nExecStart="+str(installer.VERSIONS/release/"bin/root-control")+"\n").encode())
         drops=directory/"dropins"
         write(drops/"issuer-persistence.conf",ISSUER)
         write(drops/"gateway-mounts.conf",GATEWAY)
         python=Path("/usr/bin/python3.12")
-        report=offline.stage(profile,release,bundle,offline.sha(raw),python=str(python),
+        report=offline.stage(profile,release,protected,offline.sha(raw),python=str(python),
             python_sha256=offline.sha(python.resolve().read_bytes()),unit_template=unit,unit_sha256=offline.sha(unit.read_bytes()),
             dropins_directory=drops,dropins_sha256=offline.sha(offline.canonical(installer._dropins(Path("/"),drops))),
             runner=manager,reviewed=True)
