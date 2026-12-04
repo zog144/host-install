@@ -683,6 +683,8 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
     if receipt.exists():members.append(receipt)
     snapshot=lambda:{p:(p.stat().st_ino,p.read_bytes()) for p in members}
     before=snapshot()
+    _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
+    observation_before=(t.path/j.NAME).read_bytes()
     digest=pin.read_text() if pin.exists() else "0"*64
     if case=="wrong-digest":digest="f"*64
     if case=="foreign-marker":
@@ -702,7 +704,6 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
     monkeypatch.setattr(os,"memfd_create",forbidden)
     monkeypatch.setattr(provider,"install_verified_fd",forbidden)
     monkeypatch.setattr(ipc,"send_synthetic_fd_once",forbidden)
-    _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
     if case!="after":
         if case=="before":
             with pytest.raises(owner.ReceiverHold,match="original receipt not published"):
@@ -712,7 +713,14 @@ def test_real_archive_publication_recovery(joined_signer,case,monkeypatch):
                 terminal._recover_original(jnl,**args)
         assert pending.read_bytes()==pending_bytes and pending.stat().st_ino==pending_inode
         assert receipt.exists()==(case!="before")
-        _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
+        # A foreign lock must also prevent journal inspection. Compare the
+        # original retained bytes instead of bypassing the custody gate.
+        assert (t.path/j.NAME).read_bytes()==observation_before
+        if case=="foreign-lock":
+            assert sig.inspect()["high_water"]==0 and sig.inspect()["events"]==[]
+            assert deliveries==[t.delivery["delivery_id"]]
+        else:
+            _assert_recovery_counts(jnl,sig,deliveries,t.delivery["delivery_id"],0)
         assert not (t.path/terminal.INTENT).exists()
         t.unchanged()
     else:
