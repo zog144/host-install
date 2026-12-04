@@ -77,4 +77,4 @@ jobs:
       - name: Exact successor supervisor source regressions (not native role dispatch)
         if: matrix.companion == 'successor'
         run: |
-          sudo --preserve-env=PYTHONPATH unshare --mount --propagation private "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs companion-root-control/tests/test_archive_recovery_supervisor.py
+          sudo unshare --mount --propagation private env ZOG_ARCHIVE_SUPERVISOR_MOUNTS=1 "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs companion-root-control/tests/test_archive_recovery_supervisor.py
