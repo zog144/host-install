@@ -988,6 +988,15 @@ def _issuer_replacement_binding(root, selection, approval_digest, custody,
         raise CompilerInstallerHold(str(error)) from error
 
 
+def _lineage_guard(root):
+    """Only the native active-lineage upgrade opts into these stricter links."""
+    if root != Path("/"):
+        return None
+    from . import issuer_guard_lineage as lineage
+    path = lineage.UPGRADE / "lineage-upgrade.json"
+    return lineage if path.exists() or path.is_symlink() else None
+
+
 def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess.run,
            profile=None, stage_receipt_sha256=None):
     """Guarded multi-file selection, with persistent mask and durable recovery."""
@@ -1075,7 +1084,14 @@ def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess
         issuer_binding = _issuer_replacement_binding(
             root, selection, expected_sha256, receipt,
             backup / (service + ".d"), staged_dir)
+        lineage = _lineage_guard(root)
+        lineage_link = None
+        if lineage is not None:
+            require(profile in ("r5", "fonts"), "active lineage requires fixed successor profile")
+            lineage_link = lineage.selected_predecessor(selection)
         if previous_tx is not None:
+            require(previous_tx.get("issuer_lineage_predecessor") == lineage_link,
+                    "previous transaction lineage predecessor differs")
             require(previous_tx.get("old_unit_sha256") ==
                     hashlib.sha256(current).hexdigest()
                     and previous_tx.get("new_unit_sha256") ==
@@ -1130,6 +1146,8 @@ def select(selection_file, expected_sha256, *, root=Path("/"), runner=subprocess
               "state": "arming"}
         if release_review is not None:
             tx["release_review"] = release_review
+        if lineage_link is not None:
+            tx["issuer_lineage_predecessor"] = lineage_link
         if issuer_binding is not None:
             # This is an independently re-verifiable selection binding, NOT
             # permission to bypass the existing issuer persistence guard.
@@ -1206,6 +1224,10 @@ def restore(selection_file, expected_sha256, *, root=Path("/"),
                 and tx.get("new_dropins") == composition["selected_dropins"]
                 and tx.get("state") in ("arming", "pending", "selected", "restoring", "restored"),
                 "unknown compiler rollback transaction")
+        lineage = _lineage_guard(root)
+        if lineage is not None:
+            require(profile in ("r5", "fonts"), "active lineage requires fixed rollback profile")
+            lineage.verify_rollback_target(release, tx)
         original = _regular(root, backup / service)
         require(hashlib.sha256(original).hexdigest() == tx["old_unit_sha256"]
                 == selection["rollback"]["unit_sha256"],

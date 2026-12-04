@@ -110,7 +110,7 @@ def release_id(value):
  return value
 
 
-def _transactions():
+def _transactions(*,allow_interrupted=None):
  assert ROLLBACK.is_dir() and not ROLLBACK.is_symlink(),'unsafe compiler rollback root'
  for directory in sorted(ROLLBACK.iterdir()):
   if len(directory.name) not in (32,64) or any(c not in '0123456789abcdef' for c in directory.name):continue
@@ -119,7 +119,8 @@ def _transactions():
   if not path.exists() and not path.is_symlink():continue
   raw=_protected(path);tx=_json_strict(raw)
   assert type(tx) is dict and tx.get('release_id')==directory.name and tx.get('schema')==TX_SCHEMA and tx.get('service')==SERVICE,'foreign compiler transaction'
-  assert tx.get('state') in ('selected','restored','aborted'),'interrupted or unknown compiler transaction'
+  allowed=('selected','restored','aborted')+ (('arming','pending','restoring') if directory.name==allow_interrupted else ())
+  assert tx.get('state') in allowed,'interrupted or unknown compiler transaction'
   yield directory,tx,raw
 
 
@@ -143,10 +144,14 @@ def _effective_equal(a,b):
 
 
 def _edge(directory,tx,raw,anchor,live,live_meta):
- if __package__:
-  from .compiler_issuer_persistence_binding import verify_selected_replacement_digest
- else:
-  from compiler_issuer_persistence_binding import verify_selected_replacement_digest
+ # Execute the exact reviewed policy source, never an ambient import or
+ # cached bytecode. The operator installation is independently measured.
+ policy_path=Path(__file__).with_name('compiler_issuer_persistence_binding.py')
+ policy_raw=_protected(policy_path)
+ assert sha(policy_raw)==POLICY_SHA,'issuer binding policy bytes differ'
+ policy={'__name__':'reviewed_issuer_binding'}
+ exec(compile(policy_raw,str(policy_path),'exec'),policy)
+ verify_selected_replacement_digest=policy['verify_selected_replacement_digest']
  approved=_protected(directory/'approved-selection.json')
  selection=_json_strict(approved)
  receipt_raw=_protected(directory/'preservation.json')
@@ -156,7 +161,7 @@ def _edge(directory,tx,raw,anchor,live,live_meta):
  assert selection['release_id']==rid and service['name']==SERVICE and service['active_unit']==str(UNIT) and service['staged_unit']==str(staged),'foreign selection path'
  assert comp['original_fragment']['path']==str(UNIT) and comp['selected_fragment']['path']==str(staged),'foreign fragment path'
  assert receipt['release_id']==rid and receipt['service']==SERVICE and receipt['original_runtime']==rollback['original_runtime'],'foreign preservation receipt'
- assert receipt['original_loaded_properties']==comp['original_effective'] or _effective_equal(receipt['original_loaded_properties'],comp['original_effective']),'preserved effective composition differs'
+ assert _effective_equal(receipt['original_loaded_properties'],comp['original_effective']),'preserved effective composition differs'
  old=_fragment(directory/SERVICE,comp['original_fragment'])
  new=_fragment(staged,comp['selected_fragment'])
  _dropins(directory/(SERVICE+'.d'),comp['original_dropins'])
@@ -202,13 +207,24 @@ def verify_lineage(actual,expected,anchor):
   if name!='hashes':assert actual[name]==expected[name],'issuer baseline storage or metadata differs'
  for name,value in actual['hashes'].items():
   if name!=key:assert value==expected['hashes'][name],'issuer protected file changed: '+name
+ return verify_compiler_lineage(actual['hashes'][key],expected['hashes'][key],anchor)
+
+
+def predecessor_link(anchor,release,tx,raw):
+ return dict(anchor_release_id=anchor['release_id'],anchor_transaction_sha256=anchor['transaction_sha256'],
+             predecessor_release_id=release,predecessor_transaction_sha256=sha(raw),
+             predecessor_selection_sha256=tx['selection_sha256'])
+
+
+def verify_compiler_lineage(live_sha,baseline_sha,anchor,*,verify_manager=True):
  records=[(directory,tx,raw) for directory,tx,raw in _transactions() if tx['state']=='selected']
+ transactions={directory.name:(tx,raw) for directory,tx,raw in records}
  live,live_meta=_live_issuer_evidence()
  edges={directory.name:_edge(directory,tx,raw,anchor,live,live_meta) for directory,tx,raw in records}
  rid=anchor['release_id']
  assert rid in edges,'missing selected historical anchor'
  chosen,receipt,new=edges.pop(rid)
- assert receipt['unit_sha256']==expected['hashes'][key] and sha(new)==anchor['serving_unit_sha256'],'historical anchor not rooted in original baseline'
+ assert receipt['unit_sha256']==baseline_sha and sha(new)==anchor['serving_unit_sha256'],'historical anchor not rooted in original baseline'
  # Never resolve a fork by timestamps, matching the live hash, or deleting
  # superseded transactions. Consume exactly one connected chain.
  for index,profile in enumerate(PROFILES):
@@ -217,14 +233,16 @@ def verify_lineage(actual,expected,anchor):
   assert len(matches)==1,'ambiguous or disconnected compiler lineage'
   name,(nxt,prior,next_unit)=matches[0]
   assert nxt['schema']==profile,'unexpected compiler lineage profile order'
+  predecessor_tx,predecessor_raw=transactions[rid]
+  assert transactions[name][0].get('issuer_lineage_predecessor')==predecessor_link(anchor,rid,predecessor_tx,predecessor_raw),'explicit predecessor transaction binding differs'
   old=chosen['composition'];current=nxt['composition']
   assert prior['unit_sha256']==sha(new) and current['original_dropins']==old['selected_dropins'] and _effective_equal(current['original_effective'],old['selected_effective']),'compiler predecessor composition differs'
   assert {k:v for k,v in current['original_fragment'].items() if k!='path'}=={k:v for k,v in old['selected_fragment'].items() if k!='path'},'compiler predecessor fragment metadata differs'
   del edges[name];rid=name;chosen=nxt;new=next_unit
  assert not edges,'unexpected or ambiguous selected history'
- assert sha(new)==actual['hashes'][key] and _fragment(UNIT,chosen['composition']['selected_fragment'])==new,'live unit is not unique lineage tip'
+ assert sha(new)==live_sha and _fragment(UNIT,chosen['composition']['selected_fragment'])==new,'live unit is not unique lineage tip'
  _dropins(UNIT.parent/(SERVICE+'.d'),chosen['composition']['selected_dropins'])
- _verify_loaded(chosen['composition'])
+ if verify_manager:_verify_loaded(chosen['composition'])
  return rid
 
 
@@ -364,6 +382,37 @@ def approved_anchor(baseline_raw):
  assert record['anchor_sha256']==sha(_protected(UPGRADE/'lineage-anchor.json')) and anchor==_json_strict(_protected(UPGRADE/'lineage-anchor.json')),'approved anchor changed'
  assert anchor['deployment_record_sha256']==sha(_protected(UPGRADE/'record.json')),'original deployment record changed'
  return anchor
+
+
+def selected_predecessor(selection):
+ """Installer-only preflight; independent verifier already checked manager."""
+ baseline_raw=_protected(BASE/'baseline.json')
+ anchor=approved_anchor(baseline_raw)
+ baseline=_json_strict(baseline_raw)
+ tip=verify_compiler_lineage(sha(_protected(UNIT)),baseline['hashes'][str(UNIT)],anchor,verify_manager=False)
+ records={directory.name:(tx,raw) for directory,tx,raw in _transactions() if tx['state']=='selected'}
+ assert len(records) in (1,2) and selection['schema']==PROFILES[len(records)-1],'compiler selection is not the next approved profile'
+ assert selection['rollback']['original_runtime']==str(VERSIONS/tip),'selection predecessor is not current lineage tip'
+ return predecessor_link(anchor,tip,*records[tip])
+
+
+def verify_rollback_target(release,tx):
+ """Do not allow rollback of an ancestor or removal of the pinned anchor."""
+ baseline_raw=_protected(BASE/'baseline.json')
+ anchor=approved_anchor(baseline_raw)
+ assert release!=anchor['release_id'],'historical lineage anchor cannot be restored by this upgrade'
+ records={directory.name:(item,raw) for directory,item,raw in _transactions(allow_interrupted=release)
+          if item['state']=='selected' or directory.name==release}
+ link=tx.get('issuer_lineage_predecessor')
+ assert type(link) is dict and link['predecessor_release_id'] in records,'rollback predecessor not selected'
+ prior=link['predecessor_release_id']
+ assert link==predecessor_link(anchor,prior,*records[prior]),'rollback predecessor transaction changed'
+ # With at most the historical anchor, R5 and Fonts, the active predecessor
+ # chain has no unrelated or descendant selected record during rollback.
+ permitted={anchor['release_id'],prior,release}
+ assert set(records)==permitted,'rollback target is not the current lineage tip'
+ if prior!=anchor['release_id']:
+  assert records[prior][0].get('issuer_lineage_predecessor')==predecessor_link(anchor,anchor['release_id'],*records[anchor['release_id']]),'rollback ancestor binding changed'
 
 
 def main():

@@ -14,7 +14,7 @@ from . import issuer_guard_deploy as old
 from . import issuer_guard_lineage as guard
 from . import compiler_controller_versioned_install as installer
 
-HELPER_SHA256="1a56a30f027cff7e06d9fd2780e1c2f4f0b8b6c97b41c68e37cea55265b6c142"
+HELPER_SHA256="1ea630d60013b3dfbcd05e104a51d9658f5f7bdae4ef3f47c6069ebb3c44ce92"
 PREVIOUS_POLICIES=frozenset((
     "4a1bf57251f80763f0288fa512d059135225fc40c7254b98df0b907592f3c91c",
     old.POLICY_SHA256,
@@ -77,13 +77,13 @@ def upgrade(anchor_file,expected_sha256,*,runner=subprocess.run):
         old.require(guard.sha(previous_policy)==record["policy_sha256"],
                     "retained previous policy differs")
         # Verify the exact actual predecessor before any helper change.
-        # Full issuer snapshot/backing checks also run during upgrade; Work
-        # must invoke under the issuer mount context, not an unrelated view.
+        # Verify the actual original snapshot/backing identity here. The
+        # original read-only mount checks run in the service mount namespace
+        # at every startup; a stopped operator process may have a different view.
         # Live serving unit must be the pinned historical anchor, not R5/Fonts.
         actual=guard.snapshot()
         tip=guard.verify_lineage(actual,guard._json_strict(baseline),anchor)
         old.require(tip==anchor["release_id"],"upgrade requires actual historical serving predecessor")
-        guard.verify_mounts()
         path=directory/"lineage-upgrade.json"
         intent=dict(schema=SCHEMA,state="staged",anchor=anchor,
                     anchor_sha256=expected_sha256,helper_sha256=HELPER_SHA256,
