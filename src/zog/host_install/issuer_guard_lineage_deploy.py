@@ -14,7 +14,7 @@ from . import issuer_guard_deploy as old
 from . import issuer_guard_lineage as guard
 from . import compiler_controller_versioned_install as installer
 
-HELPER_SHA256="1ea630d60013b3dfbcd05e104a51d9658f5f7bdae4ef3f47c6069ebb3c44ce92"
+HELPER_SHA256="824f6a7d2cf0ac00421d618992b15ab68d66025003a796884674365cc2e03e62"
 PREVIOUS_POLICIES=frozenset((
     "4a1bf57251f80763f0288fa512d059135225fc40c7254b98df0b907592f3c91c",
     old.POLICY_SHA256,

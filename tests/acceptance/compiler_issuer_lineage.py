@@ -149,9 +149,9 @@ def historical_anchor(old_policy):
     return path,immutable
 
 
-def stage(profile,bundle):
+def stage(profile,bundle,*,tag="sequential-fixture"):
     raw=(bundle/"manifest.json").read_bytes()
-    release=offline.sha((profile+"-sequential-fixture").encode())[:32]
+    release=offline.sha((profile+"-"+tag).encode())[:32]
     with tempfile.TemporaryDirectory(dir="/root",prefix="lineage-stage-") as tmp:
         directory=Path(tmp)
         protected=directory/"bundle";shutil.copytree(bundle,protected)
@@ -194,8 +194,25 @@ def main():
     startup(ANCHOR,effective(installer.VERSIONS/ANCHOR))
     first=stage("r5",r5)
     undo_r5=reviewed_transaction("r5",first,UNIT,installer.VERSIONS/ANCHOR,sequential=True,startup=startup)
+    first_tx=installer.BACKUPS/first["release_id"]/"selection-transaction.json"
+    first_selected=first_tx.read_bytes()
     second=stage("fonts",fonts)
     undo_fonts=reviewed_transaction("fonts",second,UNIT,installer.VERSIONS/first["release_id"],sequential=True,startup=startup)
+    # A non-tip rollback must refuse before writing even a recovery receipt.
+    before_unit=UNIT.read_bytes()
+    second_tx=installer.BACKUPS/second["release_id"]/"selection-transaction.json"
+    before_second=second_tx.read_bytes()
+    try:undo_r5()
+    except AssertionError as e:assert "rollback target is not the current lineage tip" in str(e)
+    else:raise AssertionError("ancestor rollback accepted")
+    assert UNIT.read_bytes()==before_unit and first_tx.read_bytes()==first_selected and second_tx.read_bytes()==before_second
+    altered=json.loads(before_second)
+    altered["issuer_lineage_predecessor"]["predecessor_transaction_sha256"]="0"*64
+    write(second_tx,installer._json(altered),0o600)
+    try:startup(second["release_id"],effective(installer.VERSIONS/second["release_id"]))
+    except AssertionError as e:assert "explicit predecessor transaction binding differs" in str(e)
+    else:raise AssertionError("substituted predecessor transaction accepted")
+    write(second_tx,before_second,0o600)
     # A branch is not chosen by live hash or timestamp. Add a duplicate
     # selected record with a foreign release ID: it must HOLD, not pick tip.
     extra=installer.BACKUPS/("b"*32)
@@ -208,6 +225,19 @@ def main():
     shutil.rmtree(extra)
     undo_fonts()
     undo_r5()
+    # Two complete and independently verified R5 selections sharing the
+    # exact historical parent form a genuine fork, even if one matches the
+    # live unit. Inject the retained first selected transaction only in
+    # this disposable negative case; both candidates/receipts remain intact.
+    first_restored=first_tx.read_bytes()
+    alternate=stage("r5",r5,tag="fork-negative")
+    undo_alternate=reviewed_transaction("r5",alternate,UNIT,installer.VERSIONS/ANCHOR,sequential=True,startup=startup)
+    write(first_tx,first_selected,0o600)
+    try:startup(alternate["release_id"],effective(installer.VERSIONS/alternate["release_id"]))
+    except AssertionError as e:assert "ambiguous or disconnected compiler lineage" in str(e)
+    else:raise AssertionError("two fully bound selected successors accepted")
+    write(first_tx,first_restored,0o600)
+    undo_alternate()
     for path,raw in immutable.items():assert path.read_bytes()==raw,path
     print("ZOG_ISSUER_LINEAGE_SEQUENTIAL_PASS",ANCHOR,first["release_id"],second["release_id"],flush=True)
 

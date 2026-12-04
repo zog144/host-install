@@ -146,12 +146,14 @@ def _effective_equal(a,b):
 def _edge(directory,tx,raw,anchor,live,live_meta):
  # Execute the exact reviewed policy source, never an ambient import or
  # cached bytecode. The operator installation is independently measured.
- policy_path=Path(__file__).with_name('compiler_issuer_persistence_binding.py')
+ policy_path=Path(__file__).resolve().with_name('compiler_issuer_persistence_binding.py') if __package__ else POLICY
  policy_raw=_protected(policy_path)
  assert sha(policy_raw)==POLICY_SHA,'issuer binding policy bytes differ'
  policy={'__name__':'reviewed_issuer_binding'}
  exec(compile(policy_raw,str(policy_path),'exec'),policy)
  verify_selected_replacement_digest=policy['verify_selected_replacement_digest']
+ permit=directory/'startup-permit'
+ assert not permit.exists() and not permit.is_symlink(),'unexpected compiler startup permit'
  approved=_protected(directory/'approved-selection.json')
  selection=_json_strict(approved)
  receipt_raw=_protected(directory/'preservation.json')
@@ -386,6 +388,7 @@ def approved_anchor(baseline_raw):
 
 def selected_predecessor(selection):
  """Installer-only preflight; independent verifier already checked manager."""
+ if not __debug__:raise RuntimeError("optimized lineage verification not permitted")
  baseline_raw=_protected(BASE/'baseline.json')
  anchor=approved_anchor(baseline_raw)
  baseline=_json_strict(baseline_raw)
@@ -398,11 +401,14 @@ def selected_predecessor(selection):
 
 def verify_rollback_target(release,tx):
  """Do not allow rollback of an ancestor or removal of the pinned anchor."""
+ if not __debug__:raise RuntimeError("optimized lineage verification not permitted")
  baseline_raw=_protected(BASE/'baseline.json')
  anchor=approved_anchor(baseline_raw)
  assert release!=anchor['release_id'],'historical lineage anchor cannot be restored by this upgrade'
  records={directory.name:(item,raw) for directory,item,raw in _transactions(allow_interrupted=release)
           if item['state']=='selected' or directory.name==release}
+ assert anchor['release_id'] in records and sha(records[anchor['release_id']][1])==anchor['transaction_sha256'],'historical anchor transaction changed'
+ assert release in records and records[release][0]==tx,'rollback transaction changed'
  link=tx.get('issuer_lineage_predecessor')
  assert type(link) is dict and link['predecessor_release_id'] in records,'rollback predecessor not selected'
  prior=link['predecessor_release_id']
