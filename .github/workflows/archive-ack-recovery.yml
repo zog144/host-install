@@ -22,6 +22,16 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.12','3.13']
+        companion: [reviewed, successor]
+        include:
+          - companion: reviewed
+            signer: 363d0ce2f42c41589f8a42e2ee65902fa8527b7e
+            archive: be7581dc767377117e442289b1e6b097bd2f41de
+            real_callback: '0'
+          - companion: successor
+            signer: d6ab11ef2c0d0b247fa0141689f9b3b2b3074a8f
+            archive: cec6d6de76f9f3256941db373cfe63e8daea4704
+            real_callback: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,13 +45,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 363d0ce2f42c41589f8a42e2ee65902fa8527b7e
+          ref: ${{ matrix.signer }}
           path: companion-root-control
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zog144/archive-mirror
-          ref: be7581dc767377117e442289b1e6b097bd2f41de
+          ref: ${{ matrix.archive }}
           path: companion-archive-mirror
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -56,10 +66,15 @@ jobs:
         env:
           ZOG_ARCHIVE_SIGNER_SOURCE: ${{ github.workspace }}/companion-root-control
           REQUIRE_ARCHIVE_SIGNER: '1'
+          ZOG_REAL_ARCHIVE_CALLBACK: ${{ matrix.real_callback }}
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/companion-host-identify/src:${{ github.workspace }}/companion-archive-mirror/src
-        run: sudo --preserve-env=PYTHONPATH,ZOG_ARCHIVE_SIGNER_SOURCE,REQUIRE_ARCHIVE_SIGNER "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_archive_ack_recovery.py -k "(combined_observe_holds_original_app_lock_and_retires_pending or state_custody_denies_substitution_before_signature or custody_rechecked_after_witness_before_ack or exact_signer_integration or terminal_recovery_preserves or terminal_recovery_does_not_promote or terminal_recovery_after_sync or terminal_recovery_denies_drift or real_archive_publication or same_device_bind_mount) and not same_device_bind_mount"
+        run: sudo --preserve-env=PYTHONPATH,ZOG_ARCHIVE_SIGNER_SOURCE,REQUIRE_ARCHIVE_SIGNER,ZOG_REAL_ARCHIVE_CALLBACK "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_archive_ack_recovery.py -k "(combined_observe_holds_original_app_lock_and_retires_pending or state_custody_denies_substitution_before_signature or custody_rechecked_after_witness_before_ack or exact_signer_integration or terminal_recovery_preserves or terminal_recovery_does_not_promote or terminal_recovery_after_sync or terminal_recovery_denies_drift or real_archive_publication or same_device_bind_mount) and not same_device_bind_mount"
       - name: Private mount namespace actual same-device bind refusals
         env:
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/companion-host-identify/src
           REQUIRE_ARCHIVE_BIND_TESTS: '1'
         run: sudo --preserve-env=PYTHONPATH,REQUIRE_ARCHIVE_BIND_TESTS unshare --mount --propagation private "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs tests/test_archive_ack_recovery.py -k same_device_bind_mount
+      - name: Exact successor supervisor source regressions (not native role dispatch)
+        if: matrix.companion == 'successor'
+        run: |
+          sudo --preserve-env=PYTHONPATH unshare --mount --propagation private "${{ env.pythonLocation }}/bin/python" -B -m pytest -q -rs companion-root-control/tests/test_archive_recovery_supervisor.py
