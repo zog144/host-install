@@ -1,0 +1,24 @@
+[Unit]
+Description=Disposable two-process archive recovery integration fixture
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=@EXEC_START@
+Environment=LC_ALL=C LANG=C DJANGO_SETTINGS_MODULE=integration_settings
+Restart=no
+RuntimeMaxSec=300
+TimeoutStopSec=5
+UMask=0077
+PrivateMounts=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zog-archive-recovery-integration-state
+ProtectHome=yes
+LimitCORE=0
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
