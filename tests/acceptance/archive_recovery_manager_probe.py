@@ -22,7 +22,7 @@ def load():
     digest=s.read_file(APPROVAL/"grant.sha256",private=True,limit=65).decode("ascii")
     value=json.loads(raw,object_pairs_hook=s.unique)
     s.need(s.canonical(value)==raw and s.digest(value)==digest,"grant digest differs")
-    s.exact(value,"schema operation expires_at process manager runtime unit_sha256 systemctl_sha256 backing marker_sha256")
+    s.exact(value,"schema operation expires_at process manager runtime unit_sha256 systemctl_sha256 backing marker_sha256 namespaces")
     s.need(value["schema"]=="zog-archive-manager-fixture-v1" and value["operation"]=="dummy-observation"
            and type(value["expires_at"]) is int and 0<value["expires_at"]-time.time()<=120,"grant expired or foreign")
     return value,digest
@@ -48,8 +48,13 @@ def main():
                for k in ("CapEff","CapPrm","CapBnd","CapAmb","CapInh")),"capabilities differ")
     s.need(set(os.getgroups())<={0} and status["NoNewPrivs"].strip()=="1" and
            resource.getrlimit(resource.RLIMIT_CORE)==(0,0),"identity constraints differ")
-    s.need(os.readlink("/proc/self/ns/mnt")!=os.readlink("/proc/1/ns/mnt")
-           and os.readlink("/proc/self/ns/net")!=os.readlink("/proc/1/ns/net"),"namespaces not private")
+    # A capability-limited process cannot inspect PID1 namespaces. The
+    # trusted owner independently measured both views before approval.
+    # Match our actual namespace identities to that bounded grant.
+    ns=grant["namespaces"]
+    s.exact(ns,"host_mnt host_net selected_mnt selected_net")
+    s.need(os.readlink("/proc/self/ns/mnt")==ns["selected_mnt"]!=ns["host_mnt"]
+           and os.readlink("/proc/self/ns/net")==ns["selected_net"]!=ns["host_net"],"namespaces not private")
     s.need(sorted(line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:])==["lo"],"network differs")
     s.harden()
     s.need(load()==(grant,digest),"grant changed")

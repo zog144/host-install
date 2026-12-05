@@ -159,9 +159,14 @@ def main():
             assert values["ReadWritePaths"]==str(STATE) and values["ProtectSystem"]=="strict"
             assert values["PrivateMounts"]==values["PrivateNetwork"]==values["NoNewPrivileges"]=="yes"
             assert values["CapabilityBoundingSet"]=="cap_dac_override" and sha(UNIT)==unit_sha and sha(marker)==marker_sha
+            ns={}
+            for name in ("mnt","net"):
+                ns["host_"+name]=os.readlink("/proc/1/ns/"+name)
+                ns["selected_"+name]=os.readlink(f"/proc/{proc['pid']}/ns/"+name)
+                assert ns["host_"+name]!=ns["selected_"+name]
             grant=dict(schema="zog-archive-manager-fixture-v1",operation="dummy-observation",expires_at=int(time.time())+60,
                        process=proc,manager=values,runtime=runtime,unit_sha256=unit_sha,systemctl_sha256=systemctl_sha,
-                       backing=backing(s,proc["pid"]),marker_sha256=marker_sha)
+                       backing=backing(s,proc["pid"]),marker_sha256=marker_sha,namespaces=ns)
             write(APPROVAL/"grant.json",s.canonical(grant));write(APPROVAL/"grant.sha256",s.digest(grant).encode("ascii"))
             return grant
         def start():
