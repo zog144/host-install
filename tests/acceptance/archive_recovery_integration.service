@@ -7,7 +7,7 @@ Group=root
 ExecStart=@EXEC_START@
 Environment=LC_ALL=C LANG=C DJANGO_SETTINGS_MODULE=integration_settings
 Restart=no
-RuntimeMaxSec=300
+RuntimeMaxSec=930
 TimeoutStopSec=5
 UMask=0077
 PrivateMounts=yes

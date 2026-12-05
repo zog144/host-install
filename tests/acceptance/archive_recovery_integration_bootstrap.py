@@ -18,6 +18,35 @@ supervisor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(supervisor)
 
 
+def exception_frames(error):
+    """Bounded failure locations, including deliberately hidden context.
+
+    The application observer reduces guard failures to a generic HOLD. Keep
+    enough locations to distinguish a deadline from a publication mismatch,
+    without rendering exception values, source lines, frame locals or any
+    selection/credential contents.
+    """
+    chain = []
+    seen = set()
+    while error is not None and id(error) not in seen and len(chain) < 8:
+        seen.add(id(error))
+        frames = []
+        trace = error.__traceback__
+        total = 0
+        while trace is not None and total < 128:
+            frames.append(dict(file=Path(trace.tb_frame.f_code.co_filename).name,
+                               line=trace.tb_lineno,
+                               function=trace.tb_frame.f_code.co_name))
+            if len(frames) > 12:
+                frames.pop(0)
+            total += 1
+            trace = trace.tb_next
+        chain.append(dict(type=type(error).__name__, frames=frames,
+                          frames_truncated=total > 12 or trace is not None))
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
+    return dict(exceptions=chain, chain_truncated=error is not None)
+
+
 def main():
     supervisor.need(len(sys.argv) == 1 and sys.flags.isolated and
                     sys.flags.no_site and sys.dont_write_bytecode,
@@ -40,9 +69,16 @@ def main():
 
 
 if __name__ == "__main__":
+    started = (time.monotonic(), time.process_time())
     try:
         main()
     except Exception as error:
         # Never print selection values, signed delivery contents or key bytes.
         print("ZOG_ARCHIVE_RECOVERY_HOLD", type(error).__name__, str(error), flush=True)
+        diagnostic = dict(schema="zog-archive-recovery-failure-locations-v1",
+                          elapsed_seconds=round(time.monotonic() - started[0], 3),
+                          cpu_seconds=round(time.process_time() - started[1], 3),
+                          **exception_frames(error))
+        print("ZOG_ARCHIVE_RECOVERY_FAILURE_LOCATIONS " +
+              json.dumps(diagnostic, sort_keys=True, separators=(",", ":")), flush=True)
         raise SystemExit(1)

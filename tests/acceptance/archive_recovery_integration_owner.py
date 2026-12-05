@@ -170,7 +170,7 @@ def start_waiting(supervisor, argv):
 
 
 def finished():
-    deadline = time.monotonic() + 310
+    deadline = time.monotonic() + 940
     while time.monotonic() < deadline:
         values = manager("ActiveState", "Result", "ExecMainStatus")
         if values["ActiveState"] in ("inactive", "failed"):
@@ -366,7 +366,7 @@ def selection(supervisor, staged, argv, delivery, prepared, process, namespaces,
                       original_receipt_pin_sha256=(supervisor.digest(delivery["receipt_pin"])
                           if delivery["receipt_pin"] is not None else "0" * 64),
                       receipt_sha256=delivery["receipt_sha256"] or "0" * 64,
-                      expires_at=int(time.time()) + 300)
+                      expires_at=int(time.time()) + 900)
     # Zero receipt commitments are deliberate invalid inputs only for the
     # missing-publication negative. No original pin is fabricated or written.
     selected = dict(schema=supervisor.SCHEMA, grant=role_grant,
@@ -448,10 +448,12 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
     for expected in ([0] if missing_receipt else [1, 2]):
         clear_selection()
         reset_failed_if_needed()
+        invocation_started = time.monotonic()
         process, namespaces, values = start_waiting(supervisor, argv)
         selected, digest = selection(supervisor, staged, argv, delivery, prepared,
                                      process, namespaces, values)
         result = finished()
+        elapsed_seconds = round(time.monotonic() - invocation_started, 3)
         log = invocation_log(process["invocation_id"])
         if missing_receipt:
             need(result["Result"] == "exit-code" and
@@ -482,6 +484,7 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         need(app_snapshot(delivery) == app_before, "original application publication changed")
         accepted.append(dict(pid=process["pid"], starttime=process["starttime"],
                              invocation_id=process["invocation_id"], selection_sha256=digest,
+                             elapsed_seconds=elapsed_seconds,
                              sequence=expected, nonce=nonces[-1], boot_id=process["boot_id"],
                              executable_sha256=process["executable_sha256"],
                              cmdline_sha256=process["cmdline_sha256"], cgroup=process["cgroup"],

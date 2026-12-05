@@ -48,6 +48,12 @@ host and selected namespace identities, selected STATE backing, original
 owner and signer pins, authority, policy and original request, delivery and
 receipt commitments.
 
+Each fresh grant uses the existing 900-second maximum. The fixture service has
+a 930-second wall bound to include the pre-grant rendezvous, and the owner waits
+at most 940 seconds. Full runtime hashing remains active at every existing guard;
+the repeated checks make this substantially heavier than the component tests.
+The original request and delivery windows are unchanged.
+
 The child calls the actual `recover_selected` entrypoint. Runtime and companion
 verification precede Django application initialization and selected recovery
 imports. Manager readback precedes hardening. The real capability, namespace,
