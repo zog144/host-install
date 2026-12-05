@@ -8,6 +8,7 @@ source gate is not a native sandbox or a replacement for supervisor policy.
 import hashlib
 import os
 from pathlib import Path
+import re
 import resource
 import stat
 import sys
@@ -17,7 +18,7 @@ from . import archive_ack_recovery as journal
 from . import archive_provider_protected_ipc as ipc
 from . import archive_terminal_recovery as terminal
 
-SCHEMA="zog-archive-ack-recovery-role-v1"
+SCHEMA="zog-archive-ack-recovery-role-v2"
 ENTRYPOINT="zog.host_install.archive_ack_recovery_role.run_selected"
 _used_pid=None
 
@@ -57,8 +58,6 @@ def _process():
                 executable=exe,executable_sha256=_file_sha(exe),
                 cmdline_sha256=hashlib.sha256(Path("/proc/self/cmdline").read_bytes()).hexdigest(),
                 mount_ns=os.readlink("/proc/self/ns/mnt"),network_ns=os.readlink("/proc/self/ns/net"),
-                private_mount=os.readlink("/proc/self/ns/mnt")!=os.readlink("/proc/1/ns/mnt"),
-                private_network=os.readlink("/proc/self/ns/net")!=os.readlink("/proc/1/ns/net"),
                 interfaces=sorted(line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]),
                 capabilities={k:status[k].strip() for k in ("CapInh","CapPrm","CapEff","CapBnd","CapAmb")},
                 no_new_privs=status["NoNewPrivs"].strip(),seccomp=status["Seccomp"].strip(),
@@ -66,9 +65,25 @@ def _process():
                 isolated=bool(sys.flags.isolated and sys.dont_write_bytecode))
 
 
+def _verify_namespaces(namespaces,process):
+    # The trusted supervisor independently observes host and selected namespace
+    # identities before approving this invocation's full grant. The restricted
+    # process can inspect its own namespaces but cannot inspect PID1 with only
+    # CAP_DAC_OVERRIDE. Recheck actual self identities on every role guard.
+    journal.exact(namespaces,"host_mnt host_net selected_mnt selected_net")
+    for name,kind in (("host_mnt","mnt"),("selected_mnt","mnt"),
+                      ("host_net","net"),("selected_net","net")):
+        value=namespaces[name]
+        journal.need(type(value) is str and re.fullmatch(kind+r":\[[1-9][0-9]*\]",value),
+                     "invalid approved namespace identity")
+    journal.need(process["mount_ns"]==namespaces["selected_mnt"]!=namespaces["host_mnt"]
+                 and process["network_ns"]==namespaces["selected_net"]!=namespaces["host_net"],
+                 "recovery namespaces differ or are not private")
+
+
 def verify_role(grant,approved_sha256,*,initial=False):
     """Read back actual process and approved runtime files before key access."""
-    journal.exact(grant,"schema entrypoint process runtime unit_sha256 owner_pin_sha256 state_pin_sha256 signer_pin_sha256 public_key_sha256 original_delivery_sha256 original_request_sha256 policy_sha256 authority_sha256 original_receipt_pin_sha256 receipt_sha256 expires_at")
+    journal.exact(grant,"schema entrypoint process namespaces runtime unit_sha256 owner_pin_sha256 state_pin_sha256 signer_pin_sha256 public_key_sha256 original_delivery_sha256 original_request_sha256 policy_sha256 authority_sha256 original_receipt_pin_sha256 receipt_sha256 expires_at")
     journal.sha(approved_sha256)
     journal.need(journal.digest(grant)==approved_sha256 and grant["schema"]==SCHEMA
                  and grant["entrypoint"]==ENTRYPOINT and type(grant["expires_at"]) is int
@@ -79,8 +94,9 @@ def verify_role(grant,approved_sha256,*,initial=False):
         journal.sha(grant[key])
     actual=_process()
     journal.need(actual==grant["process"],"recovery process identity differs")
+    _verify_namespaces(grant["namespaces"],actual)
     journal.need(actual["uid"]==actual["gid"]==0 and set(actual["groups"])<={0}
-                 and actual["private_mount"] and actual["private_network"] and actual["interfaces"]==["lo"]
+                 and actual["interfaces"]==["lo"]
                  and actual["invocation_id"] and actual["cgroup"]
                  and actual["no_new_privs"]=="1" and actual["seccomp"]=="2"
                  and actual["core_limit"]==[0,0] and actual["isolated"],

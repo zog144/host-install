@@ -19,13 +19,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 71c8dedca025deec9bb2d5c5b426b6086889afd6
+          ref: c69506d4e54b645061671ff54ec5ac2a05eea49e
           path: supervisor-source
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zog144/archive-mirror
-          ref: be7581dc767377117e442289b1e6b097bd2f41de
+          ref: cec6d6de76f9f3256941db373cfe63e8daea4704
           path: archive-source
           persist-credentials: false
       - name: Actual systemd manager, immutable source staging and unrelated services

@@ -11,6 +11,7 @@ on:
       - src/zog/host_install/archive_original_receipt_pin.py
       - src/zog/host_install/archive_provider_receiver.py
       - tests/test_archive_ack_recovery.py
+      - tests/test_archive_recovery_role.py
       - .github/workflows/archive-ack-recovery.yml
 permissions:
   contents: read
@@ -61,7 +62,7 @@ jobs:
       - name: Original owner ledger and independent signed disposable ACK
         env:
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/companion-host-identify/src
-        run: python -B -m pytest -q -rs tests/test_archive_ack_recovery.py tests/test_archive_provider_receiver_owner.py -k "not (combined_observe_holds_original_app_lock_and_retires_pending or state_custody_denies_substitution_before_signature or custody_rechecked_after_witness_before_ack or exact_signer_integration or terminal_recovery_preserves or terminal_recovery_does_not_promote or terminal_recovery_after_sync or terminal_recovery_denies_drift or real_archive_publication or same_device_bind_mount)"
+        run: python -B -m pytest -q -rs tests/test_archive_recovery_role.py tests/test_archive_ack_recovery.py tests/test_archive_provider_receiver_owner.py -k "not (combined_observe_holds_original_app_lock_and_retires_pending or state_custody_denies_substitution_before_signature or custody_rechecked_after_witness_before_ack or exact_signer_integration or terminal_recovery_preserves or terminal_recovery_does_not_promote or terminal_recovery_after_sync or terminal_recovery_denies_drift or real_archive_publication or same_device_bind_mount)"
       - name: Actual root-owned selected STATE and original app lock
         env:
           ZOG_ARCHIVE_SIGNER_SOURCE: ${{ github.workspace }}/companion-root-control
