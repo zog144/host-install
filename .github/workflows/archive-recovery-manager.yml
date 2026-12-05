@@ -1,0 +1,37 @@
+name: Archive recovery real manager admission fixture
+on:
+  push:
+    branches: [regular/archive-ack-recovery-20261201]
+  pull_request:
+    paths:
+      - tests/acceptance/archive_recovery_manager*
+      - .github/workflows/archive-recovery-manager.yml
+permissions:
+  contents: read
+jobs:
+  manager:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: 71c8dedca025deec9bb2d5c5b426b6086889afd6
+          path: supervisor-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/archive-mirror
+          ref: be7581dc767377117e442289b1e6b097bd2f41de
+          path: archive-source
+          persist-credentials: false
+      - name: Actual systemd manager, immutable source staging and unrelated services
+        run: |
+          systemctl --version
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -I -B tests/acceptance/archive_recovery_manager_owner.py supervisor-source archive-source
+      - name: Sanitized fixture journal
+        if: failure()
+        run: sudo journalctl -u zog-archive-ack-recovery.service -u zog-archive-fixture-unrelated-root.service -u zog-archive-fixture-unrelated-app.service --no-pager -o cat

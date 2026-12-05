@@ -45,19 +45,53 @@ def _safe_fd(fd, *, directory=False):
     return info
 
 
-def _read(fd, name):
+def _mount_id(fd):
+    with open("/proc/self/fdinfo/"+str(fd),encoding="ascii") as stream:
+        rows=[line.split()[1] for line in stream if line.startswith("mnt_id:")]
+    if len(rows)!=1 or not rows[0].isdigit():
+        _hold("unavailable opened mount identity")
+    return int(rows[0])
+
+
+def _same_mount(parent, member):
+    if (os.fstat(parent).st_dev != os.fstat(member).st_dev
+            or _mount_id(parent) != _mount_id(member)):
+        _hold("foreign mounted owner object")
+
+
+def _named_fd(parent, name, member, *, directory=False):
+    held=_safe_fd(member,directory=directory)
+    _same_mount(parent,member)
+    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC
+    if directory:flags|=os.O_DIRECTORY
+    opened=os.open(name,flags,dir_fd=parent)
     try:
-        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        named=_safe_fd(opened,directory=directory)
+        _same_mount(parent,opened)
+        if (held.st_dev,held.st_ino)!=(named.st_dev,named.st_ino):
+            _hold("named owner object replaced")
+    finally:os.close(opened)
+
+
+def _read(fd, name, *, sync=False):
+    try:
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                     dir_fd=fd)
     except FileNotFoundError:
         return None
     try:
         info = _safe_fd(f)
-        if info.st_size > MAX_LEDGER:
-            _hold("oversized ledger")
-        raw = os.read(f, MAX_LEDGER + 1)
-        if len(raw) != info.st_size:
-            _hold("invalid ledger length")
+        _named_fd(fd,name,f)
+        if not 0 < info.st_size <= MAX_LEDGER:
+            _hold("oversized or empty ledger")
+        raw = os.pread(f, MAX_LEDGER + 1, 0)
+        if sync:os.fsync(f)
+        def fingerprint(st):
+            return (st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_gid,
+                    st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        _named_fd(fd,name,f)
+        if len(raw)!=info.st_size or fingerprint(info)!=fingerprint(os.fstat(f)):
+            _hold("changed ledger bytes")
         return json.loads(raw, object_pairs_hook=_unique)
     except (ValueError, UnicodeError, TypeError):
         _hold("invalid protected ledger")
@@ -74,15 +108,18 @@ def _unique(items):
     return result
 
 
-def _write(fd, name, value):
+def _write(fd, name, value, *, guard=lambda:None):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
     if len(raw) > MAX_LEDGER:
         _hold("ledger too large")
+    guard()
+    # Check the old named target, if present, before attempting replacement.
+    _read(fd,name)
     temp = "." + name + "." + uuid.uuid4().hex
     f = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                 os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
     try:
-        _safe_fd(f)
+        _named_fd(fd,temp,f)
         view = memoryview(raw)
         while view:
             n = os.write(f, view)
@@ -90,20 +127,22 @@ def _write(fd, name, value):
                 _hold("short ledger write")
             view = view[n:]
         os.fsync(f)
+        guard()
+        _named_fd(fd,temp,f)
+        _read(fd,name)
+        os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        _named_fd(fd,name,f)
+        os.fsync(fd)
+        guard()
+        _named_fd(fd,name,f)
     finally:
         os.close(f)
-    try:
-        os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
-        os.fsync(fd)
-    finally:
-        try:
-            os.unlink(temp, dir_fd=fd)
-        except FileNotFoundError:
-            pass
+    # An uncertain temporary entry is retained, never unlinked by name.
+    # The selected recovery adapter must reconcile it separately.
 
 
-def _load(fd):
-    value = _read(fd, "archive-provider-ledger.json")
+def _load(fd, *, sync=False):
+    value = _read(fd, "archive-provider-ledger.json",sync=sync)
     if value is None:
         return None
     fields = {"schema", "canonical", "nonces", "phase", "request_id",
@@ -165,6 +204,13 @@ class OfflineArchiveReceiver:
             named = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
                 _hold("receiver writer identity replaced")
+            _named_fd(fd,name,original)
+        current_fd=os.open(self.directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            _same_mount(fd,current_fd)
+            if (root.st_dev,root.st_ino)!=(os.fstat(current_fd).st_dev,os.fstat(current_fd).st_ino):
+                _hold("receiver root changed")
+        finally:os.close(current_fd)
         expected = json.loads(os.pread(marker, 8192, 0), object_pairs_hook=_unique)
         if (type(expected) is not dict or set(expected) != {
                 "schema", "root_device", "root_inode",
@@ -186,10 +232,10 @@ class OfflineArchiveReceiver:
             _safe_fd(fd, directory=True)
             fcntl.flock(fd, fcntl.LOCK_EX)
             lock = os.open("archive-provider.lock", os.O_RDWR |
-                           os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                           os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
             _safe_fd(lock)
             marker = os.open("archive-provider-lock-identity.json",
-                             os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                              dir_fd=fd)
             _safe_fd(marker)
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -211,7 +257,7 @@ class OfflineArchiveReceiver:
 
     def _persist(self, fd, lock, marker, state):
         self._guard(fd, lock, marker)
-        _write(fd, "archive-provider-ledger.json", state)
+        _write(fd, "archive-provider-ledger.json", state,guard=lambda:self._guard(fd,lock,marker))
         self._guard(fd, lock, marker)
 
     @staticmethod

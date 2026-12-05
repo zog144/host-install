@@ -1,0 +1,23 @@
+[Unit]
+Description=Disposable archive recovery manager admission fixture
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -S -B /var/lib/zog-archive-recovery-manager-runtime/probe.py
+Restart=no
+RuntimeMaxSec=60
+TimeoutStopSec=5
+UMask=0077
+PrivateMounts=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zog-archive-recovery-manager-fixture
+ProtectHome=yes
+LimitCORE=0
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
