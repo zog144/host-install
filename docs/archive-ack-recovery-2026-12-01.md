@@ -269,3 +269,39 @@ receipt pin, lock inode and backing mismatch hold. Actual native grant
 issuance, scope selection, closure, key isolation and end-to-end
 original-time publisher remain root-control/archive-mirror integration
 and independent review gates; historical rows never adopted.
+
+
+## Recovery role v2: independently observed namespace identities
+
+The restricted recovery process has `CAP_DAC_OVERRIDE` only. The real
+service-manager fixture demonstrated that it cannot inspect PID1 namespace
+links. Keep that capability set: the role now observes only its own mount
+and network namespace identities.
+
+The trusted supervisor must supply `zog-archive-ack-recovery-role-v2` with
+the additional exact `namespaces` record: `host_mnt`, `host_net`,
+`selected_mnt`, and `selected_net`, each the corresponding canonical Linux
+namespace link identity (`mnt:[number]` or `net:[number]`). The supervisor
+independently measures the host baseline and selected process before
+approving the existing full-grant digest. These observations are bound to
+the same PID, start time, boot, invocation, cgroup, runtime and expiring
+one-operation grant; the restricted process must not issue its own host
+namespace approval.
+
+On every role guard, the role checks its actual self namespace IDs against
+the approved selected IDs and requires them to differ from the approved
+host IDs. The process record no longer contains derived `private_mount`
+or `private_network` booleans. Full process equality, grant digest, expiry,
+runtime inventory, selected owner/key/receipt checks and one-operation
+semantics remain required. V1, missing namespace observations, malformed
+IDs and changed identities refuse before owner or signer use. There is no
+v1 fallback, capability expansion or historical grant migration.
+
+Root-control must select the exact successor role bytes and this v2 grant
+contract before combined dispatch. The existing manager-admission fixture
+uses its separate dummy-operation grant and already demonstrates the same
+owner-observed namespace model; it is not full credential recovery. The
+new role regressions exercise real self process/namespace reads with PID1
+reads denied, but use fixture role constraints and host observations.
+They do not establish native grant issuance, full supervisor dispatch,
+STATE/key custody or application credential recovery acceptance.

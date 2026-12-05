@@ -851,8 +851,8 @@ def test_real_archive_publication_selected_role(joined_signer,defect,monkeypatch
     process=dict(pid=os.getpid(),starttime="1",boot_id="fixture",invocation_id="fixture",
                  cgroup="fixture",uid=0,gid=0,groups=[],executable=str(exe),
                  executable_sha256=role._file_sha(str(exe)),cmdline_sha256="c"*64,
-                 mount_ns="fixture",network_ns="fixture",private_mount=True,
-                 private_network=True,interfaces=["lo"],capabilities={},no_new_privs="1",
+                 mount_ns="mnt:[2]",network_ns="net:[2]",
+                 interfaces=["lo"],capabilities={},no_new_privs="1",
                  seccomp="2",core_limit=[0,0],isolated=True)
     monkeypatch.setattr(role,"_process",lambda:copy.deepcopy(process))
     # pytest retains capture and runner fds; supervisor fd allowlist is a
@@ -861,6 +861,8 @@ def test_real_archive_publication_selected_role(joined_signer,defect,monkeypatch
     monkeypatch.setattr(os,"listdir",lambda p: ["0","1","2"] if p=="/proc/self/fd" else real_listdir(p))
     monkeypatch.setattr(role,"_used_pid",None)
     grant=dict(schema=role.SCHEMA,entrypoint=role.ENTRYPOINT,process=copy.deepcopy(process),
+               namespaces=dict(host_mnt="mnt:[1]",host_net="net:[1]",
+                               selected_mnt=process["mount_ns"],selected_net=process["network_ns"]),
                runtime={str(exe):role._file_sha(str(exe)),str(module):role._file_sha(str(module))},
                unit_sha256="a"*64,owner_pin_sha256=j.digest(jnl.pin),
                state_pin_sha256=j.digest(jnl.state_custody.pin),signer_pin_sha256=j.digest(sig.pin),
