@@ -8,7 +8,7 @@ import resource
 import sys
 import time
 
-ROOT=Path("/opt/zog/archive-recovery-manager-fixture")
+ROOT=Path("/var/lib/zog-archive-recovery-manager-runtime")
 STATE=Path("/var/lib/zog-archive-recovery-manager-fixture")
 APPROVAL=Path("/etc/zog/archive-recovery-manager-fixture")
 UNIT="/etc/systemd/system/zog-archive-ack-recovery.service"

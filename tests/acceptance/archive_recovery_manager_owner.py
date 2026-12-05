@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-ROOT=Path("/opt/zog/archive-recovery-manager-fixture")
+ROOT=Path("/var/lib/zog-archive-recovery-manager-runtime")
 STATE=Path("/var/lib/zog-archive-recovery-manager-fixture")
 APPROVAL=Path("/etc/zog/archive-recovery-manager-fixture")
 UNIT=Path("/etc/systemd/system/zog-archive-ack-recovery.service")
@@ -63,7 +63,7 @@ def invocation(s):
             try:proc=s.proc_identity(pid)
             except (OSError,s.Hold):pass
             else:
-                if proc["invocation_id"]==values["InvocationID"]:return proc,values
+                if proc["invocation_id"]==values["InvocationID"] and proc["executable"]==str(Path("/usr/bin/python3").resolve()):return proc,values
         time.sleep(.05)
     raise AssertionError("manager did not launch selected process")
 
@@ -136,6 +136,8 @@ def main():
             shutil.copyfile(source,ROOT/name)
         runtime={str(p):sha(p) for p in ROOT.rglob("*") if p.is_file()}
         run("mount","-o","remount,ro,nosuid,nodev",str(ROOT))
+        for p in (ROOT,*ROOT.parents):
+            st=p.stat();print("runtime ancestor",p,st.st_uid,st.st_gid,oct(st.st_mode),flush=True)
         s.verify_runtime(runtime,[str(ROOT)]);s.verify_companions(runtime)
         marker=STATE/"synthetic-marker"
         write(marker,b"not a credential")
