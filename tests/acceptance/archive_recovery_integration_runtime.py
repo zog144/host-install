@@ -31,7 +31,10 @@ def _sha(path):
 
 
 def _skip(name):
-    return name in _SKIP_FILES or name.endswith((".pyc", ".pyo", ".pth"))
+    # Installed Python config directories can contain linker inputs. Relocatable
+    # objects and static archives are not runtime mappings or ldd inputs; retain
+    # every executable/shared library and keep the loaded-map inventory check.
+    return name in _SKIP_FILES or name.endswith((".pyc", ".pyo", ".pth", ".o", ".a"))
 
 
 def _copy_file(source, target):
@@ -195,7 +198,7 @@ def stage_runtime(runtime_root, source_roots, *, dependency_root, extra_files):
             path.chmod(0o755)
             continue
         _need(stat.S_ISREG(details.st_mode) and details.st_nlink == 1 and not _skip(path.name),
-              "nonregular or startup-hook runtime member: " + str(path))
+              "nonregular or excluded runtime member: " + str(path))
         runtime[str(path)] = _sha(path)
     _need(1 < len(runtime) <= 8192, "runtime inventory exceeds selected supervisor bound")
     return dict(runtime=runtime,
