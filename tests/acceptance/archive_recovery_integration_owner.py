@@ -12,6 +12,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ STATE = Path("/var/lib/zog-archive-recovery-integration-state")
 APPROVAL = Path("/etc/zog/archive-recovery")
 UNIT = Path("/etc/systemd/system/zog-archive-ack-recovery.service")
 SERVICE = UNIT.name
+APP_SERVICE = "zog-archive-recovery-integration-app.service"
 DENIAL_UNITS = [Path("/etc/systemd/system/zog-archive-fixture-unrelated-" + name + ".service")
                 for name in ("root", "app")]
 
@@ -73,9 +75,9 @@ def write_once(path, raw, mode=0o600):
         os.close(parent)
 
 
-def manager(*keys):
+def manager(*keys, service=SERVICE):
     value = output("/usr/bin/systemctl", "--no-pager", "--all", "show",
-                   "--property=" + ",".join(keys), SERVICE)
+                   "--property=" + ",".join(keys), service)
     result = {}
     for line in value.splitlines():
         key, separator, body = line.partition("=")
@@ -187,6 +189,32 @@ def clear_selection():
         (APPROVAL / name).unlink(missing_ok=True)
 
 
+def reset_failed_if_needed():
+    """An inactive unit may already have been garbage-collected by PID1."""
+    state = manager("LoadState", "ActiveState", "MainPID")
+    need(state["MainPID"] == "0" and state["ActiveState"] in ("inactive", "failed"),
+         "cannot reset a running recovery unit")
+    need(state["LoadState"] in ("loaded", "not-found"), "recovery unit load state differs")
+    if state["ActiveState"] == "failed":
+        need(state["LoadState"] == "loaded", "failed recovery unit is not loaded")
+        run("systemctl", "reset-failed", SERVICE)
+        after = manager("LoadState", "ActiveState", "MainPID")
+        need(after["MainPID"] == "0" and after["ActiveState"] == "inactive"
+             and after["LoadState"] in ("loaded", "not-found"),
+             "recovery unit did not leave its failed state")
+
+
+def stop_if_running(service):
+    state = manager("LoadState", "ActiveState", "MainPID", service=service)
+    if state["MainPID"] == "0" and state["ActiveState"] in ("inactive", "failed"):
+        return
+    need(state["LoadState"] == "loaded", "running fixture unit is not loaded")
+    run("systemctl", "stop", service)
+    after = manager("LoadState", "ActiveState", "MainPID", service=service)
+    need(after["MainPID"] == "0" and after["ActiveState"] in ("inactive", "failed"),
+         "fixture unit still running during cleanup")
+
+
 def quote(part):
     need(not any(character in part for character in "\n\r\0"), "invalid service argument")
     return '"' + part.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -246,6 +274,7 @@ def refuse_key_access(staged, recovery_pid):
                  "unrelated fixture role did not prove key refusal: " + log)
         need((key.stat().st_ino, sha(key)) == key_before and not (STATE / "foreign-write").exists(),
              "unrelated fixture role altered protected state")
+        print("ZOG_ARCHIVE_UNRELATED_KEY_ROLES_REFUSED root,nobody", flush=True)
     finally:
         for unit in created:
             subprocess.run(["systemctl", "stop", unit.name], check=False)
@@ -414,11 +443,11 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         need(observation_path.read_bytes() == observation_before and owner_path.read_bytes() == owner_before
              and app_snapshot(delivery) == app_before, "wrong-backing refusal changed original state")
         clear_selection()
-        run("systemctl", "reset-failed", SERVICE)
+        reset_failed_if_needed()
         print("ZOG_ARCHIVE_WRONG_BACKING_HOLD zero observations, original state retained", flush=True)
     for expected in ([0] if missing_receipt else [1, 2]):
         clear_selection()
-        run("systemctl", "reset-failed", SERVICE)
+        reset_failed_if_needed()
         process, namespaces, values = start_waiting(supervisor, argv)
         selected, digest = selection(supervisor, staged, argv, delivery, prepared,
                                      process, namespaces, values)
@@ -453,7 +482,11 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         need(app_snapshot(delivery) == app_before, "original application publication changed")
         accepted.append(dict(pid=process["pid"], starttime=process["starttime"],
                              invocation_id=process["invocation_id"], selection_sha256=digest,
-                             sequence=expected, nonce=nonces[-1]))
+                             sequence=expected, nonce=nonces[-1], boot_id=process["boot_id"],
+                             executable_sha256=process["executable_sha256"],
+                             cmdline_sha256=process["cmdline_sha256"], cgroup=process["cgroup"],
+                             namespaces=namespaces, capabilities=process["capabilities"],
+                             manager=selected["manager"], state_backing=selected["backing"]))
         if expected == 1:
             installed = owner_path.read_bytes()
             # Leave the exact first grant in place: another actual service
@@ -471,7 +504,7 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         else:
             need(owner_path.read_bytes() == installed, "retry rewrote installed owner ledger")
     clear_selection()
-    run("systemctl", "reset-failed", SERVICE)
+    reset_failed_if_needed()
     if accepted:
         need(len(accepted) == 2 and accepted[0]["pid"] != accepted[1]["pid"]
              and accepted[0]["invocation_id"] != accepted[1]["invocation_id"]
@@ -480,8 +513,63 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
              "recoveries did not use distinct selected processes and challenges")
         print("ZOG_ARCHIVE_TWO_PROCESS_PASS " + json.dumps(dict(
             observations=accepted, signer_high_water=[0, 1, 2], owner_accepted=[0, 1, 2],
-            original_delivery_count=1, receipt_sha256=delivery["receipt_sha256"],
+            runtime_inventory_sha256=supervisor.digest(staged["runtime"]),
+            runtime_file_count=len(staged["runtime"]), unit_sha256=selected["grant"]["unit_sha256"],
+            systemctl_sha256=selected["systemctl_sha256"],
+            original_pin_sha256={name: supervisor.digest(prepared[name])
+                                 for name in ("owner_pin", "state_pin", "signer_pin")},
+            original_identities=dict(
+                state=prepared["state_pin"]["identities"][str(STATE)],
+                state_backend=prepared["state_pin"]["backend"],
+                owner_directory=prepared["owner_pin"]["root"],
+                owner_lock=prepared["owner_pin"]["lock"], owner_marker=prepared["owner_pin"]["marker"],
+                application_lock=prepared["state_pin"]["identities"][str(delivery["app_lock"])],
+                signer_directory=prepared["signer_pin"]["root"],
+                signer_lock=prepared["signer_pin"]["lock"]),
+            original_request_id=delivery["request"]["request_id"],
+            original_delivery_id=delivery["signed_delivery"]["delivery"]["delivery_id"],
+            original_delivery_count=delivery["delivery_count"], transport_counts=delivery["transport_counts"],
+            receipt_id=delivery["receipt_pin"]["receipt_id"], receipt_sha256=delivery["receipt_sha256"],
             stale_grant_refused=True, native_accepted=False), sort_keys=True), flush=True)
+
+
+def run_owner_worker(supervisor, staged, argv, *, missing_receipt):
+    """Reap the only owner process that imports the mounted native runtime.
+
+    The outer fixture process retains mount/unit cleanup. Both positive
+    recovery invocations stay inside this one trusted owner worker and share
+    their original files. The production restricted roles do not fork.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            sys.path[:0] = staged["runtime_roots"]
+            delivery_module = load_module("fixture_original_delivery",
+                                          ROOT / "archive_recovery_integration_delivery.py")
+            one_case(supervisor, staged, argv, delivery_module, missing_receipt=missing_receipt)
+            code = 0
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        # Do not unwind the inherited outer cleanup while native libraries
+        # remain mapped here. Exit unmaps them before the outer wait returns.
+        os._exit(code)
+    try:
+        _, status = os.waitpid(pid, 0)
+    except BaseException:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        raise
+    return os.waitstatus_to_exitcode(status)
 
 
 def main():
@@ -494,6 +582,8 @@ def main():
     need(not any(path.exists() or path.is_symlink() for path in (ROOT, STATE, APPROVAL, UNIT, *DENIAL_UNITS)),
          "fixture would replace existing resources")
     need(manager("LoadState")["LoadState"] == "not-found", "fixed service already exists")
+    need(manager("LoadState", service=APP_SERVICE)["LoadState"] == "not-found",
+         "fixture app service already exists")
     created, mounted = [], []
     unit_created = False
     try:
@@ -515,10 +605,8 @@ def main():
         supervisor.verify_runtime(staged["runtime"], staged["runtime_roots"])
         supervisor.verify_companions(staged["runtime"])
         refuse_altered_role(supervisor, staged)
-        # The parent owns fixture setup; selected child imports remain entirely
-        # behind production supervisor admission. Dependencies have matching OS ABI.
-        sys.path[:0] = staged["runtime_roots"]
-        delivery_module = load_module("fixture_original_delivery", ROOT / "archive_recovery_integration_delivery.py")
+        # Keep staged site imports out of this outer process. It must be able
+        # to unmount the runtime after each runtime-using owner worker exits.
         argv = staged["launch_prefix"] + [str(ROOT / "bootstrap.py")]
         service = (HERE / "archive_recovery_integration.service").read_text().replace(
             "@EXEC_START@", " ".join(quote(part) for part in argv))
@@ -532,14 +620,22 @@ def main():
             # original inode; no journal is reset or repinned between them.
             run("mount", "-t", "tmpfs", "-o", "mode=0711,nosuid,nodev", "tmpfs", str(STATE))
             mounted.append(STATE)
-            one_case(supervisor, staged, argv, delivery_module, missing_receipt=missing)
+            worker_status = run_owner_worker(supervisor, staged, argv, missing_receipt=missing)
+            stop_if_running(SERVICE)
+            stop_if_running(APP_SERVICE)
+            need(worker_status == 0, "trusted fixture owner worker failed")
             run("umount", str(STATE))
             mounted.remove(STATE)
     finally:
         if unit_created:
-            subprocess.run(["systemctl", "stop", SERVICE], check=False)
+            stop_if_running(SERVICE)
+            stop_if_running(APP_SERVICE)
+            for unit in DENIAL_UNITS:
+                if unit.exists():
+                    stop_if_running(unit.name)
+                    unit.unlink()
             UNIT.unlink(missing_ok=True)
-            subprocess.run(["systemctl", "daemon-reload"], check=False)
+            run("systemctl", "daemon-reload")
         for path in reversed(mounted):
             run("umount", str(path))
         for path in reversed(created):
