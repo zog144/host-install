@@ -93,14 +93,16 @@ PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 RestrictNamespaces=yes
-InaccessiblePaths={STATE} /proc /run
+InaccessiblePaths={STATE}
+TemporaryFileSystem=/proc:ro /run:ro
 StandardOutput=journal
 StandardError=journal
 """)
         path.chmod(0o644)
     run("systemctl","daemon-reload")
     for path in ROLES:
-        run("systemctl","start",path.name)
+        result=subprocess.run(["systemctl","start",path.name],check=False)
+        assert result.returncode==0,out("journalctl","-u",path.name,"--no-pager","-o","cat")
         assert "ZOG_ARCHIVE_UNRELATED_ROLE_DENIED" in out("journalctl","-u",path.name,"--no-pager","-o","cat")
         assert not (STATE/"foreign-write").exists()
 
