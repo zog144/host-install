@@ -1,0 +1,68 @@
+name: Retained issuer runtime delivery
+on:
+  push:
+    branches: [regular/issuer-retained-runtime-delivery-20261202]
+  pull_request:
+    paths:
+      - tools/package_retained_issuer_runtime.py
+      - .github/workflows/retained-issuer-runtime-delivery.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  al2023:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-install
+          ref: 9b9d67298b0c06a29d27b5b7410383e846fdd496
+          path: companions/host-install
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-discover
+          ref: 438bb74c7ea883bcdbd7dfae60891a5964dbc420
+          path: companions/host-discover
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-identify
+          ref: 3fd8bd0bf6ae53a2b9f9214b2eac7f2eb2a492f9
+          path: companions/host-identify
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/box-control
+          ref: 8249715708c6ef8a1fd30a3fb529b4034ffffe25
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/image-build
+          ref: 5ec60e967b4d3005a0db13666ea5e3dbd2d4255f
+          path: companions/image-build
+          persist-credentials: false
+      - name: Build and audit exact offline wheelhouse and installed launchers in disposable AL2023
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work amazonlinux:2023 bash -euc '
+            dnf -y install python3.12 python3.12-pip git
+            for name in host-install host-discover host-identify box-control image-build; do
+              git config --global --add safe.directory "/work/companions/$name"
+            done
+            /usr/bin/python3.12 -m pip install "setuptools==82.0.1" wheel
+            /usr/bin/python3.12 -B tools/package_retained_issuer_runtime.py build /work/issuer-runtime-out --companions /work/companions
+            /var/lib/zog-retained-issuer-disposable-runtime/bin/host-install-nonresident-retained --help
+            cp tools/package_retained_issuer_runtime.py /work/issuer-runtime-out/verify-bundle.py
+            sha256sum /work/issuer-runtime-out/manifest.json /work/issuer-runtime-out/verify-bundle.py
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-issuer-runtime-offline-wheelhouse
+          path: issuer-runtime-out
+          if-no-files-found: error
+          retention-days: 30
