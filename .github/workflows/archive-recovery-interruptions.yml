@@ -1,0 +1,55 @@
+name: Archive recovery interrupted fresh invocations
+on:
+  pull_request:
+    paths:
+      - tests/acceptance/archive_recovery_interruption*
+      - .github/workflows/archive-recovery-interruptions.yml
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [challenge_saved, sequence_reserved, signature_published, owner_accepted, before_terminal_rename, after_terminal_rename]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: b98435117e583440fc7a675d168ce1c71c3f5f69
+          path: supervisor-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/archive-mirror
+          ref: cec6d6de76f9f3256941db373cfe63e8daea4704
+          path: archive-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-identify
+          ref: 59dbc181f54c6ac29ee5eb1f83b6f322fb73c037
+          path: identity-source
+          persist-credentials: false
+      - name: Install existing dependencies for the selected OS interpreter
+        run: |
+          /usr/bin/python3 -m pip install --target "$RUNNER_TEMP/archive-recovery-deps" \
+            requests 'http-message-signatures==2.0.1' 'typing_extensions>=4.12' \
+            'Django>=5.2,<5.3' 'PyJWT>=2.10,<3' 'cryptography>=44,<49'
+      - name: Interrupt selected publication and restart with fresh grant
+        run: |
+          test "$(git -C supervisor-source rev-parse HEAD)" = b98435117e583440fc7a675d168ce1c71c3f5f69
+          test "$(git -C archive-source rev-parse HEAD)" = cec6d6de76f9f3256941db373cfe63e8daea4704
+          test "$(git -C identity-source rev-parse HEAD)" = 59dbc181f54c6ac29ee5eb1f83b6f322fb73c037
+          systemctl --version
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" ZOG_ARCHIVE_INTERRUPT_CASE="${{ matrix.case }}" \
+            /usr/bin/python3 -I -B tests/acceptance/archive_recovery_integration_owner.py \
+            supervisor-source archive-source identity-source "$RUNNER_TEMP/archive-recovery-deps"
+      - name: Sanitized fixture journal
+        if: failure()
+        run: sudo journalctl -u zog-archive-ack-recovery.service -u zog-archive-recovery-integration-app.service -u zog-archive-fixture-unrelated-root.service -u zog-archive-fixture-unrelated-app.service --no-pager -o cat

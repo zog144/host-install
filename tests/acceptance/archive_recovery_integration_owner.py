@@ -186,7 +186,7 @@ def invocation_log(invocation_id):
 
 
 def clear_selection():
-    for name in ("selection.sha256", "selection.json"):
+    for name in ("selection.sha256", "selection.json", "fixture-interruption.json"):
         (APPROVAL / name).unlink(missing_ok=True)
 
 
@@ -358,7 +358,7 @@ def prepare_journals(supervisor, delivery):
 
 
 def selection(supervisor, staged, argv, delivery, prepared, process, namespaces, values,
-              *, wrong_backing=False, mutate=None):
+              *, wrong_backing=False, mutate=None, interruption=None):
     from zog.host_install import archive_ack_recovery_role as role
     role_grant = dict(schema=role.SCHEMA, entrypoint=role.ENTRYPOINT, process=process,
                       namespaces=namespaces, runtime=staged["runtime"], unit_sha256=sha(UNIT),
@@ -399,6 +399,10 @@ def selection(supervisor, staged, argv, delivery, prepared, process, namespaces,
         selected = mutate(selected)
     write_once(APPROVAL / "selection.json", supervisor.canonical(selected))
     digest = supervisor.digest(selected)
+    if interruption is not None:
+        write_once(APPROVAL / "fixture-interruption.json", supervisor.canonical(dict(
+            schema="zog-archive-fixture-interruption-v1", case=interruption,
+            pid=process["pid"], invocation_id=process["invocation_id"], selection_sha256=digest)))
     write_once(APPROVAL / "selection.sha256", digest.encode("ascii"))
     return selected, digest
 
@@ -675,7 +679,7 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         final_key_rejection(supervisor, staged, argv, delivery, prepared, checks, faults)
 
 
-def run_owner_worker(supervisor, staged, argv, *, missing_receipt):
+def run_owner_worker(supervisor, staged, argv, *, missing_receipt, interruption=None):
     """Reap the only owner process that imports the mounted native runtime.
 
     The outer fixture process retains mount/unit cleanup. Both positive
@@ -691,7 +695,12 @@ def run_owner_worker(supervisor, staged, argv, *, missing_receipt):
             sys.path[:0] = staged["runtime_roots"]
             delivery_module = load_module("fixture_original_delivery",
                                           ROOT / "archive_recovery_integration_delivery.py")
-            one_case(supervisor, staged, argv, delivery_module, missing_receipt=missing_receipt)
+            if interruption is None:
+                one_case(supervisor, staged, argv, delivery_module, missing_receipt=missing_receipt)
+            else:
+                fixture = load_module("fixture_interrupted_owner", HERE / "archive_recovery_interruption_owner.py")
+                fixture.one_interruption(sys.modules[__name__] if __name__ != "__main__" else sys.modules["__main__"],
+                    supervisor, staged, argv, delivery_module, interruption)
             code = 0
         except BaseException:
             import traceback
@@ -721,6 +730,10 @@ def main():
          os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "hosted disposable CI only")
     need(len(sys.argv) == 5, "expected root-control, archive-mirror, host-identify and dependency directories")
     root_control, archive, identify, dependency = [Path(path).resolve() for path in sys.argv[1:]]
+    interruption = os.environ.get("ZOG_ARCHIVE_INTERRUPT_CASE")
+    if interruption is not None:
+        cases = load_module("fixture_interruption_cases", HERE / "archive_recovery_interruption_probe.py")
+        need(interruption in cases.CASES, "unknown selected fixture interruption")
     need(not any(path.exists() or path.is_symlink() for path in (ROOT, FAULT_ROOT, STATE, APPROVAL, UNIT, *DENIAL_UNITS)),
          "fixture would replace existing resources")
     need(manager("LoadState")["LoadState"] == "not-found", "fixed service already exists")
@@ -741,6 +754,7 @@ def main():
              "archive-mirror": archive, "host-identify": identify}, dependency_root=dependency,
             extra_files={"bootstrap.py": HERE / "archive_recovery_integration_bootstrap.py",
                          "integration_settings.py": HERE / "archive_recovery_integration_settings.py",
+                         "interruption_probe.py": HERE / "archive_recovery_interruption_probe.py",
                          "key_probe.py": HERE / "archive_recovery_integration_key_probe.py",
                          "archive_recovery_integration_delivery.py": HERE / "archive_recovery_integration_delivery.py"})
         run("mount", "-t", "tmpfs", "-o", "mode=0700,nosuid,nodev", "tmpfs", str(FAULT_ROOT))
@@ -763,13 +777,13 @@ def main():
         unit_created = True
         run("systemd-analyze", "verify", str(UNIT))
         run("systemctl", "daemon-reload")
-        for missing in (False, True):
+        for missing in ((False, True) if interruption is None else (False,)):
             # Each case has a fresh synthetic binding on its own original
             # mounted fixture STATE. The two positive recoveries share every
             # original inode; no journal is reset or repinned between them.
             run("mount", "-t", "tmpfs", "-o", "mode=0711,nosuid,nodev", "tmpfs", str(STATE))
             mounted.append(STATE)
-            worker_status = run_owner_worker(supervisor, staged, argv, missing_receipt=missing)
+            worker_status = run_owner_worker(supervisor, staged, argv, missing_receipt=missing, interruption=interruption)
             stop_if_running(SERVICE)
             stop_if_running(APP_SERVICE)
             need(worker_status == 0, "trusted fixture owner worker failed")

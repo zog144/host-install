@@ -59,6 +59,13 @@ def main():
                         "independent invocation selection not published")
         time.sleep(.025)
     selected, digest = supervisor.load_selection()
+    # This helper is a selected, inventoried CI fixture only. No production
+    # service or supervisor entrypoint uses this optional instrumentation.
+    probe_spec = importlib.util.spec_from_file_location(
+        "fixture_interruption_probe", ROOT / "interruption_probe.py")
+    probe = importlib.util.module_from_spec(probe_spec)
+    probe_spec.loader.exec_module(probe)
+    probe.install(supervisor, ROOT, selected, digest)
     result = supervisor.recover_selected(selected, digest)
     # The returned terminal report contains IDs/digests/status only.
     report = dict(schema="zog-archive-two-process-result-v1", pid=os.getpid(),
