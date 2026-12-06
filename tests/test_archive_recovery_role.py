@@ -40,6 +40,7 @@ def observed_role(monkeypatch):
     monkeypatch.setattr(role,"resource",SimpleNamespace(
         RLIMIT_CORE=0,getrlimit=lambda _: (0,0)))
     monkeypatch.setattr(role,"_file_sha",lambda _: "a"*64)
+    monkeypatch.setattr(role,"_verify_runtime_files",lambda _: None)
     real_read_text=Path.read_text
 
     def read_text(path, *args, **kwargs):
