@@ -6,6 +6,7 @@ owner/signer context, NOT caller arguments or plugins. No CLI/RPC. This
 source gate is not a native sandbox or a replacement for supervisor policy.
 """
 import hashlib
+import errno
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,115 @@ def _file_sha(path):
         journal.need(witness(before)==witness(after)==witness(named),"selected runtime changed")
         return result
     finally:os.close(fd)
+
+
+def _verify_runtime_files(runtime):
+    """Hash every selected byte, sharing only this sweep's directory handles.
+
+    Sorted paths keep siblings together. Each held ancestor is checked on
+    entry and again against its name before leaving its subtree. Nothing is
+    cached across guards; files are opened, hashed and compared on every call.
+    The bounded descriptor chain is an optimization, not an admission rule:
+    deep trees or descriptor pressure use the original per-file traversal.
+    """
+    paths=[]
+    for path,expected in runtime.items():
+        p=Path(path)
+        journal.need(p.is_absolute() and str(p)==path and ".." not in p.parts,
+                     "noncanonical selected runtime path")
+        journal.sha(expected)
+        paths.append((p.parts,path,expected))
+
+    def original():
+        for _,path,expected in paths:
+            journal.need(_file_sha(path)==expected,"selected recovery runtime differs")
+
+    if any(len(parts)>32 for parts,_,_ in paths):
+        original()
+        return
+
+    def protected_directory(info):
+        journal.need(stat.S_ISDIR(info.st_mode) and info.st_uid==0
+                     and not info.st_mode&0o022,"unprotected selected runtime ancestry")
+
+    def directory_identity(info):
+        # Directory timestamps/size/link count may change due to unrelated
+        # activity above the runtime; they are not selected custody facts.
+        return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid)
+
+    def file_identity(info):
+        return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,
+                info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+    directories=[]
+
+    def close_directory():
+        name,fd,before=directories.pop()
+        try:
+            named=os.stat(name,dir_fd=directories[-1][1] if directories else None,
+                          follow_symlinks=False)
+            after=os.fstat(fd)
+            protected_directory(after)
+            protected_directory(named)
+            journal.need(directory_identity(before)==directory_identity(after)
+                         ==directory_identity(named),"selected runtime ancestry changed")
+        finally:
+            os.close(fd)
+
+    def open_directory(name):
+        fd=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,
+                   dir_fd=directories[-1][1] if directories else None)
+        try:
+            info=os.fstat(fd)
+            protected_directory(info)
+            directories.append((name,fd,info))
+        except BaseException:
+            os.close(fd)
+            raise
+
+    pressured=False
+    try:
+        open_directory("/")
+        buffer=bytearray(256*1024)
+        view=memoryview(buffer)
+        for parts,_,expected in sorted(paths):
+            parents=parts[:-1]
+            common=0
+            while (common<min(len(parents),len(directories))
+                   and parents[common]==directories[common][0]):
+                common+=1
+            while len(directories)>common:
+                close_directory()
+            for name in parents[common:]:
+                open_directory(name)
+            parent=directories[-1][1] if directories else None
+            fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,
+                       dir_fd=parent)
+            try:
+                before=os.fstat(fd)
+                journal.need(stat.S_ISREG(before.st_mode) and before.st_uid==0
+                             and not before.st_mode&0o022,"unprotected selected runtime file")
+                hashed=hashlib.sha256()
+                while count:=os.readv(fd,(buffer,)):
+                    hashed.update(view[:count])
+                after=os.fstat(fd)
+                named=os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)
+                journal.need(file_identity(before)==file_identity(after)==file_identity(named),
+                             "selected runtime changed")
+                journal.need(hashed.hexdigest()==expected,"selected recovery runtime differs")
+            finally:
+                os.close(fd)
+        while directories:
+            close_directory()
+    except OSError as error:
+        if error.errno not in (errno.EMFILE,errno.ENFILE):
+            raise
+        pressured=True
+    finally:
+        while directories:
+            os.close(directories.pop()[1])
+    if pressured:
+        original()
 
 
 def _process():
@@ -105,9 +215,7 @@ def verify_role(grant,approved_sha256,*,initial=False):
     journal.need(type(runtime) is dict and runtime.get(actual["executable"])==actual["executable_sha256"]
                  and str(Path(__file__).resolve()) in runtime and 1<len(runtime)<=8192,
                  "incomplete selected runtime inventory")
-    for path,expected in runtime.items():
-        journal.sha(expected)
-        journal.need(_file_sha(path)==expected,"selected recovery runtime differs")
+    _verify_runtime_files(runtime)
     if initial:
         # The trusted supervisor passes no unrelated inherited descriptors.
         # /proc enumeration itself may briefly expose its now-closed fd.

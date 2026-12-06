@@ -204,6 +204,9 @@ without the original receipt/pin remain HOLD.
 
 ## Restricted archive ACK recovery role (2026-12-03, source candidate)
 
+The current [runtime verification traversal](archive-recovery-runtime-verification.md)
+shares directory handles within each scan while retaining every complete byte hash.
+
 Root-control PR31 custody decision 7389505527 selects a short-lived,
 owner-approved root-control-managed process. The internal fixed entrypoint
 `zog.host_install.archive_ack_recovery_role.run_selected` takes only the
