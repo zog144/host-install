@@ -16,7 +16,8 @@ inventoried by SHA-256 before the service starts.
 `tests/acceptance/archive_recovery_integration_owner.py` is the trusted test
 owner. It refuses to operate unless it is root on a GitHub hosted runner with
 systemd as PID 1 and its fixed fixture paths and recovery unit are absent.
-It creates a readonly runtime tmpfs and a fresh synthetic STATE tmpfs, using
+It creates a readonly runtime tmpfs, a separate readonly runtime-fault tmpfs,
+and a fresh synthetic STATE tmpfs, using
 the existing `nobody` account for the application. No account is created.
 The STATE backend is selected as `partition` from its initial creation; an
 existing root-directory binding is never repinned or reinterpreted.
@@ -75,6 +76,65 @@ and signer-key access attempts by unrelated root and application service roles.
 These checks use the existing restricted service profiles and real supervisor
 predicates. Their results are reported separately from the two successful
 observations.
+
+## Identity, runtime and original-inode refusals
+
+The trusted owner runs eleven additional early rejection cases against the
+same original delivery before the successful pair. Each uses a fresh actual
+service invocation and the real supervisor. The seven selection cases first
+validate the actual process and manager observations, then change exactly one
+field in a deep copy and approve the complete negative selection:
+
+- PID, process start ticks, cgroup or InvocationID: `wrong selected process`.
+- Selected manager unit identity: `effective manager selection differs`.
+- Selected mount or network namespace replaced by the owner's independently
+  observed host namespace: `recovery namespaces differ or are not private`.
+
+Namespace cases leave the actual process namespace fields intact, so they
+reach the v2 namespace predicate. These are deliberately incorrect protected
+fixture approvals, not evidence that an untrusted caller can issue an approval.
+
+Three runtime cases copy the selected interpreter, `_ctypes` extension and
+`libseccomp.so.2` into the separate fault tmpfs, append an inert ELF trailer,
+and remount that backing readonly. With the recovery service stopped, the
+owner binds one changed file over its selected runtime pathname. The approved
+inventory and all original bytes remain unchanged. The selected loader is
+never substituted. The child must report `runtime bytes differ` before the
+later inventory walk or key use; an unrelated startup or nested-mount error
+does not pass this case. Ordinary unmount restores the original file, which
+is rechecked before another invocation. Development source is unaffected.
+
+The eleventh early case retains the original application-lock inode in a
+root-only holding directory on the same STATE mount, replaces the pathname
+with a distinct empty inode of the same owner/mode, and requires the specific
+original-custody identity refusal. The original inode is restored after the
+child exits. The underlying original lock is never edited or repinned.
+
+Every early case requires exactly one expected HOLD, exit status 1 and no
+recovery success report. After restoration, complete STATE path/type/inode,
+owner/mode/link/size and file-content snapshots must be unchanged; the signer
+high-water and owner accepted count stay zero, with no pending or retired
+challenge or terminal intent. Snapshot file digests remain private comparison
+data and are never printed. Timestamps are excluded because reads and the
+deliberate inode-retention renames can change them.
+
+After the two successful recoveries, one final case substitutes a distinct
+signer-key inode containing the same fresh synthetic key bytes, retaining the
+original inode in the protected holding directory. This isolates inode custody
+from key-content checks. No key bytes or key-content hashes are reported. The
+actual signer must HOLD before reservation or signature: signer high-water and
+accepted count remain two. The owner has already durably begun a fresh third
+challenge at this point, so the test requires that pending challenge with
+minimum sequence three, unchanged prior accepted events, and unchanged original
+application/owner/signer records. It does not clear, retire or repair the pending
+challenge. The original key inode is restored for inspection after child exit;
+this binding performs no further recovery before ordinary whole-case cleanup.
+
+The fixture bounds early selection/runtime refusals to 45 seconds, the app-lock
+case to 120 seconds and the later signer-key case to 240 seconds. These fixture
+waits do not alter the production grant or service limits. Complete acceptance
+requires the admission-matrix marker, both positive recoveries, the final key
+HOLD, the separate missing-receipt HOLD below, and successful cleanup/job exit.
 
 ## Interrupted publication
 

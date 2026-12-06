@@ -19,6 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path("/var/lib/zog-archive-recovery-integration-runtime")
+FAULT_ROOT = Path("/var/lib/zog-archive-recovery-integration-faults")
 STATE = Path("/var/lib/zog-archive-recovery-integration-state")
 APPROVAL = Path("/etc/zog/archive-recovery")
 UNIT = Path("/etc/systemd/system/zog-archive-ack-recovery.service")
@@ -169,8 +170,8 @@ def start_waiting(supervisor, argv):
     raise FixtureFailure("selected bootstrap did not reach its bounded rendezvous")
 
 
-def finished():
-    deadline = time.monotonic() + 940
+def finished(*, timeout=940):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         values = manager("ActiveState", "Result", "ExecMainStatus")
         if values["ActiveState"] in ("inactive", "failed"):
@@ -213,6 +214,12 @@ def stop_if_running(service):
     after = manager("LoadState", "ActiveState", "MainPID", service=service)
     need(after["MainPID"] == "0" and after["ActiveState"] in ("inactive", "failed"),
          "fixture unit still running during cleanup")
+
+
+def assert_recovery_stopped():
+    state = manager("MainPID", "ActiveState")
+    need(state["MainPID"] == "0" and state["ActiveState"] in ("inactive", "failed"),
+         "recovery process still running during fault setup or restoration")
 
 
 def quote(part):
@@ -351,7 +358,7 @@ def prepare_journals(supervisor, delivery):
 
 
 def selection(supervisor, staged, argv, delivery, prepared, process, namespaces, values,
-              *, wrong_backing=False):
+              *, wrong_backing=False, mutate=None):
     from zog.host_install import archive_ack_recovery_role as role
     role_grant = dict(schema=role.SCHEMA, entrypoint=role.ENTRYPOINT, process=process,
                       namespaces=namespaces, runtime=staged["runtime"], unit_sha256=sha(UNIT),
@@ -385,6 +392,11 @@ def selection(supervisor, staged, argv, delivery, prepared, process, namespaces,
     supervisor.verify_manager(str(UNIT), process, values, selected["systemctl_sha256"], str(STATE))
     need(observe_process(supervisor, process["pid"], argv) == (process, namespaces),
          "selected process changed before grant publication")
+    if mutate is not None:
+        # This is trusted fixture fault injection after normal independent
+        # observation. Production dispatch still verifies the complete newly
+        # approved record against the actual process and manager.
+        selected = mutate(selected)
     write_once(APPROVAL / "selection.json", supervisor.canonical(selected))
     digest = supervisor.digest(selected)
     write_once(APPROVAL / "selection.sha256", digest.encode("ascii"))
@@ -415,7 +427,128 @@ def app_snapshot(delivery):
             for path in sorted(delivery["app_lock"].parent.iterdir()) if path.is_file()}
 
 
+def negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
+                        case, reason, error_type, *, mutate=None, timeout=45):
+    clear_selection()
+    reset_failed_if_needed()
+    started = time.monotonic()
+    try:
+        process, namespaces, values = start_waiting(supervisor, argv)
+        _, approved = selection(supervisor, staged, argv, delivery, prepared,
+                                process, namespaces, values, mutate=mutate)
+        result = finished(timeout=timeout)
+        log = invocation_log(process["invocation_id"])
+        checks.assert_refusal(log, result, reason, error_type)
+    finally:
+        # Fault contexts may restore a pathname/mount only after the selected
+        # child has terminated, including fixture assertion/timeout failures.
+        stop_if_running(SERVICE)
+    row = dict(case=case, pid=process["pid"], starttime=process["starttime"],
+               invocation_id=process["invocation_id"], selection_sha256=approved,
+               elapsed_seconds=round(time.monotonic() - started, 3),
+               exception_type=error_type, refusal=reason,
+               original_delivery_count=delivery["delivery_count"])
+    clear_selection()
+    reset_failed_if_needed()
+    return row, log
+
+
+def early_rejections(supervisor, staged, argv, delivery, prepared, checks, faults):
+    """Use the same untouched original binding for all early refusals."""
+    original = checks.state_snapshot(STATE)
+    rows = []
+
+    def retained(row):
+        counts(prepared, delivery, 0)
+        need(checks.state_snapshot(STATE) == original,
+             "early refusal changed original STATE names, identities or bytes")
+        need(not (delivery["owner_path"] / "archive-terminal-recovery.json").exists(),
+             "early refusal produced terminal intent")
+        row.update(protected_state_unchanged=True, signer_high_water=0, owner_accepted=0)
+        rows.append(row)
+        print("ZOG_ARCHIVE_ADMISSION_REFUSAL " + json.dumps(row, sort_keys=True), flush=True)
+
+    for name, reason, error_type in checks.CASES:
+        row, _ = negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
+            name, reason, error_type,
+            mutate=lambda selected, name=name: checks.mutate_selection(selected, name))
+        retained(row)
+
+    for name, candidate in staged["runtime_faults"].items():
+        with faults.bind_runtime_fault(candidate, assert_stopped=assert_recovery_stopped) as actual:
+            row, _ = negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
+                name, "runtime bytes differ", "Hold")
+        row["runtime_substitution"] = actual
+        retained(row)
+        supervisor.verify_runtime(staged["runtime"], staged["runtime_roots"])
+
+    with faults.substitute_custody_inode("app_lock", delivery["app_lock"],
+            STATE / ".fixture-held-original", assert_stopped=assert_recovery_stopped) as actual:
+        row, _ = negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
+            "original_application_lock_inode", "original custody identity differs: " +
+            str(delivery["app_lock"]), "ReceiverHold", timeout=120)
+    row["custody_substitution"] = actual
+    retained(row)
+    print("ZOG_ARCHIVE_ADMISSION_MATRIX_PASS " + json.dumps(dict(
+        cases=rows, original_delivery_count=delivery["delivery_count"],
+        signer_high_water=0, owner_accepted=0, native_accepted=False), sort_keys=True), flush=True)
+
+
+def final_key_rejection(supervisor, staged, argv, delivery, prepared, checks, faults):
+    """A terminal negative retains its legitimate pending third challenge.
+
+    The existing signer ordering checks the key after the receiving owner has
+    persisted a challenge. Do not retire it or manufacture an unchanged journal.
+    This binding performs no further recovery after this fault.
+    """
+    counts(prepared, delivery, 2)
+    before = checks.state_snapshot(STATE)
+    observation_path = delivery["owner_path"] / "archive-ack-observations.json"
+    previous = json.loads(observation_path.read_bytes())
+    key = STATE / "signer/signer-key.raw"
+    with faults.substitute_custody_inode("signer_key", key, STATE / ".fixture-held-original",
+            assert_stopped=assert_recovery_stopped) as actual:
+        need([actual["original"]["dev"], actual["original"]["ino"]] == prepared["signer_pin"]["key"]
+             and [actual["replacement"]["dev"], actual["replacement"]["ino"]] != prepared["signer_pin"]["key"],
+             "controlled key fault does not differ from original pin")
+        row, log = negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
+            "original_signer_key_inode", "independent archive signer recovery unresolved",
+            "SignerHold", timeout=240)
+        diagnostic = checks.assert_signer_key_location(log, ROOT / "archive_provider_signer_journal.py")
+    signed = prepared["signer"].inspect()
+    observed = prepared["observation"].inspect()
+    current = json.loads(observation_path.read_bytes())
+    need(signed["high_water"] == observed["last_accepted"] == observed["accepted_count"] == 2
+         and [event["sequence"] for event in signed["events"]] == [1, 2]
+         and all(event["signed"] for event in signed["events"])
+         and observed["retired_count"] == 0 and observed["pending_nonce"] is not None,
+         "key refusal did not retain exactly two accepted observations and a pending challenge")
+    need({key: value for key, value in current.items() if key != "events"} ==
+         {key: value for key, value in previous.items() if key != "events"}
+         and current["last_accepted"] == previous["last_accepted"] == 2
+         and current["events"][:-1] == previous["events"]
+         and len(current["events"]) == len(previous["events"]) + 1
+         and current["events"][-1]["status"] == "pending"
+         and current["events"][-1]["challenge"]["minimum_sequence"] == 3
+         and current["events"][-1]["challenge"]["nonce"] == observed["pending_nonce"]
+         and observed["pending_nonce"] not in [e["challenge"]["nonce"] for e in previous["events"]],
+         "key refusal altered old observation evidence or did not retain a fresh third challenge")
+    after = checks.state_snapshot(STATE)
+    journal_name = str(observation_path.relative_to(STATE))
+    need(set(before) == set(after) and all(before[name] == after[name]
+         for name in before if name != journal_name),
+         "key refusal changed original evidence outside its pending observation journal")
+    need(delivery["delivery_count"] == 1, "key refusal redelivered the original credential")
+    row.update(custody_substitution=actual, signer_high_water=2, owner_accepted=2,
+               pending_nonce=observed["pending_nonce"], minimum_sequence=3,
+               original_evidence_unchanged=True, pending_challenge_retained=True)
+    print("ZOG_ARCHIVE_SIGNER_KEY_FAILURE_LOCATIONS " + json.dumps(diagnostic, sort_keys=True), flush=True)
+    print("ZOG_ARCHIVE_SIGNER_KEY_INODE_HOLD " + json.dumps(row, sort_keys=True), flush=True)
+
+
 def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
+    checks = load_module("fixture_rejection_checks", HERE / "archive_recovery_integration_rejections.py")
+    faults = load_module("fixture_fault_targets", HERE / "archive_recovery_integration_faults.py")
     nobody = pwd.getpwnam("nobody")
     need(nobody.pw_uid > 0 and nobody.pw_gid > 0, "existing nonroot fixture account unavailable")
     delivery = delivery_module.deliver(STATE, supervisor, app_uid=nobody.pw_uid,
@@ -423,6 +556,7 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         runtime_roots=staged["runtime_roots"],
         helper_path=ROOT / "archive_recovery_integration_delivery.py", missing_receipt=missing_receipt)
     prepared = prepare_journals(supervisor, delivery)
+    (STATE / ".fixture-held-original").mkdir(mode=0o700)
     counts(prepared, delivery, 0)
     app_before = app_snapshot(delivery)
     observation_path = delivery["owner_path"] / "archive-ack-observations.json"
@@ -430,6 +564,7 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
     observation_before, owner_before = observation_path.read_bytes(), owner_path.read_bytes()
     accepted = []
     if not missing_receipt:
+        original_state = checks.state_snapshot(STATE)
         process, namespaces, _ = start_waiting(supervisor, argv)
         refuse_key_access(staged, process["pid"])
         values = manager(*supervisor.MANAGER_KEYS)
@@ -442,9 +577,12 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
         counts(prepared, delivery, 0)
         need(observation_path.read_bytes() == observation_before and owner_path.read_bytes() == owner_before
              and app_snapshot(delivery) == app_before, "wrong-backing refusal changed original state")
+        need(checks.state_snapshot(STATE) == original_state,
+             "wrong-backing refusal changed protected STATE")
         clear_selection()
         reset_failed_if_needed()
         print("ZOG_ARCHIVE_WRONG_BACKING_HOLD zero observations, original state retained", flush=True)
+        early_rejections(supervisor, staged, argv, delivery, prepared, checks, faults)
     for expected in ([0] if missing_receipt else [1, 2]):
         clear_selection()
         reset_failed_if_needed()
@@ -534,6 +672,7 @@ def one_case(supervisor, staged, argv, delivery_module, *, missing_receipt):
             original_delivery_count=delivery["delivery_count"], transport_counts=delivery["transport_counts"],
             receipt_id=delivery["receipt_pin"]["receipt_id"], receipt_sha256=delivery["receipt_sha256"],
             stale_grant_refused=True, native_accepted=False), sort_keys=True), flush=True)
+        final_key_rejection(supervisor, staged, argv, delivery, prepared, checks, faults)
 
 
 def run_owner_worker(supervisor, staged, argv, *, missing_receipt):
@@ -582,15 +721,16 @@ def main():
          os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "hosted disposable CI only")
     need(len(sys.argv) == 5, "expected root-control, archive-mirror, host-identify and dependency directories")
     root_control, archive, identify, dependency = [Path(path).resolve() for path in sys.argv[1:]]
-    need(not any(path.exists() or path.is_symlink() for path in (ROOT, STATE, APPROVAL, UNIT, *DENIAL_UNITS)),
+    need(not any(path.exists() or path.is_symlink() for path in (ROOT, FAULT_ROOT, STATE, APPROVAL, UNIT, *DENIAL_UNITS)),
          "fixture would replace existing resources")
     need(manager("LoadState")["LoadState"] == "not-found", "fixed service already exists")
     need(manager("LoadState", service=APP_SERVICE)["LoadState"] == "not-found",
          "fixture app service already exists")
     created, mounted = [], []
     unit_created = False
+    runtime_faults = {}
     try:
-        for path, mode in ((ROOT, 0o755), (STATE, 0o711), (APPROVAL, 0o700)):
+        for path, mode in ((ROOT, 0o755), (FAULT_ROOT, 0o700), (STATE, 0o711), (APPROVAL, 0o700)):
             path.mkdir(mode=mode, parents=True)
             created.append(path)
         run("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "tmpfs", str(ROOT))
@@ -603,6 +743,12 @@ def main():
                          "integration_settings.py": HERE / "archive_recovery_integration_settings.py",
                          "key_probe.py": HERE / "archive_recovery_integration_key_probe.py",
                          "archive_recovery_integration_delivery.py": HERE / "archive_recovery_integration_delivery.py"})
+        run("mount", "-t", "tmpfs", "-o", "mode=0700,nosuid,nodev", "tmpfs", str(FAULT_ROOT))
+        mounted.append(FAULT_ROOT)
+        faults = load_module("fixture_runtime_fault_targets", HERE / "archive_recovery_integration_faults.py")
+        runtime_faults = faults.stage_runtime_faults(staged, FAULT_ROOT)
+        staged["runtime_faults"] = runtime_faults
+        run("mount", "-o", "remount,ro,nosuid,nodev", str(FAULT_ROOT))
         run("mount", "-o", "remount,ro,nosuid,nodev", str(ROOT))
         supervisor = load_module("owner_archive_supervisor", staged["supervisor"])
         supervisor.verify_runtime(staged["runtime"], staged["runtime_roots"])
@@ -639,6 +785,12 @@ def main():
                     unit.unlink()
             UNIT.unlink(missing_ok=True)
             run("systemctl", "daemon-reload")
+        # An interrupted owner worker may leave a test bind mounted. The worker
+        # is reaped and its services stopped before ordinary bind unmounts.
+        actual_mounts = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+        for candidate in runtime_faults.values():
+            if str(candidate["target"]) in actual_mounts:
+                run("umount", str(candidate["target"]))
         for path in reversed(mounted):
             run("umount", str(path))
         for path in reversed(created):

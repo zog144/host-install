@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 47a546a765a4f52536955316c56ded67d9b1f7b8
+          ref: b98435117e583440fc7a675d168ce1c71c3f5f69
           path: supervisor-source
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -37,9 +37,9 @@ jobs:
           /usr/bin/python3 -m pip install --target "$RUNNER_TEMP/archive-recovery-deps" \
             requests 'http-message-signatures==2.0.1' 'typing_extensions>=4.12' \
             'Django>=5.2,<5.3' 'PyJWT>=2.10,<3' 'cryptography>=44,<49'
-      - name: Original application delivery and two independently approved recoveries
+      - name: Admission refusals and two independently approved recoveries
         run: |
-          test "$(git -C supervisor-source rev-parse HEAD)" = 47a546a765a4f52536955316c56ded67d9b1f7b8
+          test "$(git -C supervisor-source rev-parse HEAD)" = b98435117e583440fc7a675d168ce1c71c3f5f69
           test "$(git -C archive-source rev-parse HEAD)" = cec6d6de76f9f3256941db373cfe63e8daea4704
           test "$(git -C identity-source rev-parse HEAD)" = 59dbc181f54c6ac29ee5eb1f83b6f322fb73c037
           systemctl --version
