@@ -5,8 +5,10 @@ one deliberately mismatched field in a separately approved negative selection.
 These helpers neither change production guards nor issue a role grant. STATE
 snapshots stay in owner memory: never print their file contents or digests.
 """
+import ast
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -137,3 +139,61 @@ def assert_refusal(log, result, expected_reason, expected_type=None):
           "negative invocation reported another recovery HOLD")
     _need(not any(line.startswith("ZOG_ARCHIVE_RECOVERY_RESULT") for line in lines),
           "negative invocation reported recovery success")
+
+
+def assert_signer_key_location(log, signer_source):
+    """Retain only the bootstrap's bounded, sanitized frame record.
+
+    Resolve the compound held/named-key predicate in the exact staged
+    signer source, never infer a cause from the shared SignerHold text.
+    The caller also proves the controlled single-inode substitution.
+    """
+    prefix = "ZOG_ARCHIVE_RECOVERY_FAILURE_LOCATIONS "
+    rows = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
+    _need(len(rows) == 1 and len(rows[0]) <= 32768, "missing unique bounded failure locations")
+    record = json.loads(rows[0])
+    _need(type(record) is dict and set(record) == {
+        "schema", "elapsed_seconds", "cpu_seconds", "exceptions", "chain_truncated"}
+        and record["schema"] == "zog-archive-recovery-failure-locations-v1"
+        and record["chain_truncated"] is False, "invalid failure location record")
+    for key in ("elapsed_seconds", "cpu_seconds"):
+        _need(type(record[key]) in (int, float) and 0 <= record[key] < 10000,
+              "invalid failure timing")
+    chain = record["exceptions"]
+    _need(type(chain) is list and 1 <= len(chain) <= 8, "invalid failure chain")
+    for error in chain:
+        _need(type(error) is dict and set(error) == {"type", "frames", "frames_truncated"}
+              and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", error["type"])
+              and type(error["frames_truncated"]) is bool
+              and type(error["frames"]) is list and 1 <= len(error["frames"]) <= 12,
+              "invalid sanitized failure frames")
+        for frame in error["frames"]:
+            _need(type(frame) is dict and set(frame) == {"file", "line", "function"}
+                  and re.fullmatch(r"[A-Za-z0-9_.-]+", frame["file"])
+                  and type(frame["line"]) is int and frame["line"] > 0
+                  and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*|<[^<> ]+>", frame["function"]),
+                  "invalid sanitized failure frame")
+    source = Path(signer_source).read_text()
+    tree = ast.parse(source)
+    guards = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+              and node.name == "guard" and any(isinstance(child, ast.Call)
+              and isinstance(child.func, ast.Name) and child.func.id == "need"
+              and "identity(_named(fd,KEY,key))==self.pin[\"key\"]" in
+                  "".join(ast.get_source_segment(source, child).split())
+              for child in ast.walk(node))]
+    _need(len(guards) == 1, "pinned signer key comparison unavailable")
+    calls = [node for node in ast.walk(guards[0]) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "need"
+             and "identity(_named(fd,KEY,key))==self.pin[\"key\"]" in
+                 "".join(ast.get_source_segment(source, node).split())]
+    _need(len(calls) == 1, "ambiguous signer key comparison")
+    call = calls[0]
+    error = chain[0]
+    frames = error["frames"]
+    _need(error["type"] == "SignerHold" and len(frames) >= 2
+          and frames[-2]["file"] == frames[-1]["file"] == Path(signer_source).name
+          and frames[-2]["function"] == "guard"
+          and call.lineno <= frames[-2]["line"] <= call.end_lineno
+          and frames[-1]["function"] == "need",
+          "signer refusal did not reach pinned held-key custody comparison")
+    return record

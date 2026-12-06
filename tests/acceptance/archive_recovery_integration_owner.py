@@ -508,9 +508,13 @@ def final_key_rejection(supervisor, staged, argv, delivery, prepared, checks, fa
     key = STATE / "signer/signer-key.raw"
     with faults.substitute_custody_inode("signer_key", key, STATE / ".fixture-held-original",
             assert_stopped=assert_recovery_stopped) as actual:
-        row, _ = negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
+        need([actual["original"]["dev"], actual["original"]["ino"]] == prepared["signer_pin"]["key"]
+             and [actual["replacement"]["dev"], actual["replacement"]["ino"]] != prepared["signer_pin"]["key"],
+             "controlled key fault does not differ from original pin")
+        row, log = negative_invocation(supervisor, staged, argv, delivery, prepared, checks,
             "original_signer_key_inode", "independent archive signer recovery unresolved",
             "SignerHold", timeout=240)
+        diagnostic = checks.assert_signer_key_location(log, ROOT / "archive_provider_signer_journal.py")
     signed = prepared["signer"].inspect()
     observed = prepared["observation"].inspect()
     current = json.loads(observation_path.read_bytes())
@@ -538,6 +542,7 @@ def final_key_rejection(supervisor, staged, argv, delivery, prepared, checks, fa
     row.update(custody_substitution=actual, signer_high_water=2, owner_accepted=2,
                pending_nonce=observed["pending_nonce"], minimum_sequence=3,
                original_evidence_unchanged=True, pending_challenge_retained=True)
+    print("ZOG_ARCHIVE_SIGNER_KEY_FAILURE_LOCATIONS " + json.dumps(diagnostic, sort_keys=True), flush=True)
     print("ZOG_ARCHIVE_SIGNER_KEY_INODE_HOLD " + json.dumps(row, sort_keys=True), flush=True)
 
 
