@@ -13,6 +13,7 @@ license = "BSD-3-Clause OR GPL-3.0-only"
 license-files = ["LICENSE", "LICENSES/*.txt", "THIRD-PARTY-NOTICES.md"]
 
 [project.scripts]
+host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"
 host-install = "zog.host_install.cli:main"
 host-install-compiler-offline-stage = "zog.host_install.compiler_release_offline:main"
 host-install-task-c = "zog.host_install.task_c_local_install:main"
