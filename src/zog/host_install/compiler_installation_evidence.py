@@ -254,6 +254,14 @@ def accounts(owner):
                 authenticated_peer="not-observed")
 
 
+def device_matches(expected,serial,model):
+    # Map the observed NVMe serial to the independently supplied EBS ID
+    # without changing the owner selection or accepting an arbitrary disk.
+    if re.fullmatch(r"vol-[0-9a-f]+",expected):
+        return model=="Amazon Elastic Block Store" and serial in (expected,expected.replace("-","",1))
+    return serial==expected
+
+
 def storage(owner):
     fields(owner["state_backing"], "backend filesystem_uuid partition_uuid device_identity mount_path mount_root")
     expected = owner["state_backing"]
@@ -266,7 +274,7 @@ def storage(owner):
     need(str(point) == expected["mount_path"] and unescape(row[3]) == expected["mount_root"],
          "selected mount differs")
     if expected["backend"] == "dedicated-filesystem":
-        need(str(point) == owner["state_path"] and row[3] == "/", "dedicated STATE mount differs")
+        need(point!=Path("/") and path(owner["state_path"]).is_relative_to(point) and row[3]=="/", "dedicated STATE mount differs")
     else:
         need(expected["backend"] == "root-directory" and point == Path("/")
              and row[3] == "/" and project["mount_id"] == state["mount_id"],
@@ -276,17 +284,18 @@ def storage(owner):
     need(stat.S_ISBLK(st.st_mode) and f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}" == row[2],
          "STATE device identity differs")
     details = decode(command(["/usr/bin/lsblk", "--json", "--nodeps", "-o",
-                              "PATH,UUID,PARTUUID,SERIAL,MAJ:MIN", device]).encode())
+                              "PATH,UUID,PARTUUID,SERIAL,MODEL,MAJ:MIN", device]).encode())
     dev, = details["blockdevices"]
     # Device identity is the exact owner-selected serial of actual partition
     # or its parent disk; no substitution of EBS or partition IDs.
     if not dev.get("serial"):
         parent = command(["/usr/bin/lsblk", "--nodeps", "--noheadings", "-o", "PKNAME", device]).strip()
         need(bool(re.fullmatch(r"[A-Za-z0-9_.-]+", parent)), "missing selected backing parent")
-        dev["serial"] = command(["/usr/bin/lsblk", "--nodeps", "--noheadings", "-o",
-                                 "SERIAL", "/dev/" + parent]).strip()
+        disk=decode(command(["/usr/bin/lsblk","--json","--nodeps","-o","SERIAL,MODEL","/dev/"+parent]).encode())
+        disk,=disk["blockdevices"]
+        dev["serial"]=disk["serial"];dev["model"]=disk["model"]
     need(dev["uuid"] == expected["filesystem_uuid"] and dev["partuuid"] == expected["partition_uuid"]
-         and dev["maj:min"] == row[2] and dev["serial"] == expected["device_identity"],
+         and dev["maj:min"] == row[2] and device_matches(expected["device_identity"],dev["serial"],dev["model"]),
          "owner-selected physical backing differs")
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         p = Path(unescape(line.split()[4]))
