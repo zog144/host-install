@@ -173,3 +173,10 @@ def test_current_selection_withdrawal_and_same_byte_replacement(root):
         # Restored bytes on a different inode are not the same selected epoch.
         current.write_bytes(original);current.chmod(0o400)
         with pytest.raises(e.Hold,match="stale installed"):e.verify(ref,d)
+
+
+def test_exact_owner_device_mapping():
+    assert e.device_matches("vol-0123","vol0123","Amazon Elastic Block Store")
+    assert not e.device_matches("vol-0123","vol0123","other")
+    assert not e.device_matches("vol-0123","vol4567","Amazon Elastic Block Store")
+    assert e.device_matches("local-serial","local-serial","other")

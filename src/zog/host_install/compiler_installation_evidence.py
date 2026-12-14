@@ -448,8 +448,7 @@ def wheel_closure(prefix, site, wheels, measured):
     return distributions
 
 
-def runtime(cfg, owner, account_report):
-    fields(cfg, "prefix interpreter site wheels inventory native_roots native_files native_aliases manifest sources source_receipt launcher")
+def runtime_layout(cfg, owner):
     prefix, interpreter, site = map(path, (cfg["prefix"], cfg["interpreter"], cfg["site"]))
     need(interpreter == prefix / "bin/python" and site.is_relative_to(prefix), "invalid selected runtime layout")
     # Protect the I/O boundary: never include Project, STATE or generation
@@ -459,8 +458,14 @@ def runtime(cfg, owner, account_report):
     need(all(p!=Path("/") and not p.is_relative_to(project) and not project.is_relative_to(p)
              for p in roots) and all(p.name=="python3.12" for p in roots[1:]),"foreign runtime inventory root")
     need(all(not path(p).is_relative_to(project) for p in cfg["native_files"]), "runtime file in Project")
+    return prefix,interpreter,site,roots
+
+
+def runtime(cfg, owner, account_report):
+    fields(cfg, "prefix interpreter site wheels inventory native_roots native_files native_aliases manifest sources source_receipt launcher")
+    prefix,interpreter,site,roots=runtime_layout(cfg,owner)
     expected, _ = bound(cfg["inventory"])
-    measured = inventory([prefix, *cfg["native_roots"]], cfg["native_files"],cfg["native_aliases"])
+    measured = inventory(roots,cfg["native_files"],cfg["native_aliases"])
     compare_inventory(measured, decode(expected))
     need("include-system-site-packages = false" in (prefix/"pyvenv.cfg").read_text().splitlines(),"system site-packages enabled")
     # No ambient import hook, editable source or stale bytecode.
@@ -985,12 +990,37 @@ def verify(ref,descriptor):
                 grant_authorized=False,native_compiler_accepted=False)
 
 
+def inventory_candidate(ref,dest):
+    """Propose exact installed inventory, not independent approval."""
+    need(os.geteuid()==os.getegid()==0,"trusted root observer required")
+    request=load_selection(ref)
+    fields(request,"schema kind owner_selection runtime")
+    need(request["schema"]==1 and request["kind"]=="zog-compiler-runtime-inventory-request-v1","foreign inventory request")
+    cfg=request["runtime"]
+    fields(cfg,"prefix interpreter site wheels native_roots native_files native_aliases")
+    prefix,_,site,roots=runtime_layout(cfg,request["owner_selection"])
+    dest=path(dest);fd=directory(dest.parent,True);os.close(fd)
+    need(not dest.exists() and not dest.is_symlink() and not dest.is_relative_to(path(request["owner_selection"]["project_path"])),"foreign inventory output")
+    measured=inventory(roots,cfg["native_files"],cfg["native_aliases"])
+    distributions=wheel_closure(prefix,site,cfg["wheels"],measured)
+    need(inventory(roots,cfg["native_files"],cfg["native_aliases"])==measured and load_selection(ref)==request,"inventory observation changed")
+    temp=dest.parent/(".runtime-inventory-"+uuid.uuid4().hex);temp.mkdir(mode=0o700)
+    raw=canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in measured.items()})
+    write_new(temp,"inventory.json",raw,0o400)
+    write_new(temp,"inventory-readback.json",canonical(dict(schema=1,status="candidate-not-approved",
+        selection_sha256=ref["sha256"],inventory=measured,distributions=distributions)),0o400)
+    sync(temp);publish_noreplace(temp,dest);sync(dest.parent)
+    return dict(status="candidate-not-approved",inventory=dict(path=str(dest/"inventory.json"),sha256=sha(raw)),
+                execution_authorized=False)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--selection",required=True)
     parser.add_argument("--expected-selection-sha256",required=True)
     sub=parser.add_subparsers(dest="operation",required=True)
     c=sub.add_parser("collect");c.add_argument("--report-dir",required=True)
+    i=sub.add_parser("inventory-candidate");i.add_argument("--report-dir",required=True)
     v=sub.add_parser("verify")
     v.add_argument("--descriptor",required=True)
     v.add_argument("--expected-descriptor-sha256",required=True)
@@ -1000,6 +1030,8 @@ def main(argv=None):
     try:
         if a.operation=="collect":
             result=collect(ref,a.report_dir)
+        elif a.operation=="inventory-candidate":
+            result=inventory_candidate(ref,a.report_dir)
         else:
             raw,_=bound(dict(path=a.descriptor,sha256=a.expected_descriptor_sha256))
             result=verify(ref,decode(raw))

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from zog.host_install import compiler_installation_evidence as e
 
@@ -119,10 +120,36 @@ print(json.dumps(dict(distribution=d.version,capability='off',installed=True,sou
             inventory=ref(expected),native_roots=[str(stdlib)],native_files=sorted(native_files),native_aliases=aliases,
             manifest=ref(site/"zog/_release_manifest.json"),sources=receipt["sources"],source_receipt=ref(receipt_path),
             launcher=str(prefix/"bin/root-control"))
+        request=root/"inventory-request.json"
+        request.write_bytes(e.canonical(dict(schema=1,kind="zog-compiler-runtime-inventory-request-v1",
+            owner_selection={"project_path":runner.pw_dir+"/compiler-fixture"},
+            runtime={k:cfg[k] for k in ("prefix","interpreter","site","wheels","native_roots","native_files","native_aliases")})))
+        proposal=e.inventory_candidate(ref(request),root/"inventory-candidate")
+        assert proposal["status"]=="candidate-not-approved"
+        assert proposal["inventory"]["sha256"]==cfg["inventory"]["sha256"]
+        cfg["inventory"]=proposal["inventory"]
         report=e.runtime(cfg,{"project_path":runner.pw_dir+"/compiler-fixture"},
             {"project_owner":{"uid":runner.pw_uid,"gid":runner.pw_gid,"supplementary":[]}})
         assert report["capability"]=="off" and report["producer_import"]=="observed-under-selected-uid-gid"
         print("AGGREGATE_COMPLETE_RUNTIME_PASS",len(report["inventory"]),len(report["elf"]),len(aliases))
+        # Actual installed RootControlDaemon transport only in disposable CI.
+        # No manager activation, shared startup configuration or grant.
+        sock=root/"read-only-probe.sock"
+        daemon=subprocess.Popen([prefix/"bin/python","-I","-B","-c",
+            "import sys;from zog.root_control.daemon import RootControlDaemon;RootControlDaemon(sys.argv[1],socket_group_gid=int(sys.argv[2])).serve()",
+            str(sock),str(runner.pw_gid)],env=e.ENV,cwd="/",stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            deadline=time.monotonic()+10
+            while not sock.exists():
+                assert daemon.poll() is None and time.monotonic()<deadline
+                time.sleep(.05)
+            observed=e.probe_peer(str(prefix/"bin/python"),sock,daemon.pid,(runner.pw_uid,runner.pw_gid),[])
+            assert observed["transport_only"] and observed["peer"]==[runner.pw_uid,runner.pw_gid]
+            print("AGGREGATE_KERNEL_TRANSPORT_PEER_PASS",observed["peer"])
+        finally:
+            daemon.terminate();daemon.wait(timeout=10)
+            if sock.exists():sock.unlink()
         # Exercise exact PR48 descriptor consumption using a protected
         # synthetic summary; no installation or adoption authority implied.
         p=root/"evidence";p.mkdir(mode=0o755)
