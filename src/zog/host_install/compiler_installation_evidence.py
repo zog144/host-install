@@ -354,7 +354,10 @@ def wheel_closure(prefix, site, wheels, measured):
     for ref in wheels:
         raw, wheel = bound(ref)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            names = [i.filename for i in z.infolist() if not i.is_dir()]
+            members=[i for i in z.infolist() if not i.is_dir()]
+            need(sum(i.file_size for i in members)<=LIMIT*8
+                 and all(stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG) for i in members), "unsafe wheel member type or size")
+            names = [i.filename for i in members]
             need(len(names) == len(set(names)) and len(names) < 100000
                  and all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names),
                  "unsafe wheel members")
@@ -533,7 +536,8 @@ def manager(cfg, runtime_cfg, measured, peer):
     parser = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(parser)
     need(Path("/proc/1/comm").read_text().strip() == "systemd", "actual systemd PID1 required")
-    need(command(["/usr/bin/systemctl", "--version"]).splitlines()[0].split()[1] == "252", "systemd 252 required")
+    need(command(["/usr/bin/systemctl", "--version"]).splitlines()[0].split()[1] == "252"
+         and command(["/usr/bin/systemctl","show","--property=Version","--value"]).strip().split(".",1)[0]=="252", "systemd 252 required")
     stable_keys = ("FragmentPath","DropInPaths","ExecStart","ExecStartPre","User","Group",
                    "SupplementaryGroups","WorkingDirectory","EnvironmentFiles","Environment",
                    "ExecStartPost","ExecStop","ExecStopPost","ProtectSystem","ReadWritePaths",
@@ -561,14 +565,20 @@ def manager(cfg, runtime_cfg, measured, peer):
         need(sep and k not in env and k in {"ROOT_CONTROL_SOCKET","ROOT_CONTROL_SOCKET_GID","ROOT_CONTROL_JOURNAL_BARRIER"},
              "unsupported controller service environment")
         env[k]=v
-    need(env.get("ROOT_CONTROL_SOCKET","/run/zog-root-control/socket")==cfg["socket"]
+    need(env.get("ROOT_CONTROL_SOCKET","/run/zog/root-control.sock")==cfg["socket"]
          and env.get("ROOT_CONTROL_SOCKET_GID")==str(peer[1])
          and (env.get("ROOT_CONTROL_JOURNAL_BARRIER")=="1")==cfg["journal_enabled"],"controller socket/journal environment differs")
     files = [bound(ref) for ref in cfg["files"]]
     expected_paths = [raw["FragmentPath"], *raw["DropInPaths"].split()]
     need([row["path"] for _,row in files] == expected_paths, "loaded fragment/drop-in selection differs")
     parser.verify_composed(files[0][0],[body for body,_ in files[1:]],stable)
-    need(stable["ExecStart"][0]["path"] == runtime_cfg["launcher"], "loaded daemon launcher differs")
+    # An isolated manager launch is required; the installed console wrapper
+    # is still audited, but a plain wrapper invocation is not an isolated
+    # interpreter launch. No service is modified to achieve this.
+    cmd=stable["ExecStart"][0]
+    expected=[runtime_cfg["interpreter"],"-I","-B","-m","zog.root_control.daemon"]
+    need(cmd["path"]==expected[0] and shlex.split(cmd["argv"])==expected
+         and cmd["flags"]=={"ignore_errors":"no","flags":""}, "loaded daemon launcher differs or is not isolated")
     shared, shared_row = bound(cfg["shared_config"])
     need(shared_row["path"] == "/etc/zog/shared-execution.json" and shared_row["mode"]==0o600
          and decode(shared) == {"schema":"zog-shared-startup-v1","mode":"recovery"}, "shared recovery mode required")
@@ -588,6 +598,13 @@ def manager(cfg, runtime_cfg, measured, peer):
         p=Path("/proc")/str(process["pid"])
         need(str((p/"exe").resolve(strict=True)) == runtime_cfg["interpreter"], "active executable differs")
         status = dict(line.split(":",1) for line in (p/"status").read_text().splitlines() if ":" in line)
+        need("0::"+process["cgroup"] in (p/"cgroup").read_text().splitlines(),"active manager cgroup differs")
+        # Never emit raw process environment. Reject path/import/loader
+        # overrides rather than treat an otherwise matching executable as
+        # the selected runtime.
+        process_env=dict(v.split(b"=",1) for v in (p/"environ").read_bytes().split(b"\0") if b"=" in v)
+        need(not any(k.startswith((b"PYTHON",b"LD_")) for k in process_env), "ambient active runtime environment")
+        need(all(process_env.get(k.encode())==v.encode() for k,v in env.items()),"active controller environment differs")
         need(status["Uid"].split() == status["Gid"].split() == ["0"]*4, "daemon identity differs")
         exe_stat=(p/"exe").stat()
         need([exe_stat.st_dev,exe_stat.st_ino]==measured[runtime_cfg["interpreter"]]["inode"]
@@ -857,6 +874,9 @@ def verify(ref,descriptor):
     s=load_selection(ref)
     raw,_=bound(dict(path=descriptor["evidence_path"],sha256=descriptor["evidence_sha256"]),limit=SUMMARY_LIMIT)
     summary=decode(raw)
+    summary_path=path(descriptor["evidence_path"])
+    access(summary_path,pair(s["owner_selection"]["project_owner"]),4)
+    for parent in summary_path.parents:access(parent,pair(s["owner_selection"]["project_owner"]),1)
     fields(summary,"schema kind host_id installation_id project_id purpose observed_at boot_id architecture selection_sha256 owner_selection installation_record backing reports result execution_authorized grant_authorized native_compiler_accepted")
     need(summary["schema"]==1 and summary["kind"]==KIND and summary["purpose"]=="ordinary-compiler-input"
          and summary["result"]=="observed-matches-selected-installation" and summary["architecture"]==platform.machine()
@@ -865,7 +885,8 @@ def verify(ref,descriptor):
          and all(summary[k]==s[k] for k in ("host_id","installation_id","project_id"))
          and all(summary[k] is False for k in ("execution_authorized","grant_authorized","native_compiler_accepted")),
          "stale or foreign installation summary")
-    need(set(summary["reports"])==set(ROLES), "incomplete reports")
+    need(type(summary["observed_at"]) is int and 0<=summary["observed_at"]<=int(time.time())
+         and set(summary["reports"])==set(ROLES), "incomplete or invalid reports")
     saved={}
     for role,r in summary["reports"].items():
         fields(r,"path sha256 size")
@@ -879,8 +900,9 @@ def verify(ref,descriptor):
     b,ir,backs,observed=observe(s,ref["sha256"])
     need(b==summary["boot_id"] and ir==summary["installation_record"] and backs==summary["backing"]
          and observed==saved, "stale installed runtime, service, account or backing")
-    need(bound(dict(path=descriptor["evidence_path"],sha256=descriptor["evidence_sha256"]),limit=SUMMARY_LIMIT)[0]==raw,
-         "summary changed")
+    need(bound(dict(path=descriptor["evidence_path"],sha256=descriptor["evidence_sha256"]),limit=SUMMARY_LIMIT)[0]==raw
+         and load_selection(ref)==s and current_installation(s,ref["sha256"])==saved["fence"]["current_installation"],
+         "summary or selected installation changed")
     return dict(status="current-installation-observation",service=observed["services"]["process"]["runtime"],
                 authenticated_controller_peer="not-observed",execution_authorized=False,
                 grant_authorized=False,native_compiler_accepted=False)
