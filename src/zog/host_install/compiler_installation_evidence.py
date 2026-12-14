@@ -562,8 +562,40 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executabl
                 pip_check="No broken requirements found.")
 
 
-def manager(cfg, runtime_cfg, measured, peer):
-    fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256 journal_enabled")
+def probe_peer(interpreter,sock,server_pid,peer,groups):
+    """Explicit read-only transport observation, not a shared-opening grant.
+
+    Pinned RootControlDaemon.serve captures SO_PEERCRED before decoding each
+    request. Verify the actual selected nonroot process and the actual server
+    PID on this connection. Ping success does not grant execution authority.
+    """
+    probe=r"""
+import json,os,socket,struct,sys,time
+from zog.box_control.root_protocol import encode,decode
+uid,gid,pid=int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4])
+assert os.getresuid()==(uid,uid,uid) and os.getresgid()==(gid,gid,gid)
+assert os.readlink('/proc/self/ns/user')==sys.argv[5]
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+    conn.settimeout(5);conn.connect(sys.argv[1])
+    observed=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+    assert observed==(pid,0,0)
+    conn.sendall(encode({'operation':'ping'}))
+    assert decode(conn,deadline=time.monotonic()+5)=={'ok':True}
+print(json.dumps(dict(peer=[os.geteuid(),os.getegid()],server=list(observed),operation='ping',transport_only=True)))
+"""
+    ns=os.readlink("/proc/self/ns/user")
+    need(ns==os.readlink("/proc/1/ns/user")==os.readlink(f"/proc/{server_pid}/ns/user"),"controller user namespace differs")
+    result=subprocess.run([interpreter,"-I","-B","-c",probe,str(sock),str(peer[0]),str(peer[1]),str(server_pid),ns],
+        user=peer[0],group=peer[1],extra_groups=groups,cwd="/",env=ENV,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15,check=True)
+    observed=decode(result.stdout)
+    need(observed==dict(peer=list(peer),server=[server_pid,0,0],operation="ping",transport_only=True), "peer transport readback differs")
+    return observed
+
+
+def manager(cfg, runtime_cfg, measured, peer, groups):
+    fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256 journal_enabled peer_probe")
+    need(type(cfg["peer_probe"]) is bool and type(cfg["journal_enabled"]) is bool,"explicit boolean service observations required")
     need(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", cfg["unit"]), "invalid service name")
     # Reuse the reviewed independent parser, loaded only after its selected
     # installed bytes and the runtime have been independently measured.
@@ -629,7 +661,7 @@ def manager(cfg, runtime_cfg, measured, peer):
     need(process["state"]==cfg["expected_state"],"selected service activation changed")
     if process["state"] == "inactive":
         need(process["pid"] == 0 and process["substate"] == "dead" and not sock.exists()
-             and cfg["process_argv_sha256"] is None,
+             and cfg["process_argv_sha256"] is None and cfg["peer_probe"] is False,
              "inactive service has process or socket")
         process["runtime"]="inactive-not-observed"
     else:
@@ -679,6 +711,10 @@ def manager(cfg, runtime_cfg, measured, peer):
         process.update(socket=dict(path=str(sock),inode=[st.st_dev,st.st_ino],uid=st.st_uid,gid=st.st_gid,
                                    mode=stat.S_IMODE(st.st_mode),kernel_inode=sockid),
                        runtime="active-manager-observed")
+    transport=None
+    if cfg["peer_probe"]:
+        need(process["runtime"]=="active-manager-observed","peer probe requires active manager-observed service")
+        transport=probe_peer(runtime_cfg["interpreter"],sock,process["pid"],peer,groups)
     protected_dirs={}
     for p in (Path("/var/lib/zog/shared-build-resources"),Path("/var/lib/zog/shared-build-approvals")):
         fd=directory(p,True)
@@ -690,7 +726,8 @@ def manager(cfg, runtime_cfg, measured, peer):
     return dict(unit=cfg["unit"],systemd=252,effective_sha256=sha(canonical(stable)),files=[r for _,r in files],
                 protected_dirs=protected_dirs,journal_enabled=cfg["journal_enabled"],
                 parser=parser_row,shared_config=shared_row,process=process,
-                authenticated_controller_peer="not-observed")
+                authenticated_controller_peer="transport-only" if transport is not None else "not-observed",
+                transport_peer=transport,execution_peer_authorized=False)
 
 
 def journal(cfg, rt, sv, runtime_cfg):
@@ -824,11 +861,11 @@ def observe(selection, selected_digest):
         access(config_path,pair(owner["project_owner"]),4)
         for parent in config_path.parents:access(parent,pair(owner["project_owner"]),1)
     rt=runtime(selection["runtime"],owner,a)
-    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]))
+    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"])
     j=journal(selection["journal"],rt,sv,selection["runtime"])
     ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
     need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
-         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]))==sv
+         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"])==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
          and current_installation(selection,selected_digest)==current
          and bound(selection["configs"]["provenance"])[1]==prov
@@ -944,7 +981,7 @@ def verify(ref,descriptor):
          and load_selection(ref)==s and current_installation(s,ref["sha256"])==saved["fence"]["current_installation"],
          "summary or selected installation changed")
     return dict(status="current-installation-observation",service=observed["services"]["process"]["runtime"],
-                authenticated_controller_peer="not-observed",execution_authorized=False,
+                authenticated_controller_peer=observed["services"].get("authenticated_controller_peer","not-observed"),execution_authorized=False,
                 grant_authorized=False,native_compiler_accepted=False)
 
 
