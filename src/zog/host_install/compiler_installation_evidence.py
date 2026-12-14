@@ -144,6 +144,7 @@ def read(p, *, limit=LIMIT, content=True):
             return raw, dict(path=str(p), sha256=digest, size=before.st_size,
                              inode=[before.st_dev, before.st_ino], uid=before.st_uid,
                              gid=before.st_gid, mode=stat.S_IMODE(before.st_mode),
+                             mtime_ns=before.st_mtime_ns,ctime_ns=before.st_ctime_ns,
                              mount_id=mount_id(fd))
         finally:
             os.close(fd)
@@ -298,9 +299,12 @@ def storage(owner):
                 super_options=row[sep+3], device=dev, namespace=os.readlink("/proc/self/ns/mnt"))
 
 
-def inventory(roots, singles=()):
+def inventory(roots, singles=(), aliases=None):
     result = {}
-    for root in roots:
+    aliases={} if aliases is None else aliases
+    need(type(aliases) is dict,"invalid native alias selection")
+    seen_aliases=set()
+    for index,root in enumerate(roots):
         root = path(root)
         fd = directory(root, True)
         mid = mount_id(fd)
@@ -315,13 +319,35 @@ def inventory(roots, singles=()):
                     os.close(d)
             for name in sorted(files):
                 p = Path(folder) / name
-                _, row = read(p, content=False)
+                if p.is_symlink():
+                    # Only explicitly selected native regular-file aliases;
+                    # venv links, foreign directory links and unlisted
+                    # aliases are not a supported installed closure.
+                    need(index>0 and str(p) in aliases,"unselected native alias")
+                    expected=aliases[str(p)];fields(expected,"link target")
+                    before=p.lstat();target=path(expected["target"])
+                    link=os.readlink(p)
+                    need(before.st_uid==before.st_gid==0 and before.st_nlink==1
+                         and link==expected["link"] and p.resolve(strict=True)==target
+                         and target.is_file() and stamp(before)==stamp(p.lstat()),"native alias changed")
+                    afd=directory(p.parent,True)
+                    try:alias_mount=mount_id(afd)
+                    finally:os.close(afd)
+                    row=dict(path=str(p),sha256=sha(os.fsencode(link)),size=len(os.fsencode(link)),
+                        inode=[before.st_dev,before.st_ino],uid=before.st_uid,gid=before.st_gid,
+                        mode=stat.S_IMODE(before.st_mode),mtime_ns=before.st_mtime_ns,ctime_ns=before.st_ctime_ns,
+                        mount_id=alias_mount,link_target=str(target))
+                    seen_aliases.add(str(p))
+                else:
+                    _, row = read(p, content=False)
                 need(row["mount_id"] == mid and str(p) not in result, "runtime file mount or duplicate")
                 result[str(p)] = row
     for p in singles:
         p = str(path(p))
         need(p not in result, "duplicate native runtime selection")
         result[p] = read(p, content=False)[1]
+    need(seen_aliases==set(aliases) and all(row["link_target"] in result and "link_target" not in result[row["link_target"]]
+         for row in result.values() if "link_target" in row),"native alias target absent from selected closure")
     return dict(sorted(result.items()))
 
 
@@ -414,7 +440,7 @@ def wheel_closure(prefix, site, wheels, measured):
 
 
 def runtime(cfg, owner, account_report):
-    fields(cfg, "prefix interpreter site wheels inventory native_roots native_files manifest sources source_receipt launcher")
+    fields(cfg, "prefix interpreter site wheels inventory native_roots native_files native_aliases manifest sources source_receipt launcher")
     prefix, interpreter, site = map(path, (cfg["prefix"], cfg["interpreter"], cfg["site"]))
     need(interpreter == prefix / "bin/python" and site.is_relative_to(prefix), "invalid selected runtime layout")
     # Protect the I/O boundary: never include Project, STATE or generation
@@ -425,8 +451,9 @@ def runtime(cfg, owner, account_report):
              for p in roots) and all(p.name=="python3.12" for p in roots[1:]),"foreign runtime inventory root")
     need(all(not path(p).is_relative_to(project) for p in cfg["native_files"]), "runtime file in Project")
     expected, _ = bound(cfg["inventory"])
-    measured = inventory([prefix, *cfg["native_roots"]], cfg["native_files"])
+    measured = inventory([prefix, *cfg["native_roots"]], cfg["native_files"],cfg["native_aliases"])
     compare_inventory(measured, decode(expected))
+    need("include-system-site-packages = false" in (prefix/"pyvenv.cfg").read_text().splitlines(),"system site-packages enabled")
     # No ambient import hook, editable source or stale bytecode.
     need(not list(site.glob("*.pth")) and not (site/"sitecustomize.py").exists()
          and not (site/"usercustomize.py").exists()
@@ -456,6 +483,7 @@ def runtime(cfg, owner, account_report):
     # caller-provided unverified ELF.
     elf = {}
     for name in measured:
+        if "link_target" in measured[name]:continue
         with open(name, "rb") as f:
             if f.read(4) != b"\x7fELF":
                 continue
@@ -491,7 +519,7 @@ origins={}
 for name in ('image_build','box_control','root_control','build_record','host_install','host_deploy'):
     module=importlib.import_module('zog.'+name)
     origins[name]=module.__file__
-print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,version=sys.version,
+print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executable=str(Path(sys._base_executable).resolve()),base_prefix=sys.base_prefix,version=sys.version,
     soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),sys_path=sys.path,
     origins=origins,entry_points=entries,client_complete=CLIENT_COMPLETE,
     live_activation=LIVE_ACTIVATION,capability_complete=CAPABILITY_COMPLETE),sort_keys=True))
@@ -499,6 +527,8 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,version=sys.ve
     observation = decode(command([interpreter,"-I","-B","-c",probe]).encode())
     need(observation["prefix"] == str(prefix) and observation["executable"] == str(interpreter)
          and observation["site"] == str(site) and observation["version"].startswith("3.12.")
+         and observation["base_executable"] in measured
+         and measured[observation["base_executable"]]["sha256"]==measured[str(interpreter)]["sha256"]
          and all(v in measured for v in observation["origins"].values())
          and all(p and (Path(p).is_relative_to(site) or
                  any(Path(p).is_relative_to(root) for root in cfg["native_roots"]) or
@@ -516,7 +546,7 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,version=sys.ve
     need(decode(producer.stdout)==observation,"selected producer installed import differs")
     need(command([interpreter,"-I","-B","-m","pip","--isolated","check"]).strip()
          == "No broken requirements found.", "dependency closure differs")
-    need(inventory([prefix,*cfg["native_roots"]],cfg["native_files"]) == measured, "runtime changed during probe")
+    need(inventory([prefix,*cfg["native_roots"]],cfg["native_files"],cfg["native_aliases"]) == measured, "runtime changed during probe")
     return dict(inventory=measured, distributions=distributions, manifest=manifest_row,
                 sources=revisions, source_receipt=source_row, elf=elf, observation=observation, capability="off",
                 producer_import="observed-under-selected-uid-gid",
@@ -572,6 +602,7 @@ def manager(cfg, runtime_cfg, measured, peer):
     expected_paths = [raw["FragmentPath"], *raw["DropInPaths"].split()]
     need([row["path"] for _,row in files] == expected_paths, "loaded fragment/drop-in selection differs")
     parser.verify_composed(files[0][0],[body for body,_ in files[1:]],stable)
+    need(not stable["ExecStartPre"],"initial controller profile does not admit prestart hooks")
     # An isolated manager launch is required; the installed console wrapper
     # is still audited, but a plain wrapper invocation is not an isolated
     # interpreter launch. No service is modified to achieve this.

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -67,6 +68,61 @@ print(json.dumps(dict(distribution=d.version,capability='off',installed=True,sou
                              user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],
                              env=e.ENV,cwd="/",check=True,text=True,stdout=subprocess.PIPE)
         assert json.loads(child.stdout)["capability"]=="off"
+        # Exercise the production runtime observer on this actual disposable
+        # installation, including the system interpreter/stdlib and ELF
+        # dependency closure. Fixture preparation selects the known hosted
+        # OS bytes; this is NOT a target-independent native approval.
+        paths=json.loads(subprocess.check_output([prefix/"bin/python","-I","-B","-c",
+            "import json,sys,sysconfig;from pathlib import Path;print(json.dumps(dict(stdlib=str(Path(sysconfig.get_path('stdlib')).resolve()),base=str(Path(sys._base_executable).resolve()))))"],text=True))
+        stdlib=Path(paths["stdlib"])
+        aliases={};native_files={paths["base"]}
+        for folder,dirs,names in os.walk(stdlib,followlinks=False):
+            for name in dirs:
+                assert not (Path(folder)/name).is_symlink(),"unsupported fixture stdlib directory alias"
+            for name in names:
+                file=Path(folder)/name
+                if file.is_symlink():
+                    target=file.resolve(strict=True)
+                    aliases[str(file)]=dict(link=os.readlink(file),target=str(target))
+                    if not target.is_relative_to(stdlib):native_files.add(str(target))
+        initial=e.inventory([prefix,stdlib],sorted(native_files),aliases)
+        # Resolve actual ELF dependency paths of this selected fixture's
+        # installed interpreter, wheel native modules and OS stdlib.
+        queue=[name for name,row in initial.items() if "link_target" not in row]
+        seen=set()
+        while queue:
+            name=queue.pop()
+            if name in seen:continue
+            seen.add(name)
+            with open(name,"rb") as stream:
+                if stream.read(4)!=b"\x7fELF":continue
+            hdr=e.command(["/usr/bin/readelf","-lW",name])
+            loader=re.findall(r"Requesting program interpreter: ([^\]]+)",hdr)
+            dynamic=e.command(["/usr/bin/readelf","-dW",name])
+            deps=e.command(["/usr/bin/ldd",name]) if loader or "(NEEDED)" in dynamic else ""
+            assert "not found" not in deps
+            links=list(loader)
+            for line in deps.splitlines():
+                m=re.search(r"(?:=>\s*)?(/[^\s]+)\s+\(0x",line)
+                if m:links.append(m[1])
+            for alias in links:
+                target=str(Path(alias).resolve(strict=True))
+                if target not in initial and target not in native_files:
+                    native_files.add(target);queue.append(target)
+        all_files=e.inventory([prefix,stdlib],sorted(native_files),aliases)
+        expected=root/"expected-inventory.json"
+        expected.write_bytes(e.canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in all_files.items()}))
+        def ref(path):return dict(path=str(path),sha256=e.sha(path.read_bytes()))
+        receipt_path=root/"aggregate-source-receipt.json"
+        shutil.copyfile(bundle/"aggregate-source-receipt.json",receipt_path)
+        cfg=dict(prefix=str(prefix),interpreter=str(prefix/"bin/python"),site=str(site),wheels=refs,
+            inventory=ref(expected),native_roots=[str(stdlib)],native_files=sorted(native_files),native_aliases=aliases,
+            manifest=ref(site/"zog/_release_manifest.json"),sources=receipt["sources"],source_receipt=ref(receipt_path),
+            launcher=str(prefix/"bin/root-control"))
+        report=e.runtime(cfg,{"project_path":runner.pw_dir+"/compiler-fixture"},
+            {"project_owner":{"uid":runner.pw_uid,"gid":runner.pw_gid,"supplementary":[]}})
+        assert report["capability"]=="off" and report["producer_import"]=="observed-under-selected-uid-gid"
+        print("AGGREGATE_COMPLETE_RUNTIME_PASS",len(report["inventory"]),len(report["elf"]),len(aliases))
         # Exercise exact PR48 descriptor consumption using a protected
         # synthetic summary; no installation or adoption authority implied.
         p=root/"evidence";p.mkdir(mode=0o755)
