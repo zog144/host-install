@@ -17,7 +17,8 @@ from zog.host_install import compiler_installation_evidence as e
 def root():
     if os.geteuid()!=0:
         pytest.skip("actual root-owned evidence fixture required")
-    d=Path(tempfile.mkdtemp(prefix="zog-evidence-",dir="/root"))
+    d=Path(tempfile.mkdtemp(prefix="zog-evidence-",dir="/var/lib"))
+    d.chmod(0o755)
     try:yield d
     finally:shutil.rmtree(d)
 
@@ -35,8 +36,12 @@ def setup(root):
                device_identity="device",mount_path="/",mount_root="/"),
                controller_peer=[1001,1001])
     selection=dict(schema=1,kind=e.SELECTION,host_id="fixture-host",installation_id="fixture-install",
-                   project_id="fixture-project",owner_selection=owner)
+                   project_id="fixture-project",owner_selection=owner,epoch="a"*32,
+                   current_installation=str(root/"current-installation.json"))
     ref=put(root/"selection.json",selection)
+    put(root/"current-installation.json",dict(schema=1,kind="zog-compiler-current-installation-v1",phase="current",
+        host_id=selection["host_id"],installation_id=selection["installation_id"],project_id=selection["project_id"],
+        boot_id=e.boot(),epoch=selection["epoch"],selection_sha256=ref["sha256"]))
     actual=root/"runtime";actual.mkdir()
     (actual/"executable").write_bytes(b"selected executable")
     (actual/"service").write_bytes(b"selected service")
@@ -45,7 +50,7 @@ def setup(root):
                 host_identity_reference="/run/host-install/identity-consumed.json",
                 host_public_fingerprint="2"*64,state_identity_reference="/etc/state-reference.json")
 
-    def observed(s):
+    def observed(s,digest):
         assert s==selection
         b=e.boot()
         measured=e.inventory([actual])
@@ -54,6 +59,7 @@ def setup(root):
         reports["runtime"]={"inventory":measured}
         reports["services"]={"process":{"runtime":"inactive-not-observed"}}
         reports["storage"]={"backing":backs}
+        reports["fence"]={"current_installation":e.current_installation(s,digest)}
         return b,record,backs,reports
 
     return ref,selection,actual,backing,observed
@@ -107,8 +113,8 @@ def test_report_tamper_missing_and_selection_change(root):
 
 def test_incomplete_readback_never_publishes(root):
     ref,s,actual,backing,observed=setup(root)
-    def incomplete(_):
-        b,i,backs,r=observed(s)
+    def incomplete(_,digest):
+        b,i,backs,r=observed(s,digest)
         del r["journal"]
         return b,i,backs,r
     with patch.object(e,"observe",incomplete):
@@ -154,3 +160,16 @@ def test_expected_inventory_compares_actual_file_bytes(root):
     p.write_bytes(b"original")
     (d/"extra").touch()
     with pytest.raises(e.Hold,match="incomplete or extra"):e.compare_inventory(e.inventory([d]),expected)
+
+
+def test_current_selection_withdrawal_and_same_byte_replacement(root):
+    ref,s,actual,backing,observed=setup(root)
+    with patch.object(e,"observe",observed):
+        d=e.collect(ref,root/"published")
+        current=root/"current-installation.json"
+        original=current.read_bytes()
+        current.rename(root/"withdrawn.json")
+        with pytest.raises(OSError):e.verify(ref,d)
+        # Restored bytes on a different inode are not the same selected epoch.
+        current.write_bytes(original);current.chmod(0o400)
+        with pytest.raises(e.Hold,match="stale installed"):e.verify(ref,d)

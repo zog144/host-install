@@ -17,6 +17,8 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -217,7 +219,16 @@ def account(ids):
     for key in ("passwd", "group"):
         rows = [line.partition(":")[2].split("#")[0].split()
                 for line in nss.splitlines() if line.startswith(key + ":")]
-        need(rows == [["files"]], "NSS enumeration not proven for non-files account source")
+        need(rows in ([["files"]], [["files", "systemd"]]), "NSS enumeration not proven for non-files account source")
+        # systemd dynamic identities are not reliably enumerable. Require
+        # the actual selected account to be a unique static local record.
+        key_path=Path("/etc/passwd" if key=="passwd" else "/etc/group")
+        wanted=uid if key=="passwd" else gid
+        name=u.pw_name if key=="passwd" else g.gr_name
+        records=[line.split(":") for line in key_path.read_text().splitlines() if line and not line.startswith("#")]
+        need(sum(len(r)>2 and r[2]==str(wanted) for r in records)==1
+             and sum(len(r)>2 and r[0]==name and r[2]==str(wanted) for r in records)==1
+             and not 61184<=wanted<=65519,"selected account is not a unique static local record")
     return dict(uid=uid, gid=gid, user=u.pw_name, group=g.gr_name, home=u.pw_dir,
                 shell=u.pw_shell, supplementary=sorted(set(os.getgrouplist(u.pw_name, gid))))
 
@@ -385,10 +396,17 @@ def wheel_closure(prefix, site, wheels, measured):
     return distributions
 
 
-def runtime(cfg):
+def runtime(cfg, owner, account_report):
     fields(cfg, "prefix interpreter site wheels inventory native_roots native_files manifest sources source_receipt launcher")
     prefix, interpreter, site = map(path, (cfg["prefix"], cfg["interpreter"], cfg["site"]))
     need(interpreter == prefix / "bin/python" and site.is_relative_to(prefix), "invalid selected runtime layout")
+    # Protect the I/O boundary: never include Project, STATE or generation
+    # payloads in the installed closure, nor allow a broad root scan.
+    project=path(owner["project_path"])
+    roots=[prefix,*map(path,cfg["native_roots"])]
+    need(all(p!=Path("/") and not p.is_relative_to(project) and not project.is_relative_to(p)
+             for p in roots) and all(p.name=="python3.12" for p in roots[1:]),"foreign runtime inventory root")
+    need(all(not path(p).is_relative_to(project) for p in cfg["native_files"]), "runtime file in Project")
     expected, _ = bound(cfg["inventory"])
     measured = inventory([prefix, *cfg["native_roots"]], cfg["native_files"])
     compare_inventory(measured, decode(expected))
@@ -409,6 +427,9 @@ def runtime(cfg):
     source=decode(source_raw)
     fields(source,"schema kind aggregate_base overlays sources aggregate_wheel")
     need(source["schema"]==1 and source["kind"]=="zog-compiler-aggregate-source-v1"
+         and source["aggregate_base"]["revision"]=="d47d86b363824c718d9c165124cb55bbed12e0f9"
+         and all(set(r)=={"revision","tree"} and re.fullmatch("[0-9a-f]{40}",r["tree"])
+                 for r in [source["aggregate_base"],*source["overlays"].values()])
          and source["sources"]==revisions and set(FIXED)<=set(source["overlays"])
          and all(source["overlays"][k]["revision"]==revisions[k] for k in source["overlays"])
          and source["aggregate_wheel"]==next(d["wheel"]["sha256"] for name,d in distributions.items() if name.startswith("zog-")),
@@ -418,14 +439,13 @@ def runtime(cfg):
     # caller-provided unverified ELF.
     elf = {}
     for name in measured:
-        if not Path(name).is_relative_to(prefix):
-            continue
         with open(name, "rb") as f:
             if f.read(4) != b"\x7fELF":
                 continue
         headers = command(["/usr/bin/readelf", "-lW", name])
         loader = re.findall(r"Requesting program interpreter: ([^\]]+)", headers)
-        dependencies = command(["/usr/bin/ldd", name])
+        dynamic=command(["/usr/bin/readelf","-dW",name])
+        dependencies=command(["/usr/bin/ldd",name]) if loader or "(NEEDED)" in dynamic else ""
         need("not found" not in dependencies, "unresolved ELF dependency")
         aliases = set(loader)
         for line in dependencies.splitlines():
@@ -469,16 +489,25 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,version=sys.ve
          "installed interpreter/import closure differs")
     need(observation["client_complete"] is False and observation["live_activation"] is False
          and observation["capability_complete"] is False, "unreviewed capability selection")
+    # Verify the exact producer can actually import and use the installed
+    # aggregate without root privileges or ambient source. This is not a
+    # service launch or socket-peer authentication.
+    a=account_report["project_owner"]
+    producer=subprocess.run([interpreter,"-I","-B","-c",probe],user=a["uid"],group=a["gid"],
+        extra_groups=a["supplementary"],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120,check=True)
+    need(decode(producer.stdout)==observation,"selected producer installed import differs")
     need(command([interpreter,"-I","-B","-m","pip","--isolated","check"]).strip()
          == "No broken requirements found.", "dependency closure differs")
     need(inventory([prefix,*cfg["native_roots"]],cfg["native_files"]) == measured, "runtime changed during probe")
     return dict(inventory=measured, distributions=distributions, manifest=manifest_row,
                 sources=revisions, source_receipt=source_row, elf=elf, observation=observation, capability="off",
+                producer_import="observed-under-selected-uid-gid",
                 pip_check="No broken requirements found.")
 
 
 def manager(cfg, runtime_cfg, measured, peer):
-    fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256")
+    fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256 journal_enabled")
     need(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", cfg["unit"]), "invalid service name")
     # Reuse the reviewed independent parser, loaded only after its selected
     # installed bytes and the runtime have been independently measured.
@@ -508,13 +537,26 @@ def manager(cfg, runtime_cfg, measured, peer):
     need(all(not raw[k] for k in ("ExecStartPost","ExecStop","ExecStopPost")), "unsupported extra service hooks")
     stable, _ = parser.normalize_effective({k:raw[k] for k in stable_keys}, stable_keys)
     need(sha(canonical(stable)) == hexdigest(cfg["expected_sha256"]), "effective service selection differs")
+    # Initial closed environment contract: no unknown environment files or
+    # command hooks. The exact socket and journal selection must agree with
+    # the loaded service, not merely match a self-consistent digest.
+    need(not stable["EnvironmentFiles"],"unsupported environment file in controller unit")
+    env={}
+    for setting in shlex.split(stable["Environment"]):
+        k,sep,v=setting.partition("=")
+        need(sep and k not in env and k in {"ROOT_CONTROL_SOCKET","ROOT_CONTROL_SOCKET_GID","ROOT_CONTROL_JOURNAL_BARRIER"},
+             "unsupported controller service environment")
+        env[k]=v
+    need(env.get("ROOT_CONTROL_SOCKET","/run/zog-root-control/socket")==cfg["socket"]
+         and env.get("ROOT_CONTROL_SOCKET_GID")==str(peer[1])
+         and (env.get("ROOT_CONTROL_JOURNAL_BARRIER")=="1")==cfg["journal_enabled"],"controller socket/journal environment differs")
     files = [bound(ref) for ref in cfg["files"]]
     expected_paths = [raw["FragmentPath"], *raw["DropInPaths"].split()]
     need([row["path"] for _,row in files] == expected_paths, "loaded fragment/drop-in selection differs")
     parser.verify_composed(files[0][0],[body for body,_ in files[1:]],stable)
     need(stable["ExecStart"][0]["path"] == runtime_cfg["launcher"], "loaded daemon launcher differs")
     shared, shared_row = bound(cfg["shared_config"])
-    need(shared_row["path"] == "/etc/zog/shared-execution.json"
+    need(shared_row["path"] == "/etc/zog/shared-execution.json" and shared_row["mode"]==0o600
          and decode(shared) == {"schema":"zog-shared-startup-v1","mode":"recovery"}, "shared recovery mode required")
     # Do not output service environment or argv; expected digest binds them.
     process = dict(state=raw["ActiveState"], substate=raw["SubState"], pid=int(raw["MainPID"]),
@@ -566,23 +608,59 @@ def manager(cfg, runtime_cfg, measured, peer):
         process.update(socket=dict(path=str(sock),inode=[st.st_dev,st.st_ino],uid=st.st_uid,gid=st.st_gid,
                                    mode=stat.S_IMODE(st.st_mode),kernel_inode=sockid),
                        runtime="active-manager-observed")
+    protected_dirs={}
+    for p in (Path("/var/lib/zog/shared-build-resources"),Path("/var/lib/zog/shared-build-approvals")):
+        fd=directory(p,True)
+        try:
+            st=os.fstat(fd)
+            need(stat.S_IMODE(st.st_mode)==0o700,"shared protected directory mode differs")
+            protected_dirs[str(p)]=dict(inode=[st.st_dev,st.st_ino],mount_id=mount_id(fd))
+        finally:os.close(fd)
     return dict(unit=cfg["unit"],systemd=252,effective_sha256=sha(canonical(stable)),files=[r for _,r in files],
+                protected_dirs=protected_dirs,journal_enabled=cfg["journal_enabled"],
                 parser=parser_row,shared_config=shared_row,process=process,
                 authenticated_controller_peer="not-observed")
 
 
-def journal(cfg):
+def journal(cfg, rt, sv, runtime_cfg):
     fields(cfg,"helper source build_receipt")
     _, row=bound(cfg["helper"])
     need(row["path"]=="/usr/libexec/zog/journal-wait" and row["mode"]&0o111, "wrong journal helper")
     _, source=bound(cfg["source"])
+    need(source["path"]==str(path(runtime_cfg["site"])/"zog/root_control/native/journal-wait.c")
+         and rt["inventory"].get(source["path"])==source,"installed journal helper source differs")
     raw, receipt=bound(cfg["build_receipt"])
     r=decode(raw)
     need(r==dict(schema=1,source_sha256=source["sha256"],executable_sha256=row["sha256"],
                  root_control_revision=FIXED["root-control"]), "journal build receipt differs")
     elf=command(["/usr/bin/readelf","-lW",row["path"]])
     need("INTERP" not in elf and "LOAD" in elf, "journal helper not static ELF")
-    return dict(helper=row,source=source,build_receipt=receipt,static=True,peer_pidfd="not-tested")
+    arch=command(["/usr/bin/readelf","-hW",row["path"]])
+    machine={"x86_64":"Advanced Micro Devices X86-64","aarch64":"AArch64"}.get(platform.machine())
+    need(machine is not None and any(l.split(":",1)[1].strip()==machine for l in arch.splitlines() if "Machine:" in l),"journal helper architecture differs")
+    broker=Path("/run/zog-journal-broker/socket")
+    broker_state=Path("/var/lib/zog/journal-barriers")
+    observed={"status":"not-running"}
+    if sv["process"]["runtime"]=="active-manager-observed" and sv["journal_enabled"]:
+        fd=directory(broker_state,True)
+        try:st=os.fstat(fd);observed["directory_inode"]=[st.st_dev,st.st_ino]
+        finally:os.close(fd)
+        st=broker.lstat();need(stat.S_ISSOCK(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o666,"journal broker socket differs")
+        matches=[l.split() for l in Path("/proc/net/unix").read_text().splitlines()[1:] if l.split()[-1]==str(broker)]
+        need(len(matches)==1 and matches[0][3]=="00010000","journal listener missing")
+        pid=sv["process"]["pid"]
+        need(any(os.readlink(fd)=="socket:["+matches[0][6]+"]" for fd in (Path("/proc")/str(pid)/"fd").iterdir()),"journal listener not held by daemon")
+        observed.update(status="active-manager-observed",socket_inode=[st.st_dev,st.st_ino],kernel_inode=matches[0][6])
+    else:need(not broker.exists() and not broker.is_symlink(),"unexpected journal broker socket")
+    supported=False
+    first,second=socket.socketpair()
+    with first,second:
+        # Local ephemeral socket, no controller RPC, no service action.
+        try:
+            pidfd=first.getsockopt(socket.SOL_SOCKET,77)
+            os.close(pidfd);supported=True
+        except OSError:pass
+    return dict(helper=row,source=source,build_receipt=receipt,static=True,peer_pidfd_supported=supported,broker=observed)
 
 
 def identity(cfg, selection, interpreter):
@@ -631,15 +709,27 @@ def identity(cfg, selection, interpreter):
                 state_identity_reference=state_row["path"]), dict(record=row,projection=projection_row,state=state_row)
 
 
-def observe(selection):
-    fields(selection,"schema kind host_id installation_id project_id owner_selection runtime services journal identity fence configs")
+def current_installation(selection, selected_digest):
+    p=path(selection["current_installation"])
+    need(p.name=="current-installation.json" and not p.is_relative_to(path(selection["owner_selection"]["project_path"])), "foreign current installation path")
+    raw,row=read(p)
+    need(decode(raw)==dict(schema=1,kind="zog-compiler-current-installation-v1",phase="current",
+        host_id=selection["host_id"],installation_id=selection["installation_id"],project_id=selection["project_id"],
+        boot_id=boot(),epoch=selection["epoch"],selection_sha256=selected_digest),"current installation withdrawn or changed")
+    return row
+
+
+def observe(selection, selected_digest):
+    fields(selection,"schema kind host_id installation_id project_id owner_selection runtime services journal identity fence configs current_installation epoch")
     need(selection["schema"]==1 and selection["kind"]==SELECTION, "foreign selection")
     for key in ("host_id","installation_id","project_id"):
         need(type(selection[key]) is str and 0<len(selection[key])<=256, "missing independent identity")
     owner=selection["owner_selection"]
     fields(owner,"project_path project_owner state_path state_backing controller_peer")
     need(os.geteuid()==os.getegid()==0, "trusted local root observer required")
+    need(type(selection["epoch"]) is str and bool(re.fullmatch("[0-9a-f]{32}",selection["epoch"])),"explicit installation epoch required")
     initial_boot=boot()
+    current=current_installation(selection,selected_digest)
     fence_raw,fence_row=bound(selection["fence"])
     fence=decode(fence_raw)
     fields(fence,"schema kind host_id project_id boot_id expires_at authority writer_exclusion")
@@ -658,17 +748,22 @@ def observe(selection):
          "selected producer/controller configuration differs")
     a=accounts(owner)
     st=storage(owner)
-    rt=runtime(selection["runtime"])
+    for ref in selection["configs"].values():
+        config_path=path(ref["path"])
+        access(config_path,pair(owner["project_owner"]),4)
+        for parent in config_path.parents:access(parent,pair(owner["project_owner"]),1)
+    rt=runtime(selection["runtime"],owner,a)
     sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]))
-    j=journal(selection["journal"])
+    j=journal(selection["journal"],rt,sv,selection["runtime"])
     ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
     need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
          and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]))==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
+         and current_installation(selection,selected_digest)==current
          and bound(selection["configs"]["provenance"])[1]==prov
          and bound(selection["configs"]["controller"])[1]==ctrl, "observation changed")
     return initial_boot,ir,st["backing"],dict(accounts=a,storage=st,runtime=rt,services=sv,journal=j,
-             identity=ident,fence=dict(reference=fence_row,external_fence_required=True,
+             identity=ident,fence=dict(reference=fence_row,current_installation=current,external_fence_required=True,
                                       provenance=prov,controller=ctrl))
 
 
@@ -712,7 +807,8 @@ def collect(ref, dest):
     fd=directory(dest.parent,True);os.close(fd)
     need(not dest.exists() and not dest.is_symlink(), "evidence destination already exists")
     need(not dest.is_relative_to(path(s["owner_selection"]["project_path"])), "evidence inside Project")
-    b,ir,backs,reports=observe(s)
+    for parent in dest.parents:access(parent,pair(s["owner_selection"]["project_owner"]),1)
+    b,ir,backs,reports=observe(s,ref["sha256"])
     temp=dest.parent/(".installation-evidence-"+uuid.uuid4().hex)
     temp.mkdir(mode=0o700)
     refs={}
@@ -734,6 +830,9 @@ def collect(ref, dest):
     temp.chmod(0o755)
     sync(temp)
     need(load_selection(ref)==s and boot()==b,"selection changed before publication")
+    # Recheck the exact current installation just before publishing; no
+    # stale pointer may be substituted between the observation and output.
+    need(current_installation(s,ref["sha256"])==reports["fence"]["current_installation"],"current selection changed before publication")
     publish_noreplace(temp,dest)
     sync(dest.parent)
     return dict(identity=s["installation_id"],evidence_path=str(dest/"summary.json"),evidence_sha256=sha(raw))
@@ -763,7 +862,7 @@ def verify(ref,descriptor):
         need(report==report_body(role,report["observation"],s,ref["sha256"],summary["boot_id"]),
              "report binding differs")
         saved[role]=report["observation"]
-    b,ir,backs,observed=observe(s)
+    b,ir,backs,observed=observe(s,ref["sha256"])
     need(b==summary["boot_id"] and ir==summary["installation_record"] and backs==summary["backing"]
          and observed==saved, "stale installed runtime, service, account or backing")
     need(bound(dict(path=descriptor["evidence_path"],sha256=descriptor["evidence_sha256"]),limit=SUMMARY_LIMIT)[0]==raw,
