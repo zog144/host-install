@@ -217,8 +217,7 @@ def account(ids):
     for key in ("passwd", "group"):
         rows = [line.partition(":")[2].split("#")[0].split()
                 for line in nss.splitlines() if line.startswith(key + ":")]
-        need(rows in ([["files"]], [["files", "systemd"]], [["files", "sss"]]) and
-             "sss" not in rows[0], "NSS account enumeration is not supported")
+        need(rows == [["files"]], "NSS enumeration not proven for non-files account source")
     return dict(uid=uid, gid=gid, user=u.pw_name, group=g.gr_name, home=u.pw_dir,
                 shell=u.pw_shell, supplementary=sorted(set(os.getgrouplist(u.pw_name, gid))))
 
@@ -387,7 +386,7 @@ def wheel_closure(prefix, site, wheels, measured):
 
 
 def runtime(cfg):
-    fields(cfg, "prefix interpreter site wheels inventory native_roots native_files manifest sources launcher")
+    fields(cfg, "prefix interpreter site wheels inventory native_roots native_files manifest sources source_receipt launcher")
     prefix, interpreter, site = map(path, (cfg["prefix"], cfg["interpreter"], cfg["site"]))
     need(interpreter == prefix / "bin/python" and site.is_relative_to(prefix), "invalid selected runtime layout")
     expected, _ = bound(cfg["inventory"])
@@ -406,6 +405,14 @@ def runtime(cfg):
     revisions = {c["program"]:c["revision"] for c in manifest["components"]}
     need(len(revisions) == len(manifest["components"]) and revisions == cfg["sources"]
          and all(revisions.get(k) == v for k,v in FIXED.items()), "aggregate component revision differs")
+    source_raw,source_row=bound(cfg["source_receipt"])
+    source=decode(source_raw)
+    fields(source,"schema kind aggregate_base overlays sources aggregate_wheel")
+    need(source["schema"]==1 and source["kind"]=="zog-compiler-aggregate-source-v1"
+         and source["sources"]==revisions and set(FIXED)<=set(source["overlays"])
+         and all(source["overlays"][k]["revision"]==revisions[k] for k in source["overlays"])
+         and source["aggregate_wheel"]==next(d["wheel"]["sha256"] for name,d in distributions.items() if name.startswith("zog-")),
+         "aggregate source receipt differs")
     # Check ELF interpreter and dependency resolution of each ELF in selected
     # runtime, after exact independent byte comparison. Never execute a
     # caller-provided unverified ELF.
@@ -466,17 +473,18 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,version=sys.ve
          == "No broken requirements found.", "dependency closure differs")
     need(inventory([prefix,*cfg["native_roots"]],cfg["native_files"]) == measured, "runtime changed during probe")
     return dict(inventory=measured, distributions=distributions, manifest=manifest_row,
-                sources=revisions, elf=elf, observation=observation, capability="off",
+                sources=revisions, source_receipt=source_row, elf=elf, observation=observation, capability="off",
                 pip_check="No broken requirements found.")
 
 
-def manager(cfg, runtime_cfg):
-    fields(cfg, "unit files properties expected_sha256 parser socket shared_config")
+def manager(cfg, runtime_cfg, measured, peer):
+    fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256")
     need(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", cfg["unit"]), "invalid service name")
     # Reuse the reviewed independent parser, loaded only after its selected
     # installed bytes and the runtime have been independently measured.
     parser_raw, parser_row = bound(cfg["parser"])
-    need(path(cfg["parser"]["path"]).is_relative_to(path(runtime_cfg["site"])), "foreign manager parser")
+    need(path(cfg["parser"]["path"])==path(runtime_cfg["site"])/"zog/host_deploy/fonts_systemd_command_identity.py"
+         and measured.get(parser_row["path"])==parser_row, "foreign manager parser")
     import importlib.util
     spec = importlib.util.spec_from_file_location("_reviewed_manager_parser", parser_row["path"])
     parser = importlib.util.module_from_spec(spec)
@@ -512,8 +520,10 @@ def manager(cfg, runtime_cfg):
     process = dict(state=raw["ActiveState"], substate=raw["SubState"], pid=int(raw["MainPID"]),
                    invocation=raw["InvocationID"], cgroup=raw["ControlGroup"])
     sock = path(cfg["socket"])
+    need(process["state"]==cfg["expected_state"],"selected service activation changed")
     if process["state"] == "inactive":
-        need(process["pid"] == 0 and process["substate"] == "dead" and not sock.exists(),
+        need(process["pid"] == 0 and process["substate"] == "dead" and not sock.exists()
+             and cfg["process_argv_sha256"] is None,
              "inactive service has process or socket")
         process["runtime"]="inactive-not-observed"
     else:
@@ -523,13 +533,32 @@ def manager(cfg, runtime_cfg):
         need(str((p/"exe").resolve(strict=True)) == runtime_cfg["interpreter"], "active executable differs")
         status = dict(line.split(":",1) for line in (p/"status").read_text().splitlines() if ":" in line)
         need(status["Uid"].split() == status["Gid"].split() == ["0"]*4, "daemon identity differs")
-        process.update(starttime=(p/"stat").read_text().rsplit(")",1)[1].split()[19],
+        exe_stat=(p/"exe").stat()
+        need([exe_stat.st_dev,exe_stat.st_ino]==measured[runtime_cfg["interpreter"]]["inode"]
+             and sha((p/"cmdline").read_bytes())==hexdigest(cfg["process_argv_sha256"]), "active interpreter inode/argv differs")
+        mapped={}
+        for line in (p/"maps").read_text().splitlines():
+            parts=line.split(None,5)
+            if len(parts)<6 or not parts[5].startswith("/"):
+                continue
+            name=parts[5]
+            need(not name.endswith(" (deleted)"),"active mapping deleted")
+            real=str(Path(name).resolve(strict=True))
+            # Require every file mapping in the selected closure, including
+            # non-executable portions of loaded libraries.
+            need(real in measured and int(parts[4])==measured[real]["inode"][1], "unmeasured active file mapping")
+            dev=parts[3].split(":")
+            need(os.makedev(int(dev[0],16),int(dev[1],16))==measured[real]["inode"][0],"active mapping device differs")
+            mapped[name]=real
+        process.update(mapped=dict(sorted(mapped.items())),starttime=(p/"stat").read_text().rsplit(")",1)[1].split()[19],
                        mount_namespace=os.readlink(p/"ns/mnt"),
                        executable=read(runtime_cfg["interpreter"],content=False)[1])
         need(process["mount_namespace"] == os.readlink("/proc/1/ns/mnt") == os.readlink("/proc/self/ns/mnt"),
              "controller mount namespace differs")
         st=sock.lstat()
         need(stat.S_ISSOCK(st.st_mode) and st.st_uid==0, "foreign controller socket")
+        access(sock,peer,2)
+        for parent in sock.parents:access(parent,peer,1)
         matches=[l.split() for l in Path("/proc/net/unix").read_text().splitlines()[1:] if l.split()[-1]==str(sock)]
         need(len(matches)==1 and matches[0][3]=="00010000", "missing unique listening socket")
         sockid=matches[0][6]
@@ -556,7 +585,7 @@ def journal(cfg):
     return dict(helper=row,source=source,build_receipt=receipt,static=True,peer_pidfd="not-tested")
 
 
-def identity(cfg, selection):
+def identity(cfg, selection, interpreter):
     fields(cfg,"record host_reference state_reference")
     raw, row=bound(cfg["record"])
     record=decode(raw)
@@ -587,6 +616,15 @@ def identity(cfg, selection):
         need(decode(state_raw)==dict(schema=1,installation_id=selection["installation_id"],
              state_volume_id=b["bootstrap"]["state"]["state_volume_id"],
              owner_selection=selection["owner_selection"]), "compiler/Host STATE association differs")
+        # Use the independently consumed public receipt to read the actual
+        # original key under its already installed service account, without
+        # running the mutating identity worker or exporting key material.
+        identity_path=b["bootstrap"]["state"]["identity_directory"]
+        probe="import json,sys;from zog.host_identify.initialization import load_existing;from zog.host_identify.signatures import fingerprint;print(fingerprint(load_existing(sys.argv[1],json.loads(sys.argv[2])).public_key()))"
+        key_report=subprocess.run([interpreter,"-I","-B","-c",probe,identity_path,json.dumps(p["receipt"])],
+            user=970,group=970,extra_groups=[972,973],env=ENV,cwd="/",stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30,check=True)
+        need(key_report.stdout.decode().strip()==p["receipt"]["fingerprint"],"actual consumed identity differs")
         c.recheck()
     return dict(path=row["path"],sha256=row["sha256"],record_id=record["record_id"],
                 host_identity_reference=projection_row["path"],host_public_fingerprint=p["receipt"]["fingerprint"],
@@ -621,11 +659,11 @@ def observe(selection):
     a=accounts(owner)
     st=storage(owner)
     rt=runtime(selection["runtime"])
-    sv=manager(selection["services"],selection["runtime"])
+    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]))
     j=journal(selection["journal"])
-    ir,ident=identity(selection["identity"],selection)
+    ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
     need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
-         and manager(selection["services"],selection["runtime"])==sv
+         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]))==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
          and bound(selection["configs"]["provenance"])[1]==prov
          and bound(selection["configs"]["controller"])[1]==ctrl, "observation changed")
@@ -756,7 +794,16 @@ def main(argv=None):
         print(json.dumps(result,sort_keys=True))
     except (Hold,OSError,ValueError,KeyError,TypeError,ImportError,subprocess.SubprocessError):
         # No environment, secret-bearing command line or key bytes in output.
-        print("HOLD: installation evidence missing, incompatible, changed or unverified",file=sys.stderr)
+        # Emit the fixed incompatibility reason where safe; do not expose
+        # arbitrary external command errors or secret-bearing values.
+        error=sys.exc_info()[1]
+        safe={"selected peer differs from in-process producer; no supported peer substitution",
+              "nonroot Box-control Project outside selected account home",
+              "explicit nonroot UID:GID pair required","numeric account reverse mapping differs",
+              "duplicate or incomplete account enumeration","NSS enumeration not proven for non-files account source",
+              "selected Project owner differs","selected service activation changed","unreviewed capability selection"}
+        reason=str(error) if type(error) is Hold and str(error) in safe else "installation evidence missing, incompatible, changed or unverified"
+        print("HOLD: "+reason,file=sys.stderr)
         return 2
     return 0
 
