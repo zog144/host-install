@@ -381,10 +381,24 @@ def wheel_closure(prefix, site, wheels, measured):
                     continue
                 data = z.read(name)
                 need(rows[name] == (record_hash(data), str(len(data))), "wheel RECORD hash differs")
-                # Initial aggregate wheelhouse has no relocated .data payload.
-                need(".data/" not in name, "unsupported relocated wheel payload")
-                need(name in installed and measured[str(site / name)]["sha256"] == sha(data),
-                     "installed wheel member differs")
+                # Wheel spread phase: account for the exact installed
+                # destination; never accept a relocated payload merely
+                # because its digest appears somewhere in the venv.
+                relative=name
+                if name.startswith(dist.removesuffix(".dist-info")+".data/"):
+                    _,scheme,tail=name.split("/",2)
+                    need(scheme in ("purelib","platlib","data","scripts") and tail,
+                         "unsupported relocated wheel scheme: "+scheme)
+                    destination={"purelib":site,"platlib":site,"data":prefix,"scripts":prefix/"bin"}[scheme]/tail
+                    relative=os.path.relpath(destination,site)
+                    # pip rewrites the wheel's literal #!python placeholder
+                    # to the exact final-prefix executable. No other byte
+                    # substitution is admitted.
+                    if scheme=="scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
+                        data=b"#!"+os.fsencode(prefix/"bin/python")+b"\n"+data.split(b"\n",1)[1]
+                destination=(site/relative).resolve(strict=True)
+                need(relative in installed and measured[str(destination)]["sha256"] == sha(data),
+                     "installed wheel member differs: "+name)
             distributions[dist] = dict(wheel=wheel, record=installed_row, members=len(installed))
     need({p.name for p in site.glob("*.dist-info")} == set(distributions), "extra or missing installed distribution")
     for p in site.rglob("*"):
