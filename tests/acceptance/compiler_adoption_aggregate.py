@@ -361,6 +361,33 @@ print('AGGREGATE_NONROOT_DESCRIPTOR_PASS')
                         root,runner.pw_dir,str(runner.pw_uid),str(runner.pw_gid),
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],
                         env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted"),check=True,cwd="/")
+        # Reuse the independently accepted corrected PR50 fixture against
+        # the installed aggregate (not a source producer). Disable upstream
+        # pytest pythonpath configuration, which would inject src/.
+        # The fixture exercises A -> B -> reapproval -> C and the new
+        # inherited-edge regressions using its existing hosted controller.
+        corrected=r"""
+import sys
+from pathlib import Path
+sys.path.append(sys.argv[1])
+sys.path.append(sys.argv[2])
+import pytest
+from zog.image_build import compiler_extension,generation_provenance,portable_adoption
+from zog.build_record import model
+modules=(compiler_extension,generation_provenance,portable_adoption,model)
+assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
+assert 'current_assembly' in __import__('inspect').signature(compiler_extension.local_records).parameters
+status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
+    sys.argv[2]+'/test_compiler_extension.py::test_compiler_descendant_real_compile_link_reapproval_and_next_input'])
+assert status==0, status
+assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
+print('AGGREGATE_CORRECTED_PR50_INHERITED_EDGE_AND_DESCENDANT_PASS',flush=True)
+"""
+        subprocess.run([prefix/"bin/python","-I","-B","-c",corrected,pytest_site,
+                        Path(__file__).resolve().parents[2]/"companions/image-build/tests"],
+                        user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],
+                        env=dict(e.ENV,ZOG_REAL_COMPILER_FIXTURE="1",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),
+                        check=True,cwd="/",timeout=300)
         # Change an installed module and attempt to bless it with a forged
         # RECORD: original archive comparison must still reject.
         module=site/"zog/image_build/portable_authority.py"
