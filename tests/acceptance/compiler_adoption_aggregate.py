@@ -180,14 +180,29 @@ print('AGGREGATE_ENABLED_CONFIG_NO_GRANT_REFUSED')
 """
             print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",code,str(sock),runner.pw_dir+"/compiler-fixture"],
                  user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],env=e.ENV,cwd="/",text=True).strip())
-            # The real static helper must actually connect to the selected
-            # real broker. Unregistered token is intentionally refused.
+            # Original PR65 helper runs in the guest, not on the host.
+            # Reproduce the exact two read-only bind destinations in a
+            # private mount namespace and chroot; no host /run/zog-journal
+            # alias or changed helper path. Unknown token must fail closed.
             assert Path("/run/zog-journal-broker/socket").is_socket()
-            helper=subprocess.run(["/usr/bin/strace","-e","trace=connect",str(fixed[1]),"0"*64],
-                 user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],env=e.ENV,cwd="/",
-                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=10)
-            assert helper.returncode==75 and '/run/zog-journal-broker/socket' in helper.stderr and '= 0' in helper.stderr,helper.stderr
-            print("AGGREGATE_STATIC_HELPER_ACTUAL_BROKER_REFUSAL_PASS")
+            guest=root/"guest"
+            (guest/"run/zog-journal").mkdir(parents=True)
+            # Existing target for the nested read-only file bind in this
+            # disposable broker directory, never on the actual Host.
+            (fixed[4]/"wait").touch()
+            mount_script=r"""
+mount --bind "$1" "$2/run/zog-journal"
+mount -o remount,bind,ro "$2/run/zog-journal"
+mount --bind "$3" "$2/run/zog-journal/wait"
+mount -o remount,bind,ro "$2/run/zog-journal/wait"
+exec /usr/sbin/chroot --userspec="$4:$5" --groups="" "$2" /run/zog-journal/wait "$6"
+"""
+            helper=subprocess.run(["/usr/bin/strace","-f","-e","trace=connect","/usr/bin/unshare",
+                 "--mount","--propagation","private","/bin/sh","-eu","-c",mount_script,"sh",
+                 str(fixed[4]),str(guest),str(fixed[1]),str(runner.pw_uid),str(runner.pw_gid),"0"*64],
+                 env=e.ENV,cwd="/",stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=15)
+            assert helper.returncode==75 and '/run/zog-journal/socket' in helper.stderr and '= 0' in helper.stderr,helper.stderr
+            print("AGGREGATE_STATIC_HELPER_GUEST_BROKER_REFUSAL_PASS")
 
         finally:
             daemon.terminate();daemon.wait(timeout=10)
