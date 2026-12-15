@@ -20,14 +20,14 @@ import tomllib
 BASE="d47d86b363824c718d9c165124cb55bbed12e0f9"
 PINS={
  "image-build":"6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
- "box-control":"de44fc95945bb957bc3799f784bdf36679b16117",
- "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032",
+ "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+ "root-control":"bac830f48c2b65c39f4b376245c2f74bacdbdb01",
  "build-record":"c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
- "host-deploy":"09bd7c939a3598c06e1ea6d29718c6c1aae29dae",
+ "host-deploy":"98b4655c3c385a7a8e7a10371f2034924b871cf9",
  "host-identify":"59dbc181f54c6ac29ee5eb1f83b6f322fb73c037",
 }
-VERSION="0.1.0+compiler.adoption"
-ENTRY='host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"'
+VERSION="0.1.0+compiler.compatible"
+ENTRY='host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"\nhost-deploy-compiler-adoption-authority = "zog.host_deploy.compiler_adoption_authority:main"\nhost-install-compiler-verify-current = "zog.host_install.compiler_current_verifier:main"'
 
 
 def need(ok,msg):
@@ -120,7 +120,7 @@ def assemble(base,companions,host_install,revision,output):
         text=text.replace(old,new)
     meta.write_text(text)
     # Verify the original source gate is NOT rewritten.
-    need("CLIENT_COMPLETE = False" in (source/"src/zog/box_control/shared_builds.py").read_text()
+    need("CLIENT_COMPLETE = True" in (source/"src/zog/box_control/shared_builds.py").read_text()
          and "LIVE_ACTIVATION = False" in (source/"src/zog/root_control/shared_compilation.py").read_text(),
          "unexpected installed capability source")
     wheelhouse=output/"wheels";wheelhouse.mkdir()
@@ -131,6 +131,10 @@ def assemble(base,companions,host_install,revision,output):
     receipt=dict(schema=1,kind="zog-compiler-aggregate-source-v1",aggregate_base=baseline,
                  overlays=overlays,sources={k:v["revision"] for k,v in components.items()},
                  aggregate_wheel=hashlib.sha256(wheels[0].read_bytes()).hexdigest())
+    helper=output/"journal-wait"
+    source_file=source/"src/zog/root_control/native/journal-wait.c"
+    subprocess.run(["gcc","-static","-O2","-Wall","-Wextra","-Werror","-o",str(helper),str(source_file)],check=True)
+    (output/"journal-build-receipt.json").write_text(json.dumps(dict(schema=1,source_sha256=hashlib.sha256(source_file.read_bytes()).hexdigest(),executable_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),root_control_revision=PINS["root-control"]),sort_keys=True)+"\n")
     (output/"aggregate-source-receipt.json").write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
     print("AGGREGATE_SOURCE_CANDIDATE",wheels[0].name,receipt["aggregate_wheel"],len(list(wheelhouse.glob("*.whl"))))
 

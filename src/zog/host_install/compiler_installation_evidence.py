@@ -38,6 +38,13 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
          "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72"}
 
 
+COMPATIBLE = dict(FIXED, **{"box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+    "root-control":"bac830f48c2b65c39f4b376245c2f74bacdbdb01", "host-deploy":"98b4655c3c385a7a8e7a10371f2034924b871cf9"})
+
+def compatible(sources):
+    return all(sources.get(k)==v for k,v in COMPATIBLE.items())
+
+
 class Hold(ValueError):
     pass
 
@@ -480,7 +487,7 @@ def runtime(cfg, owner, account_report):
     need(manifest["distribution"] == "zog", "not an aggregate manifest")
     revisions = {c["program"]:c["revision"] for c in manifest["components"]}
     need(len(revisions) == len(manifest["components"]) and revisions == cfg["sources"]
-         and all(revisions.get(k) == v for k,v in FIXED.items()), "aggregate component revision differs")
+         and (compatible(revisions) or all(revisions.get(k) == v for k,v in FIXED.items())), "aggregate component revision differs")
     source_raw,source_row=bound(cfg["source_receipt"])
     source=decode(source_raw)
     fields(source,"schema kind aggregate_base overlays sources aggregate_wheel")
@@ -488,7 +495,7 @@ def runtime(cfg, owner, account_report):
          and source["aggregate_base"]["revision"]=="d47d86b363824c718d9c165124cb55bbed12e0f9"
          and all(set(r)=={"revision","tree"} and re.fullmatch("[0-9a-f]{40}",r["tree"])
                  for r in [source["aggregate_base"],*source["overlays"].values()])
-         and source["sources"]==revisions and set(FIXED)<=set(source["overlays"])
+         and source["sources"]==revisions and set(COMPATIBLE if compatible(revisions) else FIXED)<=set(source["overlays"])
          and all(source["overlays"][k]["revision"]==revisions[k] for k in source["overlays"])
          and source["aggregate_wheel"]==next(d["wheel"]["sha256"] for name,d in distributions.items() if name.startswith("zog-")),
          "aggregate source receipt differs")
@@ -548,21 +555,21 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executabl
                  any(Path(p).is_relative_to(root) for root in cfg["native_roots"]) or
                  (p.endswith(".zip") and not Path(p).exists())) for p in observation["sys_path"]),
          "installed interpreter/import closure differs")
-    need(observation["client_complete"] is False and observation["live_activation"] is False
+    need(observation["client_complete"] is compatible(revisions) and observation["live_activation"] is False
          and observation["capability_complete"] is False, "unreviewed capability selection")
     # Verify the exact producer can actually import and use the installed
     # aggregate without root privileges or ambient source. This is not a
     # service launch or socket-peer authentication.
     a=account_report["project_owner"]
     producer=subprocess.run([interpreter,"-I","-B","-c",probe],user=a["uid"],group=a["gid"],
-        extra_groups=a["supplementary"],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
+        extra_groups=[] if compatible(revisions) else a["supplementary"],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120,check=True)
     need(decode(producer.stdout)==observation,"selected producer installed import differs")
     need(command([interpreter,"-I","-B","-m","pip","--isolated","check"]).strip()
          == "No broken requirements found.", "dependency closure differs")
     need(inventory([prefix,*cfg["native_roots"]],cfg["native_files"],cfg["native_aliases"]) == measured, "runtime changed during probe")
     return dict(inventory=measured, distributions=distributions, manifest=manifest_row,
-                sources=revisions, source_receipt=source_row, elf=elf, observation=observation, capability="off",
+                sources=revisions, source_receipt=source_row, elf=elf, observation=observation, capability="client-capable" if compatible(revisions) else "off",
                 producer_import="observed-under-selected-uid-gid",
                 pip_check="No broken requirements found.")
 
@@ -598,14 +605,48 @@ print(json.dumps(dict(peer=[os.geteuid(),os.getegid()],server=list(observed),ope
     return observed
 
 
-def manager(cfg, runtime_cfg, measured, peer, groups):
+def probe_shared_mode(interpreter,sock,server_pid,peer,project):
+    """Prove the running dispatcher reached enabled mode, not only disk config.
+
+    Both an exact no-grant refusal and the exact shared capability response
+    establish the same mode observation. The grant remains separately owned.
+    """
+    program=r"""
+import json,os,socket,struct,sys,time
+from zog.box_control.root_protocol import encode,decode
+from zog.box_control.shared_protocol import CAPABILITIES
+uid,gid,pid=int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4])
+assert os.getresuid()==(uid,uid,uid) and os.getresgid()==(gid,gid,gid)
+assert not os.getgroups()
+assert os.readlink('/proc/self/ns/user')==sys.argv[6]
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+    s.settimeout(5);s.connect(sys.argv[1])
+    assert struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))==(pid,0,0)
+    s.sendall(encode(dict(operation='shared_compilation_capabilities',
+        project_root=sys.argv[5],shared_contract='zog-shared-compilation-v1')))
+    r=decode(s,deadline=time.monotonic()+5)
+assert r=={'ok':True,'result':CAPABILITIES} or (r.get('ok') is False and r.get('error')=='no selected shared Project/peer grant'),r
+print(json.dumps(dict(mode='enabled-dispatch-observed',grant_authorized=False)))
+"""
+    ns=os.readlink("/proc/self/ns/user")
+    need(ns==os.readlink("/proc/1/ns/user")==os.readlink(f"/proc/{server_pid}/ns/user"),"controller user namespace differs")
+    result=subprocess.run([interpreter,"-I","-B","-c",program,str(sock),str(peer[0]),str(peer[1]),str(server_pid),str(project),ns],
+        user=peer[0],group=peer[1],extra_groups=[],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15,check=True)
+    observed=decode(result.stdout)
+    need(observed==dict(mode="enabled-dispatch-observed",grant_authorized=False),"active shared mode differs")
+    return observed
+
+
+def manager(cfg, runtime_cfg, measured, peer, groups, project=None):
     fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256 journal_enabled peer_probe")
     need(type(cfg["peer_probe"]) is bool and type(cfg["journal_enabled"]) is bool,"explicit boolean service observations required")
     need(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", cfg["unit"]), "invalid service name")
     # Reuse the reviewed independent parser, loaded only after its selected
     # installed bytes and the runtime have been independently measured.
     parser_raw, parser_row = bound(cfg["parser"])
-    need(path(cfg["parser"]["path"])==path(runtime_cfg["site"])/"zog/host_deploy/fonts_systemd_command_identity.py"
+    parser_module="zog/host_install/compiler_systemd_command_identity.py" if compatible(runtime_cfg["sources"]) else "zog/host_deploy/fonts_systemd_command_identity.py"
+    need(path(cfg["parser"]["path"])==path(runtime_cfg["site"])/parser_module
          and measured.get(parser_row["path"])==parser_row, "foreign manager parser")
     import importlib.util
     spec = importlib.util.spec_from_file_location("_reviewed_manager_parser", parser_row["path"])
@@ -657,8 +698,10 @@ def manager(cfg, runtime_cfg, measured, peer, groups):
     need(cmd["path"]==expected[0] and shlex.split(cmd["argv"])==expected
          and cmd["flags"]=={"ignore_errors":"no","flags":""}, "loaded daemon launcher differs or is not isolated")
     shared, shared_row = bound(cfg["shared_config"])
+    mode=decode(shared).get("mode")
     need(shared_row["path"] == "/etc/zog/shared-execution.json" and shared_row["mode"]==0o600
-         and decode(shared) == {"schema":"zog-shared-startup-v1","mode":"recovery"}, "shared recovery mode required")
+         and decode(shared) == {"schema":"zog-shared-startup-v1","mode":mode}
+         and (mode=="recovery" or mode=="enabled" and compatible(runtime_cfg["sources"]) and cfg["journal_enabled"]), "unsupported selected shared mode")
     # Do not output service environment or argv; expected digest binds them.
     process = dict(state=raw["ActiveState"], substate=raw["SubState"], pid=int(raw["MainPID"]),
                    invocation=raw["InvocationID"], cgroup=raw["ControlGroup"])
@@ -717,9 +760,13 @@ def manager(cfg, runtime_cfg, measured, peer, groups):
                                    mode=stat.S_IMODE(st.st_mode),kernel_inode=sockid),
                        runtime="active-manager-observed")
     transport=None
+    live_shared=None
     if cfg["peer_probe"]:
         need(process["runtime"]=="active-manager-observed","peer probe requires active manager-observed service")
-        transport=probe_peer(runtime_cfg["interpreter"],sock,process["pid"],peer,groups)
+        transport=probe_peer(runtime_cfg["interpreter"],sock,process["pid"],peer,[] if compatible(runtime_cfg["sources"]) else groups)
+    if mode=="enabled" and process["runtime"]=="active-manager-observed":
+        need(transport is not None and project is not None,"active enabled mode requires selected peer observation")
+        live_shared=probe_shared_mode(runtime_cfg["interpreter"],sock,process["pid"],peer,project)
     protected_dirs={}
     for p in (Path("/var/lib/zog/shared-build-resources"),Path("/var/lib/zog/shared-build-approvals")):
         fd=directory(p,True)
@@ -729,7 +776,7 @@ def manager(cfg, runtime_cfg, measured, peer, groups):
             protected_dirs[str(p)]=dict(inode=[st.st_dev,st.st_ino],mount_id=mount_id(fd))
         finally:os.close(fd)
     return dict(unit=cfg["unit"],systemd=252,effective_sha256=sha(canonical(stable)),files=[r for _,r in files],
-                protected_dirs=protected_dirs,journal_enabled=cfg["journal_enabled"],
+                protected_dirs=protected_dirs,journal_enabled=cfg["journal_enabled"],shared_mode=mode,live_shared=live_shared,
                 parser=parser_row,shared_config=shared_row,process=process,
                 authenticated_controller_peer="transport-only" if transport is not None else "not-observed",
                 transport_peer=transport,execution_peer_authorized=False)
@@ -745,7 +792,7 @@ def journal(cfg, rt, sv, runtime_cfg):
     raw, receipt=bound(cfg["build_receipt"])
     r=decode(raw)
     need(r==dict(schema=1,source_sha256=source["sha256"],executable_sha256=row["sha256"],
-                 root_control_revision=FIXED["root-control"]), "journal build receipt differs")
+                 root_control_revision=runtime_cfg["sources"]["root-control"]), "journal build receipt differs")
     elf=command(["/usr/bin/readelf","-lW",row["path"]])
     need("INTERP" not in elf and "LOAD" in elf, "journal helper not static ELF")
     arch=command(["/usr/bin/readelf","-hW",row["path"]])
@@ -866,11 +913,11 @@ def observe(selection, selected_digest):
         access(config_path,pair(owner["project_owner"]),4)
         for parent in config_path.parents:access(parent,pair(owner["project_owner"]),1)
     rt=runtime(selection["runtime"],owner,a)
-    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"])
+    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])
     j=journal(selection["journal"],rt,sv,selection["runtime"])
     ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
     need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
-         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"])==sv
+         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
          and current_installation(selection,selected_digest)==current
          and bound(selection["configs"]["provenance"])[1]==prov
@@ -986,6 +1033,11 @@ def verify(ref,descriptor):
          and load_selection(ref)==s and current_installation(s,ref["sha256"])==saved["fence"]["current_installation"],
          "summary or selected installation changed")
     return dict(status="current-installation-observation",service=observed["services"]["process"]["runtime"],
+                shared_mode=observed["services"].get("shared_mode","recovery"),
+                live_shared=observed["services"].get("live_shared"),
+                client_capability=observed["runtime"].get("capability","off"),
+                journal_broker=observed["journal"].get("broker",{}).get("status","not-running"),
+                peer_pidfd_supported=observed["journal"].get("peer_pidfd_supported",False),
                 authenticated_controller_peer=observed["services"].get("authenticated_controller_peer","not-observed"),execution_authorized=False,
                 grant_authorized=False,native_compiler_accepted=False)
 
