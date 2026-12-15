@@ -1,0 +1,205 @@
+"""Installed additive plan and launcher invocation, disposable CI only.
+
+Fixture preparation uses PR50's existing synthetic source-custody helpers;
+the actual planning and refusal subprocesses execute the installed aggregate
+under -I -B, without injected sources or monkeypatches. No positive native
+freshness, grant, actual compiler execution or adoption authority is asserted.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from zog.host_install import compiler_installation_evidence as e
+from zog.host_deploy import compiler_adoption_authority as a
+from zog.image_build.metadata import identity
+
+
+def put(directory, name, value):
+    p=directory/name
+    p.write_bytes(e.canonical(value))
+    return p
+
+
+def fixture(work, protected, tests, pytest_site):
+    # Test-only helper imports, never inherited by the actual CLI.
+    sys.path.extend([str(tests),str(pytest_site)])
+    from test_provenance import Scenario
+    from test_generation_provenance import promoted_fixture
+    from test_compiler_extension import write_recipes
+    from zog.image_build import ImageBuild
+    from zog.image_build.runner import BoxControlRunner,BuildExecutionResult
+    from zog.image_build.integrity import DEVELOPMENT
+    from zog.image_build.portable_generation import export
+    from zog.image_build.portable_import import import_generation
+    from zog.image_build.portable_adoption import inspect_adoption
+    from zog.image_build.portable_authority import _boot
+    # Metadata-only stand-in for a complete GCC closure. PR50 separately
+    # proves real C compilation; these bytes must never be executed.
+    base=work/"compiler-layout";base.mkdir()
+    for name in ("usr/bin/gcc","usr/bin/cc","usr/bin/as","usr/bin/ld",
+                 "usr/include/stdio.h","usr/lib/gcc/cc1","usr/lib/gcc/collect2",
+                 "usr/lib/libc.so.6","usr/lib/libc.so","usr/lib/libgcc.a",
+                 "usr/lib/crt1.o","lib64/ld-linux-x86-64.so.2"):
+        p=base/name;p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(b"fixture metadata only; not executable");p.chmod(0o644)
+    source=Scenario(work/"origin")
+    (source.builder.package_dir/"fixture/produce-manifest.py").write_text(
+        repr(dict(trees=["usr","lib64"],required=["usr/bin/gcc","usr/include/stdio.h"])))
+    def prepare_output(req):
+        if req.command[-1]=="install":shutil.copytree(base,req.output,dirs_exist_ok=True)
+        return BuildExecutionResult("fixture","origin-"+req.command[-1],0,True,"journal")
+    source.builder=ImageBuild(package_dir=source.builder.package_dir,state_dir=source.builder.state,
+        provenance=source.provenance,runner=BoxControlRunner(execute=prepare_output),integrity_policy=DEVELOPMENT)
+    selected=source.builder.ensure(["fixture"],toolchain=promoted_fixture(source))
+    project=work/"project";project.mkdir()
+    state=project/"state";state.mkdir()
+    package,prov=write_recipes(project,state)
+    owner=[os.geteuid(),os.getegid()]
+    importer=ImageBuild(package_dir=package,state_dir=state,provenance=prov,integrity_policy=DEVELOPMENT)
+    envelope=work/"transfer"
+    with tempfile.TemporaryFile() as stream:
+        transfer=export(source.builder,selected.generation,envelope,stream,source_owner=tuple(owner))
+        stream.seek(0)
+        import_generation(importer,envelope,stream,expected_id=transfer["transfer_id"],
+            expected_source=["host-a","project-a"],destination_owner=tuple(owner))
+    generation=selected.generation
+    target=state/"image-build/generations"/generation
+    def publish(name,value):
+        stage=put(work,"stage-"+name,value);p=protected/name
+        subprocess.run(["sudo","-n","install","-o","root","-g","root","-m","0444",stage,p],check=True)
+        return dict(path=str(p),sha256=e.sha(p.read_bytes()))
+    reports={}
+    for role in e.ROLES:
+        r=publish(role+".json",{"fixture_only":True,"role":role})
+        reports[role]=dict(r,size=Path(r["path"]).stat().st_size)
+    record=publish("installed-record.json",{"fixture_only":True})
+    backing={k:e.backing(p)[0] for k,p in (("project",project),("state",state))}
+    owner_selection=dict(project_path=str(project),state_path=str(state),project_owner=owner,controller_peer=owner,
+        state_backing=dict(backend="root-directory",filesystem_uuid="fixture",partition_uuid="fixture",device_identity="fixture",mount_path="/",mount_root="/"))
+    summary=publish("installation.json",dict(schema=1,kind=e.KIND,host_id="host-b",installation_id="fixture-only",
+        project_id="project-b",purpose="ordinary-compiler-input",observed_at=int(time.time()),boot_id=_boot(),
+        architecture=platform.machine(),selection_sha256="1"*64,owner_selection=owner_selection,
+        installation_record=dict(record,record_id="fixture",host_identity_reference=record["path"],
+          host_public_fingerprint="2"*64,state_identity_reference=record["path"]),
+        backing=backing,reports=reports,result="observed-matches-selected-installation",
+        execution_authorized=False,grant_authorized=False,native_compiler_accepted=False))
+    desc=dict(identity="fixture-only",evidence_path=summary["path"],evidence_sha256=summary["sha256"])
+    subject=inspect_adoption(importer,generation,expected_transfer_id=transfer["transfer_id"],
+        destination_owner=tuple(owner),controller_peer=tuple(owner),installation=desc)
+    approval=dict(schema=1,kind="portable-generation-adoption-approval-v1",subject=subject,authority="disposable fixture")
+    selector=dict(schema=1,kind=a.KIND,phase="pending",boot_id=_boot(),state_path=str(state),package_dir=str(package),
+        selection=dict(generation=generation,approval_id=identity(approval)),installation=desc,
+        approval=publish("approval.json",approval),provenance_config=publish("provenance.json",prov.configuration()),
+        controller_config=publish("controller.json",dict(project_root=str(project),socket_path=str(work/"absent-controller.sock"),
+            startup_timeout_seconds=10,execution_timeout_seconds=10,termination_grace_seconds=5,wait_timeout_seconds=1,
+            transport_timeout_seconds=10,resource_limits={"thread-count-maximum":32,"memory-maximum-bytes":1073741824})))
+    publish("current.json",selector)
+    common=[sys.executable,"-I","-B","-m","zog.image_build","--package-dir",str(package),"--state-dir",str(state),
+            "--protected-adoption-selection",str(protected/"current.json"),"--provenance-config",selector["provenance_config"]["path"],
+            "--controller-config",selector["controller_config"]["path"],"--integrity-policy","development","--compilation-environment","shared"]
+    # Actual installed CLI adoption of explicitly synthetic fixture only.
+    receipt=json.loads(subprocess.check_output([*common,"generation-adopt",generation,"--approval",selector["approval"]["path"],
+        "--expected-approval-id",selector["selection"]["approval_id"]],env=a.ENV,cwd="/",text=True))
+    selector["phase"]="current";publish("current.json",selector)
+    put(work,"fixture.json",dict(selector=selector,approval=approval,receipt=receipt,target=str(target),owner_selection=owner_selection))
+
+
+def resume_fixture(work, protected, plan_path):
+    from zog.image_build import ImageBuild
+    from zog.image_build.configuration import configured_runner
+    from zog.image_build.provenance import Provenance
+    from zog.image_build.portable_authority import CurrentSelection
+    from zog.image_build.filesystem import inventory
+    info=json.loads((work/"fixture.json").read_bytes());s=info["selector"]
+    plan=json.loads(plan_path.read_bytes())
+    current=CurrentSelection(protected/"current.json",state=s["state_path"],package_dir=s["package_dir"],
+        provenance_path=s["provenance_config"]["path"],controller_path=s["controller_config"]["path"])
+    b=ImageBuild(package_dir=s["package_dir"],state_dir=s["state_path"],integrity_policy="development",
+        compilation_environment="shared",provenance=Provenance.from_configuration(s["state_path"],current.provenance),
+        runner=configured_runner(s["controller_config"]["path"],s["state_path"]),
+        compiler_adoption=s["selection"],adoption_authority=current,extend_compiler=True)
+    pid=plan["opening"]["pipeline_id"]
+    d=Path(s["state_path"])/"image-build/pipelines"/pid
+    d.mkdir(parents=True)
+    shutil.copytree(s["package_dir"],d/"package")
+    # Deliberately inert fixture record: mismatch must fail before any
+    # continuation or controller contact. Never attempt matching resume.
+    put(d,"pipeline.json",dict(schema=1,pipeline_id=pid,operation="image",selection=info["target"],
+        arguments={"targets":["alpha"]},recipes=inventory(d/"package"),policy=b._policy(),
+        status="prepared",attempts={},compiler_lineage=plan["compiler_lineage"],adopted_open_plan=plan,
+        shared_open_plan=plan["opening"]))
+    assert b._policy()["extend_compiler"] is True
+
+
+def main():
+    assert os.geteuid()==0 and os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+    root,home=map(Path,sys.argv[1:3]);uid,gid=map(int,sys.argv[3:5]);tests,pytest_site=map(Path,sys.argv[5:7])
+    work=Path(tempfile.mkdtemp(prefix="compiler-extension-fixture-",dir=home));os.chown(work,uid,gid)
+    protected=root/"extension-authority";protected.mkdir(mode=0o755)
+    def child(*args):
+        return subprocess.run([sys.executable,"-I","-B",__file__,*map(str,args)],user=uid,group=gid,extra_groups=[],env=a.ENV,cwd="/",check=True)
+    try:
+        child("fixture",work,protected,tests,pytest_site)
+        info=json.loads((work/"fixture.json").read_bytes());s=info["selector"]
+        journal=dict(decision=dict(interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
+            owner_selection=info["owner_selection"],approval=info["approval"]),receipt=identity(info["receipt"]))
+        auth=a.Authority(protected)
+        generation=s["selection"]["generation"]
+        def plan_for(extend):
+            result=auth.producer(journal,s,["plan-shared",info["target"],"alpha"],capture=True,extend_compiler=extend)
+            plan=json.loads(result.stdout)
+            assert auth.check_plan(journal,s,a.canonical(plan))==plan
+            assert plan.get("extend_compiler",False) is extend
+            return plan
+        def reject(raw,reason):
+            try:auth.check_plan(journal,s,a.canonical(raw))
+            except a.AuthorityError as exc:assert reason in str(exc),str(exc)
+            else:raise AssertionError("invalid extension plan accepted")
+        with auth.locked():
+            ordinary,extended=plan_for(False),plan_for(True)
+            assert set(ordinary)=={"schema","nonce","compiler_lineage","opening"}
+            assert set(extended["opening"])==set(ordinary["opening"]) and "extend_compiler" not in extended["opening"]
+            assert all(ordinary["opening"][k]!=extended["opening"][k] for k in ("pipeline_id","attempt_id","root_id"))
+            for bad in (False,0,1,None,"true"):
+                reject(dict(extended,extend_compiler=bad),"explicit true")
+            reject({k:v for k,v in extended.items() if k!="extend_compiler"},"opening identity differs")
+            reject(dict(ordinary,extend_compiler=True),"opening identity differs")
+            print("AGGREGATE_PR50_PR72_ACTUAL_INSTALLED_PLAN_PASS",flush=True)
+            for plan,extend in ((ordinary,False),(extended,True)):
+                raw=a.canonical(plan);p=protected/(a.digest(raw)+".plan.json")
+                p.write_bytes(raw);p.chmod(0o444)
+                try:auth.producer(journal,s,["build",info["target"],"alpha","--shared-open-plan",str(p)],
+                    capture=True,extend_compiler=not extend)
+                except subprocess.CalledProcessError as exc:
+                    assert b"adopted shared opening requires exact prospective plan" in exc.stderr,exc.stderr
+                else:raise AssertionError("mismatched build policy reached execution")
+                assert not (Path(s["state_path"])/"image-build/pipelines"/plan["opening"]["pipeline_id"]).exists()
+                if extend:extended_path=p
+            child("resume-fixture",work,protected,extended_path)
+            before=(Path(s["state_path"])/"image-build/pipelines"/extended["opening"]["pipeline_id"]/"pipeline.json").read_bytes()
+            try:auth.producer(journal,s,["resume",extended["opening"]["pipeline_id"]],capture=True,extend_compiler=False)
+            except subprocess.CalledProcessError as exc:
+                assert b"pipeline execution policy changed" in exc.stderr,exc.stderr
+            else:raise AssertionError("mismatched resume policy reached execution")
+            assert (Path(s["state_path"])/"image-build/pipelines"/extended["opening"]["pipeline_id"]/"pipeline.json").read_bytes()==before
+            assert not (work/"absent-controller.sock").exists()
+            print("AGGREGATE_PR50_PR72_POLICY_MISMATCH_NO_EXECUTION_PASS",flush=True)
+        for op in ("plan-shared","build","resume"):
+            out=subprocess.check_output([sys.executable,"-I","-B","-m","zog.host_deploy.compiler_adoption_authority",op,"--help"],text=True)
+            assert "--extend-compiler" in out
+        print("AGGREGATE_PR72_INSTALLED_CLI_FLAG_PASS",flush=True)
+    finally:
+        shutil.rmtree(work);shutil.rmtree(protected)
+
+
+if __name__=="__main__":
+    if sys.argv[1]=="fixture":fixture(*map(Path,sys.argv[2:6]))
+    elif sys.argv[1]=="resume-fixture":resume_fixture(*map(Path,sys.argv[2:5]))
+    else:main()

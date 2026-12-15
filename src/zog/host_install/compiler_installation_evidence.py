@@ -38,8 +38,8 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
          "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72"}
 
 
-COMPATIBLE = dict(FIXED, **{"image-build":"edfa7bde8524c9fe2c9b4c38faed992da81f65b0", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-    "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032", "host-deploy":"c293b9108b219b0a0f1b6db16d7f091910d0813b"})
+COMPATIBLE = dict(FIXED, **{"image-build":"752afd7b0750048b765f29f83b7390e85fa9b520", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+    "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032", "host-deploy":"158ada917e8ad690010e27aa4c1202989bd172b1"})
 
 def compatible(sources):
     return all(sources.get(k)==v for k,v in COMPATIBLE.items())
@@ -927,7 +927,7 @@ def current_installation(selection, selected_digest):
 
 
 def configured_runner_observation(selection, account):
-    """Construct the actual installed PR49 runner under PR71 credentials.
+    """Construct the actual installed PR50 runner under PR71 credentials.
 
     Read-only: no build, controller command, lock acquisition or STATE
     initialization. The selected provenance/controller bytes are already
