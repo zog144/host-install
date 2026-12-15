@@ -1,7 +1,7 @@
 name: Compiler destination installation evidence
 on:
   push:
-    branches: [regular/compiler-compatible-aggregate-20261215]
+    branches: [regular/compiler-reconciled-aggregate-20261215]
   pull_request:
     paths:
       - src/zog/host_install/compiler_installation_evidence.py
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: 6f4496d9887ecb8b6d56b6db7a09e98b6835b628
+          ref: edfa7bde8524c9fe2c9b4c38faed992da81f65b0
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/root-control
-          ref: bac830f48c2b65c39f4b376245c2f74bacdbdb01
+          ref: 6d75a571bb3cc87d4d7fb026ee7405966f122032
           path: companions/root-control
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/host-deploy
-          ref: 98b4655c3c385a7a8e7a10371f2034924b871cf9
+          ref: c293b9108b219b0a0f1b6db16d7f091910d0813b
           path: companions/host-deploy
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -91,9 +91,10 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/adoption-candidate"
           sha256sum aggregate-source-receipt.json journal-wait journal-build-receipt.json wheels/*.whl > SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: compiler-adoption-aggregate-offline-candidate
+          name: compiler-reconciled-aggregate-offline-candidate
           path: |
             ${{ runner.temp }}/adoption-candidate/wheels
             ${{ runner.temp }}/adoption-candidate/aggregate-source-receipt.json

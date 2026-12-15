@@ -38,8 +38,8 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
          "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72"}
 
 
-COMPATIBLE = dict(FIXED, **{"box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-    "root-control":"bac830f48c2b65c39f4b376245c2f74bacdbdb01", "host-deploy":"98b4655c3c385a7a8e7a10371f2034924b871cf9"})
+COMPATIBLE = dict(FIXED, **{"image-build":"edfa7bde8524c9fe2c9b4c38faed992da81f65b0", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+    "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032", "host-deploy":"c293b9108b219b0a0f1b6db16d7f091910d0813b"})
 
 def compatible(sources):
     return all(sources.get(k)==v for k,v in COMPATIBLE.items())
@@ -269,7 +269,51 @@ def device_matches(expected,serial,model):
     return serial==expected
 
 
-def storage(owner):
+def host_state_source(mount_root):
+    """Interpret the explicitly selected mount root, never choose a directory.
+
+    The actual Host-install STATE root stays root:root. The compiler may use
+    a separately owner-selected, existing top-level directory of that
+    filesystem, bound at canonical Project/state. No creation or chmod.
+    """
+    from .state_contract import ACCOUNTS
+    need(type(mount_root) is str and mount_root.startswith("/") and
+         str(Path(mount_root))==mount_root and len(Path(mount_root).parts)==2
+         and not Path(mount_root).name.startswith(".") and
+         Path(mount_root).name not in ACCOUNTS["users"],
+         "select a separate compiler directory on physical /state, not the protected Host STATE root")
+    return Path("/state")/Path(mount_root).name
+
+
+def check_host_state_alias(owner, logical, logical_row):
+    selected=owner["state_backing"]
+    need(selected["backend"]=="dedicated-filesystem" and
+         selected["mount_path"]==owner["state_path"],"selected compiler STATE must be a dedicated-filesystem bind at Project/state")
+    source=host_state_source(selected["mount_root"])
+    physical, physical_row=backing("/state")
+    source_backing, source_row=backing(source)
+    # Same physical filesystem, exact selected source directory and
+    # distinct logical bind mount. No path alias/symlink substitution.
+    def rw(row):
+        return "rw" in row[5].split(",") and "rw" in row[row.index("-")+3].split(",")
+    need(physical_row[4]=="/state" and physical_row[3]=="/"
+         and physical["fstype"]=="ext4" and rw(physical_row)
+         and physical["mount_id"]==source_backing["mount_id"]
+         and source_row==physical_row
+         and logical_row[4]==owner["state_path"] and logical["root"]==logical_row[3]
+         and unescape(logical["root"])==selected["mount_root"]
+         and logical["mount_id"]!=physical["mount_id"]
+         and all(logical[k]==source_backing[k] for k in ("inode","major_minor","source","fstype","boot_id"))
+         and all(logical[k]==physical[k] for k in ("major_minor","source","fstype","boot_id"))
+         and rw(logical_row),
+         "logical compiler STATE does not bind the exact selected physical /state directory")
+    st=source.lstat()
+    need(stat.S_ISDIR(st.st_mode) and [st.st_uid,st.st_gid]==owner["project_owner"],
+         "physical compiler directory owner differs")
+    return dict(physical=physical,source=source_backing,logical=logical)
+
+
+def storage(owner, *, host_state=False):
     fields(owner["state_backing"], "backend filesystem_uuid partition_uuid device_identity mount_path mount_root")
     expected = owner["state_backing"]
     project, _ = backing(owner["project_path"])
@@ -281,7 +325,7 @@ def storage(owner):
     need(str(point) == expected["mount_path"] and unescape(row[3]) == expected["mount_root"],
          "selected mount differs")
     if expected["backend"] == "dedicated-filesystem":
-        need(point!=Path("/") and path(owner["state_path"]).is_relative_to(point) and row[3]=="/", "dedicated STATE mount differs")
+        need(point!=Path("/") and path(owner["state_path"]).is_relative_to(point) and (row[3]=="/" or host_state), "dedicated STATE mount differs")
     else:
         need(expected["backend"] == "root-directory" and point == Path("/")
              and row[3] == "/" and project["mount_id"] == state["mount_id"],
@@ -311,8 +355,11 @@ def storage(owner):
              "nested Project mount")
     need(backing(owner["project_path"])[0] == project and backing(owner["state_path"])[0] == state,
          "Project or STATE changed")
-    return dict(backing=dict(project=project, state=state), mount_options=row[5],
+    report=dict(backing=dict(project=project, state=state), mount_options=row[5],
                 super_options=row[sep+3], device=dev, namespace=os.readlink("/proc/self/ns/mnt"))
+    if host_state:
+        report["physical_state_alias"]=check_host_state_alias(owner,state,row)
+    return report
 
 
 def inventory(roots, singles=(), aliases=None):
@@ -879,6 +926,67 @@ def current_installation(selection, selected_digest):
     return row
 
 
+def configured_runner_observation(selection, account):
+    """Construct the actual installed PR49 runner under PR71 credentials.
+
+    Read-only: no build, controller command, lock acquisition or STATE
+    initialization. The selected provenance/controller bytes are already
+    independently bound and the actual numeric owner is not substituted.
+    """
+    program=r"""
+import json,os,sys
+from pathlib import Path
+from zog.image_build.configuration import configured_runner
+from zog.image_build.portable_authority import protected_bytes
+assert os.getresuid()==(int(sys.argv[3]),)*3
+assert os.getresgid()==(int(sys.argv[4]),)*3 and not os.getgroups()
+raw=json.loads(protected_bytes(sys.argv[1]))
+runner=configured_runner(sys.argv[1],sys.argv[2])
+control=runner.execute.control
+control.project.require_state_allowed()
+assert str(control.project.path)==raw['project_root']
+assert str(control.project.state_dir)==sys.argv[2]
+assert str(control.systemd_transport.socket_path)==raw['socket_path']
+assert runner.timeout==raw['execution_timeout_seconds']
+print(json.dumps(dict(project=str(control.project.path),state=str(control.project.state_dir),
+    socket=str(control.systemd_transport.socket_path),peer=[os.geteuid(),os.getegid()],
+    timeout=runner.timeout,controller=runner.execute.configuration()),sort_keys=True))
+"""
+    owner=selection["owner_selection"]
+    result=subprocess.run([selection["runtime"]["interpreter"],"-I","-B","-c",program,
+         selection["configs"]["controller"]["path"],owner["state_path"],str(account["uid"]),str(account["gid"])],
+         user=account["uid"],group=account["gid"],extra_groups=[],env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},
+         cwd="/",stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30,check=True)
+    observed=decode(result.stdout)
+    need(observed["project"]==owner["project_path"] and observed["state"]==owner["state_path"]
+         and observed["peer"]==owner["controller_peer"] and observed["socket"]==selection["services"]["socket"],
+         "configured installed producer route differs")
+    return observed
+
+
+def current_response(observed):
+    """Exact PR71 direct verifier response; never project a recovery PASS
+    into active execution admission. Detailed mode and capability facts
+    remain in the immutable seven reports and are reobserved before here.
+    """
+    svc=observed["services"]
+    state=svc["process"]["runtime"]
+    peer=svc.get("authenticated_controller_peer","not-observed")
+    if state=="active-manager-observed":
+        need(svc.get("shared_mode")=="enabled"
+             and observed["runtime"].get("capability")=="client-capable"
+             and svc.get("live_shared")==dict(mode="enabled-dispatch-observed",grant_authorized=False)
+             and peer=="transport-only"
+             and observed["journal"].get("broker",{}).get("status")=="active-manager-observed"
+             and observed["journal"].get("peer_pidfd_supported") is True,
+             "native enabled manager/journal/transport evidence required")
+    else:
+        need(state=="inactive-not-observed" and peer=="not-observed","unsupported service observation")
+    return dict(status="current-installation-observation",service=state,
+        authenticated_controller_peer=peer,execution_authorized=False,
+        grant_authorized=False,native_compiler_accepted=False)
+
+
 def observe(selection, selected_digest):
     fields(selection,"schema kind host_id installation_id project_id owner_selection runtime services journal identity fence configs current_installation epoch")
     need(selection["schema"]==1 and selection["kind"]==SELECTION, "foreign selection")
@@ -907,16 +1015,19 @@ def observe(selection, selected_digest):
          and c["project_root"]==owner["project_path"] and c["socket_path"]==selection["services"]["socket"],
          "selected producer/controller configuration differs")
     a=accounts(owner)
-    st=storage(owner)
+    host_state=compatible(selection["runtime"]["sources"])
+    st=storage(owner,host_state=host_state)
     for ref in selection["configs"].values():
         config_path=path(ref["path"])
         access(config_path,pair(owner["project_owner"]),4)
         for parent in config_path.parents:access(parent,pair(owner["project_owner"]),1)
     rt=runtime(selection["runtime"],owner,a)
+    if compatible(selection["runtime"]["sources"]):
+        rt["configured_runner"]=configured_runner_observation(selection, a["project_owner"])
     sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])
     j=journal(selection["journal"],rt,sv,selection["runtime"])
     ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
-    need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
+    need(boot()==initial_boot and accounts(owner)==a and storage(owner,host_state=host_state)==st
          and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
          and current_installation(selection,selected_digest)==current
@@ -1032,14 +1143,7 @@ def verify(ref,descriptor):
     need(bound(dict(path=descriptor["evidence_path"],sha256=descriptor["evidence_sha256"]),limit=SUMMARY_LIMIT)[0]==raw
          and load_selection(ref)==s and current_installation(s,ref["sha256"])==saved["fence"]["current_installation"],
          "summary or selected installation changed")
-    return dict(status="current-installation-observation",service=observed["services"]["process"]["runtime"],
-                shared_mode=observed["services"].get("shared_mode","recovery"),
-                live_shared=observed["services"].get("live_shared"),
-                client_capability=observed["runtime"].get("capability","off"),
-                journal_broker=observed["journal"].get("broker",{}).get("status","not-running"),
-                peer_pidfd_supported=observed["journal"].get("peer_pidfd_supported",False),
-                authenticated_controller_peer=observed["services"].get("authenticated_controller_peer","not-observed"),execution_authorized=False,
-                grant_authorized=False,native_compiler_accepted=False)
+    return current_response(observed)
 
 
 def inventory_candidate(ref,dest):
@@ -1097,7 +1201,11 @@ def main(argv=None):
               "nonroot Box-control Project outside selected account home",
               "explicit nonroot UID:GID pair required","numeric account reverse mapping differs",
               "duplicate or incomplete account enumeration","NSS enumeration not proven for non-files account source",
-              "selected Project owner differs","selected service activation changed","unreviewed capability selection"}
+              "selected Project owner differs","selected service activation changed","unreviewed capability selection",
+              "external observation fence missing or expired","native enabled manager/journal/transport evidence required",
+              "select a separate compiler directory on physical /state, not the protected Host STATE root",
+              "selected compiler STATE must be a dedicated-filesystem bind at Project/state",
+              "logical compiler STATE does not bind the exact selected physical /state directory","physical compiler directory owner differs"}
         reason=str(error) if type(error) is Hold and str(error) in safe else "installation evidence missing, incompatible, changed or unverified"
         print("HOLD: "+reason,file=sys.stderr)
         return 2

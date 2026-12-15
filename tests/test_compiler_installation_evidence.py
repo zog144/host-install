@@ -180,3 +180,56 @@ def test_exact_owner_device_mapping():
     assert not e.device_matches("vol-0123","vol0123","other")
     assert not e.device_matches("vol-0123","vol4567","Amazon Elastic Block Store")
     assert e.device_matches("local-serial","local-serial","other")
+
+
+def test_direct_verifier_response_requires_actual_enabled_observations():
+    # Unit test of response projection, not a successful native attestation.
+    observed={"runtime":{"capability":"client-capable"},
+              "services":{"process":{"runtime":"active-manager-observed"},
+                  "shared_mode":"enabled","authenticated_controller_peer":"transport-only",
+                  "live_shared":{"mode":"enabled-dispatch-observed","grant_authorized":False}},
+              "journal":{"broker":{"status":"active-manager-observed"},"peer_pidfd_supported":True}}
+    assert e.current_response(observed)==dict(status="current-installation-observation",
+        service="active-manager-observed",authenticated_controller_peer="transport-only",
+        execution_authorized=False,grant_authorized=False,native_compiler_accepted=False)
+    import copy
+    for role,key,bad in (("runtime","capability","off"),("services","shared_mode","recovery"),
+        ("services","authenticated_controller_peer","not-observed"),("services","live_shared",None),
+        ("journal","broker",{"status":"not-running"}),("journal","peer_pidfd_supported",False)):
+        wrong=copy.deepcopy(observed);wrong[role][key]=bad
+        with pytest.raises(e.Hold,match="native enabled"):e.current_response(wrong)
+    observed["services"]={"process":{"runtime":"inactive-not-observed"}}
+    assert e.current_response(observed)["service"]=="inactive-not-observed"
+    assert e.current_response(observed)["authenticated_controller_peer"]=="not-observed"
+
+
+def test_reconciled_profile_refuses_old_producer_or_publisher():
+    assert e.compatible(e.COMPATIBLE)
+    for k in ("image-build","host-deploy"):
+        other=dict(e.COMPATIBLE);other[k]="0"*40
+        assert not e.compatible(other)
+
+
+def test_physical_state_source_does_not_choose_or_expose_protected_root():
+    assert e.host_state_source("/explicit-fixture")==Path("/state/explicit-fixture")
+    for bad in ("/","/host-discover","/box-control","/nested/subdir","/../x","/.zog-state.json","relative"):
+        with pytest.raises(e.Hold,match="select a separate"):e.host_state_source(bad)
+
+
+def test_physical_state_mapping_requires_same_selected_inode(monkeypatch):
+    # Pure validation against synthetic mount observations; real destination
+    # filesystem identity must still be read from the native kernel.
+    from types import SimpleNamespace
+    owner=dict(state_path="/home/fixture/project/state",project_owner=[1001,1001],
+        state_backing=dict(backend="dedicated-filesystem",mount_path="/home/fixture/project/state",mount_root="/explicit-fixture"))
+    base=dict(major_minor="8:1",source="/dev/example",fstype="ext4",boot_id="boot")
+    physical=dict(base,path="/state",inode=[1,10],mount_id=100,root="/")
+    source=dict(base,path="/state/explicit-fixture",inode=[1,11],mount_id=100,root="/")
+    logical=dict(base,path=owner["state_path"],inode=[1,11],mount_id=101,root="/explicit-fixture")
+    physrow=["100","1","8:1","/","/state","rw","-","ext4","/dev/example","rw"]
+    logicalrow=["101","1","8:1","/explicit-fixture",owner["state_path"],"rw","-","ext4","/dev/example","rw"]
+    monkeypatch.setattr(e,"backing",lambda p:(physical,physrow) if str(p)=="/state" else (source,physrow))
+    monkeypatch.setattr(Path,"lstat",lambda p:SimpleNamespace(st_uid=1001,st_gid=1001,st_mode=0o40700))
+    assert e.check_host_state_alias(owner,logical,logicalrow)["source"]==source
+    for change in (dict(inode=[1,12]),dict(mount_id=100),dict(major_minor="8:2"),dict(boot_id="old")):
+        with pytest.raises(e.Hold,match="exact selected physical"):e.check_host_state_alias(owner,dict(logical,**change),logicalrow)
