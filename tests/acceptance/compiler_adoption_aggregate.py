@@ -289,13 +289,13 @@ try:
     assert pending['provenance_config']==configs['provenance'] and pending['controller_config']==configs['controller']
     # Actual nonroot PR49 CurrentSelection checks the publisher's exact
     # selector/config paths and digest. Synthetic subject is not adoption.
-    readback=r"""import sys
+    readback=r'''import sys
 from zog.image_build.portable_authority import CurrentSelection
 s=CurrentSelection(sys.argv[1],state=sys.argv[2],package_dir=sys.argv[3],
     provenance_path=sys.argv[4],controller_path=sys.argv[5])
 assert s.recheck(phase='pending')['approval_id']==sys.argv[6]
 print('AGGREGATE_PR49_PROTECTED_SELECTOR_PASS')
-"""
+'''
     import subprocess
     print(subprocess.check_output([sys.executable,'-I','-B','-c',readback,str(auth.current),owner['state_path'],
         str(project/'package'),configs['provenance']['path'],configs['controller']['path'],decision['approval_id']],
