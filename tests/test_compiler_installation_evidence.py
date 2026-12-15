@@ -180,3 +180,31 @@ def test_exact_owner_device_mapping():
     assert not e.device_matches("vol-0123","vol0123","other")
     assert not e.device_matches("vol-0123","vol4567","Amazon Elastic Block Store")
     assert e.device_matches("local-serial","local-serial","other")
+
+
+def test_direct_verifier_response_requires_actual_enabled_observations():
+    # Unit test of response projection, not a successful native attestation.
+    observed={"runtime":{"capability":"client-capable"},
+              "services":{"process":{"runtime":"active-manager-observed"},
+                  "shared_mode":"enabled","authenticated_controller_peer":"transport-only",
+                  "live_shared":{"mode":"enabled-dispatch-observed","grant_authorized":False}},
+              "journal":{"broker":{"status":"active-manager-observed"},"peer_pidfd_supported":True}}
+    assert e.current_response(observed)==dict(status="current-installation-observation",
+        service="active-manager-observed",authenticated_controller_peer="transport-only",
+        execution_authorized=False,grant_authorized=False,native_compiler_accepted=False)
+    import copy
+    for role,key,bad in (("runtime","capability","off"),("services","shared_mode","recovery"),
+        ("services","authenticated_controller_peer","not-observed"),("services","live_shared",None),
+        ("journal","broker",{"status":"not-running"}),("journal","peer_pidfd_supported",False)):
+        wrong=copy.deepcopy(observed);wrong[role][key]=bad
+        with pytest.raises(e.Hold,match="native enabled"):e.current_response(wrong)
+    observed["services"]={"process":{"runtime":"inactive-not-observed"}}
+    assert e.current_response(observed)["service"]=="inactive-not-observed"
+    assert e.current_response(observed)["authenticated_controller_peer"]=="not-observed"
+
+
+def test_reconciled_profile_refuses_old_producer_or_publisher():
+    assert e.compatible(e.COMPATIBLE)
+    for k in ("image-build","host-deploy"):
+        other=dict(e.COMPATIBLE);other[k]="0"*40
+        assert not e.compatible(other)

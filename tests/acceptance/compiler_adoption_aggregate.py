@@ -47,7 +47,7 @@ def main():
 import importlib.metadata as md, json,sys
 from pathlib import Path
 from zog.image_build import portable_authority
-from zog.host_install import compiler_installation_evidence,compiler_current_verifier
+from zog.host_install import compiler_installation_evidence
 from zog.host_deploy import compiler_adoption_authority
 from zog.box_control.shared_builds import CLIENT_COMPLETE
 from zog.root_control.shared_compilation import LIVE_ACTIVATION
@@ -59,8 +59,10 @@ assert eps['host-install-compiler-installation-inspect']=='zog.host_install.comp
 assert eps['root-control']=='zog.root_control.daemon:main'
 assert eps['image-build']=='zog.image_build.__main__:main'
 assert eps['host-deploy-compiler-adoption-authority']=='zog.host_deploy.compiler_adoption_authority:main'
-assert eps['host-install-compiler-verify-current']=='zog.host_install.compiler_current_verifier:main'
-assert all(Path(m.__file__).is_relative_to(Path(sys.prefix)) for m in (portable_authority,compiler_installation_evidence,compiler_current_verifier,compiler_adoption_authority))
+assert 'host-install-compiler-verify-current' not in eps
+import importlib.util
+assert importlib.util.find_spec('zog.host_install.compiler_current_verifier') is None
+assert all(Path(m.__file__).is_relative_to(Path(sys.prefix)) for m in (portable_authority,compiler_installation_evidence,compiler_adoption_authority))
 print(json.dumps(dict(distribution=d.version,capability='client-capable',installed=True,source_override=False)))
 """
         print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",script],text=True).strip())
@@ -193,25 +195,29 @@ print('AGGREGATE_ENABLED_CONFIG_NO_GRANT_REFUSED')
             for p in fixed[:6]:
                 if p.is_dir():shutil.rmtree(p)
                 elif p.exists():p.unlink()
-        # Exercise the actual fixed publisher/verifier port through the
-        # installed entry point and inherited authority lease. A deliberately
-        # expired observation fence is a real refusal, never simulated PASS.
+        # Exercise the actual PR71 direct verifier with a separately installed
+        # observer of the same independently selected wheel bytes. No bridge,
+        # no mocked PASS. The expired fence must refuse under the real lease.
         # The actual 252/identity/STATE acceptance remains native Work.
         fixed[6].mkdir(mode=0o755)
         try:
-            bridge=r"""import json,sys
-from zog.host_install.compiler_current_verifier import stage_wrapper
-print(json.dumps(stage_wrapper(sys.executable,sys.argv[1])))
-"""
-            wrapper=json.loads(subprocess.check_output([prefix/"bin/python","-I","-B","-c",bridge,str(fixed[7])],text=True))
+            observer=root/"observer"
+            subprocess.run(["/usr/bin/python3.12","-I","-B","-m","venv","--copies","--without-pip",observer],check=True)
+            if (observer/"lib64").is_symlink():
+                assert os.readlink(observer/"lib64")=="lib";(observer/"lib64").unlink()
+            subprocess.run([sys.executable,"-I","-B","-m","pip","--python",observer/"bin/python",
+                        "--isolated","install","--no-index","--no-compile",*sorted(wheelhouse.glob("*.whl"))],check=True)
+            observer_module=observer/"lib/python3.12/site-packages/zog/host_install/compiler_installation_evidence.py"
+            assert observer_module.read_bytes()==(site/"zog/host_install/compiler_installation_evidence.py").read_bytes()
+            verifier=dict(interpreter=ref(observer/"bin/python"),module=ref(observer_module))
             code=r"""
 import json,os,sys,time,platform
 from pathlib import Path
 from zog.host_install import compiler_installation_evidence as e
 from zog.host_deploy import compiler_adoption_authority as a
-from zog.host_install import compiler_current_verifier as v
 root=Path(sys.argv[1]);cfg=json.loads(sys.argv[2]);uid,gid=map(int,sys.argv[3:5]);home=Path(sys.argv[5])
 verifier=json.loads(sys.argv[6])
+assert verifier['interpreter']['path']!=sys.executable
 project=home/'compiler-fixture'
 assert not project.exists()
 project.mkdir();os.chown(project,uid,gid)
@@ -232,17 +238,24 @@ try:
         project_id='fixture-project',boot_id=e.boot(),expires_at=0,authority='disposable refusal fixture',writer_exclusion=True))
     selection=dict(schema=1,kind=e.SELECTION,host_id='fixture-host',project_id='fixture-project',installation_id='fixture-install',
         owner_selection=owner,runtime=cfg,services={'socket':ctrl['socket_path']},journal={},identity={},configs=configs,
-        fence=fence,epoch='a'*32,current_installation=str(v.ROOT/'current-installation.json'))
-    selected=put(v.SELECTION,selection)
-    current=put(v.ROOT/'current-installation.json',dict(schema=1,kind='zog-compiler-current-installation-v1',phase='current',
-        host_id=selection['host_id'],installation_id=selection['installation_id'],project_id=selection['project_id'],
-        boot_id=e.boot(),epoch=selection['epoch'],selection_sha256=selected['sha256']))
+        fence=fence,epoch='a'*32,current_installation=str(a.ROOT/'current-installation.json'))
+    selected=put(root/'installation-selection.json',selection)
+    auth=a.Authority()
+    pointer=auth.select_installation(selected['path'],selected['sha256'])
+    assert pointer['selection_sha256']==selected['sha256']
+    assert e.current_installation(selection,selected['sha256'])['path']==str(auth.current_installation)
+    # Prove the actual PR49 configured runner reads this exact controller path
+    # under the real nonroot primary identities, with no RPC or build.
+    configured=e.configured_runner_observation(selection,{'uid':uid,'gid':gid})
+    assert configured['state']==owner['state_path'] and configured['peer']==[uid,gid]
+    print('AGGREGATE_PR49_CONFIGURED_RUNNER_PASS')
     evidence=root/'bridge-evidence';evidence.mkdir(mode=0o755)
     reports={}
     for role in e.ROLES:
         r=put(evidence/(role+'.json'),e.report_body(role,{'fixture_only':True},selection,selected['sha256'],e.boot()))
         reports[role]=dict(r,size=Path(r['path']).stat().st_size)
     record=put(root/'fixture-record.json',{'fixture_only':True})
+    record=dict(record,record_id='fixture-record',host_identity_reference=str(root/'fixture-record.json'),host_public_fingerprint='3'*64,state_identity_reference=str(root/'fixture-record.json'))
     backing={key:e.backing(owner[key+'_path'])[0] for key in ('project','state')}
     summary=put(evidence/'summary.json',dict(schema=1,kind=e.KIND,host_id=selection['host_id'],installation_id=selection['installation_id'],
         project_id=selection['project_id'],purpose='ordinary-compiler-input',observed_at=int(time.time()),boot_id=e.boot(),
@@ -256,10 +269,10 @@ try:
     approval=dict(schema=1,kind='portable-generation-adoption-approval-v1',authority='disposable refusal fixture',subject=subject)
     decision=dict(schema=1,kind='zog-compiler-adoption-owner-decision-v1',source_scope=subject['source_scope'],transfer_id=subject['transfer_id'],
         destination_scope=subject['destination_scope'],owner_selection=owner,generation=subject['generation'],
-        installation_selection_sha256=selected['sha256'],approval_id=a.identity(approval),approval=approval,
+        installation_selection=selected,approval_id=a.identity(approval),approval=approval,
         provenance_config=prov,controller_config=ctrl,installation=desc,package_dir=str(project/'package'),
         interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
-        verifier_sha256=verifier['sha256'],fence_reference=fence['path'])
+        verifier=verifier,fence_reference=fence['path'])
     d=put(root/'decision.json',decision)
     auth=a.Authority()
     pending=auth.prepare(d['path'],d['sha256'])
@@ -272,20 +285,34 @@ try:
             assert exc.returncode==2 and not exc.stdout and b'external observation fence missing or expired' in exc.stderr,exc.stderr
         else:raise AssertionError('expired fence admitted')
     assert auth.journal()['phase']=='pending'
-    assert a.parse(a.protected(v.ROOT/'current.json'))==pending
+    assert a.parse(a.protected(a.ROOT/'current.json'))==pending
+    assert pending['provenance_config']==configs['provenance'] and pending['controller_config']==configs['controller']
+    # Actual nonroot PR49 CurrentSelection checks the publisher's exact
+    # selector/config paths and digest. Synthetic subject is not adoption.
+    readback=r"""import sys
+from zog.image_build.portable_authority import CurrentSelection
+s=CurrentSelection(sys.argv[1],state=sys.argv[2],package_dir=sys.argv[3],
+    provenance_path=sys.argv[4],controller_path=sys.argv[5])
+assert s.recheck(phase='pending')['approval_id']==sys.argv[6]
+print('AGGREGATE_PR49_PROTECTED_SELECTOR_PASS')
+"""
+    import subprocess
+    print(subprocess.check_output([sys.executable,'-I','-B','-c',readback,str(auth.current),owner['state_path'],
+        str(project/'package'),configs['provenance']['path'],configs['controller']['path'],decision['approval_id']],
+        user=uid,group=gid,extra_groups=[],env=a.ENV,cwd='/',text=True).strip())
     auth.invalidate()
-    assert not (v.ROOT/'current.json').exists()
-    print('AGGREGATE_ACTUAL_PUBLISHER_FIXED_VERIFIER_HOLD_PASS')
+    assert not auth.current.exists() and not auth.current_installation.exists()
+    print('AGGREGATE_ACTUAL_PUBLISHER_DIRECT_VERIFIER_HOLD_PASS')
 finally:
     import shutil
     shutil.rmtree(project)
 """
             print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",code,str(root),json.dumps(cfg),
-                 str(runner.pw_uid),str(runner.pw_gid),runner.pw_dir,json.dumps(wrapper)],env=e.ENV,cwd="/",text=True).strip())
+                 str(runner.pw_uid),str(runner.pw_gid),runner.pw_dir,json.dumps(verifier)],env=e.ENV,cwd="/",text=True).strip())
         finally:
             shutil.rmtree(fixed[6])
             if fixed[7].exists():fixed[7].unlink()
-        # Exercise exact PR48 descriptor consumption using a protected
+        # Exercise exact PR49 descriptor consumption using a protected
         # synthetic summary; no installation or adoption authority implied.
         p=root/"evidence";p.mkdir(mode=0o755)
         report_paths={}

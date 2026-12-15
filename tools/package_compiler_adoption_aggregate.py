@@ -19,15 +19,15 @@ import tomllib
 
 BASE="d47d86b363824c718d9c165124cb55bbed12e0f9"
 PINS={
- "image-build":"6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
+ "image-build":"edfa7bde8524c9fe2c9b4c38faed992da81f65b0",
  "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
  "root-control":"bac830f48c2b65c39f4b376245c2f74bacdbdb01",
  "build-record":"c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
- "host-deploy":"98b4655c3c385a7a8e7a10371f2034924b871cf9",
+ "host-deploy":"c293b9108b219b0a0f1b6db16d7f091910d0813b",
  "host-identify":"59dbc181f54c6ac29ee5eb1f83b6f322fb73c037",
 }
-VERSION="0.1.0+compiler.compatible"
-ENTRY='host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"\nhost-deploy-compiler-adoption-authority = "zog.host_deploy.compiler_adoption_authority:main"\nhost-install-compiler-verify-current = "zog.host_install.compiler_current_verifier:main"'
+VERSION="0.1.0+compiler.reconciled"
+ENTRY='host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"\nhost-deploy-compiler-adoption-authority = "zog.host_deploy.compiler_adoption_authority:main"'
 
 
 def need(ok,msg):
@@ -137,6 +137,8 @@ def assemble(base,companions,host_install,revision,output):
     (output/"journal-build-receipt.json").write_text(json.dumps(dict(schema=1,source_sha256=hashlib.sha256(source_file.read_bytes()).hexdigest(),executable_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),root_control_revision=PINS["root-control"]),sort_keys=True)+"\n")
     (output/"aggregate-source-receipt.json").write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
     print("AGGREGATE_SOURCE_CANDIDATE",wheels[0].name,receipt["aggregate_wheel"],len(list(wheelhouse.glob("*.whl"))))
+    print("AGGREGATE_COMPLETE_SOURCE_RECEIPT",json.dumps(receipt,sort_keys=True,separators=(",",":")))
+    print("AGGREGATE_JOURNAL_RECEIPT",(output/"journal-build-receipt.json").read_text().strip())
 
 
 if __name__=="__main__":
