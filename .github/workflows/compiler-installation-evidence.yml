@@ -83,6 +83,7 @@ jobs:
       - name: Assemble exact aggregate candidate
         run: |
           python tools/package_compiler_adoption_aggregate.py --base companions/zog --companions companions --host-install . --revision "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/adoption-candidate"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq strace
       - name: Actual compatible installed aggregate and authority port
         run: |
           sudo env PYTHONPATH="$GITHUB_WORKSPACE/src" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(which python)" -B tests/acceptance/compiler_adoption_aggregate.py "$RUNNER_TEMP/adoption-candidate"

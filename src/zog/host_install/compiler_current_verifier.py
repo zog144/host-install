@@ -101,8 +101,13 @@ def main(argv=None):
     p.add_argument("--operation",required=True,choices=("adopt","promote","plan-shared","build","resume","opening"))
     args=p.parse_args(argv)
     try:print(json.dumps(inspect(args.decision,args.expected_decision_sha256,args.selector,args.operation),sort_keys=True))
-    except Exception:
-        print("HOLD: actual selected installation or authority is not current",file=sys.stderr)
+    except Exception as exc:
+        safe={"foreign current selector","foreign decision path","missing inherited authority lease",
+              "authority lease is not held","selected file digest differs","external observation fence missing or expired",
+              "native enabled manager/journal/transport evidence required","selected installed route differs",
+              "selected configuration content differs","independent fence reference differs"}
+        reason=str(exc) if type(exc) is e.Hold and str(exc) in safe else "actual selected installation or authority is not current"
+        print("HOLD: "+reason,file=sys.stderr)
         return 2
     return 0
 

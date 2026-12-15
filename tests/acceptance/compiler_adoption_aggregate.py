@@ -135,13 +135,26 @@ print(json.dumps(dict(distribution=d.version,capability='client-capable',install
             {"project_owner":{"uid":runner.pw_uid,"gid":runner.pw_gid,"supplementary":[]}})
         assert report["capability"]=="client-capable" and report["producer_import"]=="observed-under-selected-uid-gid"
         print("AGGREGATE_COMPLETE_RUNTIME_PASS",len(report["inventory"]),len(report["elf"]),len(aliases))
-        # Actual installed RootControlDaemon transport only in disposable CI.
-        # No manager activation, shared startup configuration or grant.
+        # Actual installed RootControlDaemon with fixed enabled configuration
+        # in disposable CI only, no manager service activation or grant.
         sock=root/"read-only-probe.sock"
-        daemon=subprocess.Popen([prefix/"bin/python","-I","-B","-c",
-            "import sys;from zog.root_control.daemon import RootControlDaemon;RootControlDaemon(sys.argv[1],socket_group_gid=int(sys.argv[2])).serve()",
-            str(sock),str(runner.pw_gid)],env=e.ENV,cwd="/",stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        fixed=[Path("/etc/zog/shared-execution.json"),Path("/usr/libexec/zog/journal-wait"),
+               Path("/var/lib/zog/shared-build-resources"),Path("/var/lib/zog/shared-build-approvals"),
+               Path("/run/zog-journal-broker"),Path("/var/lib/zog/journal-barriers"),
+               Path("/etc/zog/compiler-adoption"),Path("/usr/libexec/zog/compiler-installation-verify-current")]
+        assert all(not p.exists() and not p.is_symlink() for p in fixed),"fixture collides with preexisting installation"
+        fixed[0].parent.mkdir(parents=True,exist_ok=True)
+        fixed[1].parent.mkdir(parents=True,exist_ok=True)
+        fixed[0].write_bytes(e.canonical({"schema":"zog-shared-startup-v1","mode":"enabled"}));fixed[0].chmod(0o600)
+        shutil.copyfile(bundle/"journal-wait",fixed[1]);fixed[1].chmod(0o555)
+        for p in fixed[2:4]:p.mkdir(parents=True,mode=0o700)
+        source=site/"zog/root_control/native/journal-wait.c"
+        receipt=json.loads((bundle/"journal-build-receipt.json").read_bytes())
+        assert receipt["source_sha256"]==e.sha(source.read_bytes()) and receipt["executable_sha256"]==e.sha(fixed[1].read_bytes())
+        assert "INTERP" not in e.command(["/usr/bin/readelf","-lW",fixed[1]])
+        daemon=subprocess.Popen([prefix/"bin/python","-I","-B","-m","zog.root_control.daemon"],
+            env=dict(e.ENV,ROOT_CONTROL_SOCKET=str(sock),ROOT_CONTROL_SOCKET_GID=str(runner.pw_gid),ROOT_CONTROL_JOURNAL_BARRIER="1"),
+            cwd="/",stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=None)
         try:
             deadline=time.monotonic()+10
             while not sock.exists():
@@ -150,9 +163,125 @@ print(json.dumps(dict(distribution=d.version,capability='client-capable',install
             observed=e.probe_peer(str(prefix/"bin/python"),sock,daemon.pid,(runner.pw_uid,runner.pw_gid),[])
             assert observed["transport_only"] and observed["peer"]==[runner.pw_uid,runner.pw_gid]
             print("AGGREGATE_KERNEL_TRANSPORT_PEER_PASS",observed["peer"])
+            # Actual enabled startup must refuse capabilities until separately
+            # selected Project/peer opening grant exists. No grant is made.
+            code=r"""import json,socket,sys,time
+from zog.box_control.root_protocol import encode,decode
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+    s.connect(sys.argv[1]);s.sendall(encode(dict(operation='shared_compilation_capabilities',project_root=sys.argv[2],shared_contract='zog-shared-compilation-v1')))
+    r=decode(s,deadline=time.monotonic()+5)
+    assert r['ok'] is False and 'no selected shared Project/peer grant' in r['error'],r
+print('AGGREGATE_ENABLED_CONFIG_NO_GRANT_REFUSED')
+"""
+            print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",code,str(sock),runner.pw_dir+"/compiler-fixture"],
+                 user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],env=e.ENV,cwd="/",text=True).strip())
+            # The real static helper must actually connect to the selected
+            # real broker. Unregistered token is intentionally refused.
+            assert Path("/run/zog-journal-broker/socket").is_socket()
+            helper=subprocess.run(["/usr/bin/strace","-e","trace=connect",str(fixed[1]),"0"*64],
+                 user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],env=e.ENV,cwd="/",
+                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=10)
+            assert helper.returncode==75 and '/run/zog-journal-broker/socket' in helper.stderr and '= 0' in helper.stderr,helper.stderr
+            print("AGGREGATE_STATIC_HELPER_ACTUAL_BROKER_REFUSAL_PASS")
+
         finally:
             daemon.terminate();daemon.wait(timeout=10)
             if sock.exists():sock.unlink()
+            for p in fixed[:6]:
+                if p.is_dir():shutil.rmtree(p)
+                elif p.exists():p.unlink()
+        # Exercise the actual fixed publisher/verifier port through the
+        # installed entry point and inherited authority lease. A deliberately
+        # expired observation fence is a real refusal, never simulated PASS.
+        # The actual 252/identity/STATE acceptance remains native Work.
+        fixed[6].mkdir(mode=0o755)
+        try:
+            bridge=r"""import json,sys
+from zog.host_install.compiler_current_verifier import stage_wrapper
+print(json.dumps(stage_wrapper(sys.executable,sys.argv[1])))
+"""
+            wrapper=json.loads(subprocess.check_output([prefix/"bin/python","-I","-B","-c",bridge,str(fixed[7])],text=True))
+            code=r"""
+import json,os,sys,time,platform
+from pathlib import Path
+from zog.host_install import compiler_installation_evidence as e
+from zog.host_deploy import compiler_adoption_authority as a
+from zog.host_install import compiler_current_verifier as v
+root=Path(sys.argv[1]);cfg=json.loads(sys.argv[2]);uid,gid=map(int,sys.argv[3:5]);home=Path(sys.argv[5])
+verifier=json.loads(sys.argv[6])
+project=home/'compiler-fixture'
+assert not project.exists()
+project.mkdir();os.chown(project,uid,gid)
+(project/'package').mkdir();os.chown(project/'package',uid,gid)
+(project/'state').mkdir();os.chown(project/'state',uid,gid)
+def put(p,value,mode=0o400):
+    p.write_bytes(e.canonical(value));p.chmod(mode)
+    return dict(path=str(p),sha256=e.sha(p.read_bytes()))
+try:
+    owner=dict(project_path=str(project),state_path=str(project/'state'),project_owner=[uid,gid],controller_peer=[uid,gid],
+        state_backing=dict(backend='root-directory',filesystem_uuid='fixture',partition_uuid='fixture',device_identity='fixture',mount_path='/',mount_root='/'))
+    prov=dict(host_id='fixture-host',project_id='fixture-project')
+    ctrl=dict(project_root=str(project),socket_path='/run/zog/root-control.sock',
+        startup_timeout_seconds=10,execution_timeout_seconds=10,termination_grace_seconds=5,wait_timeout_seconds=1,
+        transport_timeout_seconds=10,resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':1073741824})
+    configs=dict(provenance=put(root/'provenance.json',prov,0o444),controller=put(root/'controller.json',ctrl,0o444))
+    fence=put(root/'expired-fence.json',dict(schema=1,kind='zog-compiler-observation-fence-v1',host_id='fixture-host',
+        project_id='fixture-project',boot_id=e.boot(),expires_at=0,authority='disposable refusal fixture',writer_exclusion=True))
+    selection=dict(schema=1,kind=e.SELECTION,host_id='fixture-host',project_id='fixture-project',installation_id='fixture-install',
+        owner_selection=owner,runtime=cfg,services={'socket':ctrl['socket_path']},journal={},identity={},configs=configs,
+        fence=fence,epoch='a'*32,current_installation=str(v.ROOT/'current-installation.json'))
+    selected=put(v.SELECTION,selection)
+    current=put(v.ROOT/'current-installation.json',dict(schema=1,kind='zog-compiler-current-installation-v1',phase='current',
+        host_id=selection['host_id'],installation_id=selection['installation_id'],project_id=selection['project_id'],
+        boot_id=e.boot(),epoch=selection['epoch'],selection_sha256=selected['sha256']))
+    evidence=root/'bridge-evidence';evidence.mkdir(mode=0o755)
+    reports={}
+    for role in e.ROLES:
+        r=put(evidence/(role+'.json'),e.report_body(role,{'fixture_only':True},selection,selected['sha256'],e.boot()))
+        reports[role]=dict(r,size=Path(r['path']).stat().st_size)
+    record=put(root/'fixture-record.json',{'fixture_only':True})
+    backing={key:e.backing(owner[key+'_path'])[0] for key in ('project','state')}
+    summary=put(evidence/'summary.json',dict(schema=1,kind=e.KIND,host_id=selection['host_id'],installation_id=selection['installation_id'],
+        project_id=selection['project_id'],purpose='ordinary-compiler-input',observed_at=int(time.time()),boot_id=e.boot(),
+        architecture=platform.machine(),selection_sha256=selected['sha256'],owner_selection=owner,installation_record=record,
+        backing=backing,reports=reports,result='observed-matches-selected-installation',execution_authorized=False,
+        grant_authorized=False,native_compiler_accepted=False),0o444)
+    desc=dict(identity=selection['installation_id'],evidence_path=summary['path'],evidence_sha256=summary['sha256'])
+    subject=dict(generation='1'*64,source_scope=['source','project'],transfer_id='2'*64,
+        destination_scope=[selection['host_id'],selection['project_id']],destination_owner=[uid,gid],controller_peer=[uid,gid],
+        installation=desc,purpose='ordinary-compiler-input',consumption_policy='development',backing=backing)
+    approval=dict(schema=1,kind='portable-generation-adoption-approval-v1',authority='disposable refusal fixture',subject=subject)
+    decision=dict(schema=1,kind='zog-compiler-adoption-owner-decision-v1',source_scope=subject['source_scope'],transfer_id=subject['transfer_id'],
+        destination_scope=subject['destination_scope'],owner_selection=owner,generation=subject['generation'],
+        installation_selection_sha256=selected['sha256'],approval_id=a.identity(approval),approval=approval,
+        provenance_config=prov,controller_config=ctrl,installation=desc,package_dir=str(project/'package'),
+        interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
+        verifier_sha256=verifier['sha256'],fence_reference=fence['path'])
+    d=put(root/'decision.json',decision)
+    auth=a.Authority()
+    pending=auth.prepare(d['path'],d['sha256'])
+    with auth.locked():
+        journal=auth.journal()
+        auth.client_gate(journal)
+        from subprocess import CalledProcessError
+        try:auth.freshness(journal,pending,'adopt')
+        except CalledProcessError as exc:
+            assert exc.returncode==2 and not exc.stdout and b'external observation fence missing or expired' in exc.stderr,exc.stderr
+        else:raise AssertionError('expired fence admitted')
+    assert auth.journal()['phase']=='pending'
+    assert a.parse(a.protected(v.ROOT/'current.json'))==pending
+    auth.invalidate()
+    assert not (v.ROOT/'current.json').exists()
+    print('AGGREGATE_ACTUAL_PUBLISHER_FIXED_VERIFIER_HOLD_PASS')
+finally:
+    import shutil
+    shutil.rmtree(project)
+"""
+            print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",code,str(root),json.dumps(cfg),
+                 str(runner.pw_uid),str(runner.pw_gid),runner.pw_dir,json.dumps(wrapper)],env=e.ENV,cwd="/",text=True).strip())
+        finally:
+            shutil.rmtree(fixed[6])
+            if fixed[7].exists():fixed[7].unlink()
         # Exercise exact PR48 descriptor consumption using a protected
         # synthetic summary; no installation or adoption authority implied.
         p=root/"evidence";p.mkdir(mode=0o755)
