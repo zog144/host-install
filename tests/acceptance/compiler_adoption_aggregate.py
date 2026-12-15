@@ -259,11 +259,11 @@ try:
     pointer=auth.select_installation(selected['path'],selected['sha256'])
     assert pointer['selection_sha256']==selected['sha256']
     assert e.current_installation(selection,selected['sha256'])['path']==str(auth.current_installation)
-    # Prove the actual PR49 configured runner reads this exact controller path
+    # Prove the actual PR50 configured runner reads this exact controller path
     # under the real nonroot primary identities, with no RPC or build.
     configured=e.configured_runner_observation(selection,{'uid':uid,'gid':gid})
     assert configured['state']==owner['state_path'] and configured['peer']==[uid,gid]
-    print('AGGREGATE_PR49_CONFIGURED_RUNNER_PASS')
+    print('AGGREGATE_PR50_CONFIGURED_RUNNER_PASS')
     evidence=root/'bridge-evidence';evidence.mkdir(mode=0o755)
     reports={}
     for role in e.ROLES:
@@ -302,14 +302,14 @@ try:
     assert auth.journal()['phase']=='pending'
     assert a.parse(a.protected(a.ROOT/'current.json'))==pending
     assert pending['provenance_config']==configs['provenance'] and pending['controller_config']==configs['controller']
-    # Actual nonroot PR49 CurrentSelection checks the publisher's exact
+    # Actual nonroot PR50 CurrentSelection checks the publisher's exact
     # selector/config paths and digest. Synthetic subject is not adoption.
     readback=r'''import sys
 from zog.image_build.portable_authority import CurrentSelection
 s=CurrentSelection(sys.argv[1],state=sys.argv[2],package_dir=sys.argv[3],
     provenance_path=sys.argv[4],controller_path=sys.argv[5])
 assert s.recheck(phase='pending')['approval_id']==sys.argv[6]
-print('AGGREGATE_PR49_PROTECTED_SELECTOR_PASS')
+print('AGGREGATE_PR50_PROTECTED_SELECTOR_PASS')
 '''
     import subprocess
     print(subprocess.check_output([sys.executable,'-I','-B','-c',readback,str(auth.current),owner['state_path'],
@@ -327,7 +327,7 @@ finally:
         finally:
             shutil.rmtree(fixed[6])
             if fixed[7].exists():fixed[7].unlink()
-        # Exercise exact PR49 descriptor consumption using a protected
+        # Exercise exact PR50 descriptor consumption using a protected
         # synthetic summary; no installation or adoption authority implied.
         p=root/"evidence";p.mkdir(mode=0o755)
         report_paths={}
@@ -352,6 +352,15 @@ print('AGGREGATE_NONROOT_DESCRIPTOR_PASS')
 """
         print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",check,json.dumps(descriptor),str(p/"runtime.json")],
                                       user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],env=e.ENV,cwd="/",text=True).strip())
+        # Run exact installed PR50/PR72 planning and negative policy checks
+        # before the destructive fixture tamper test. Only source fixture
+        # helpers/test dependencies are used to prepare synthetic custody.
+        import importlib.util
+        pytest_site=Path(importlib.util.find_spec("pytest").origin).parent.parent
+        subprocess.run([prefix/"bin/python","-I","-B",Path(__file__).with_name("compiler_extension_installed.py"),
+                        root,runner.pw_dir,str(runner.pw_uid),str(runner.pw_gid),
+                        Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],
+                        env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted"),check=True,cwd="/")
         # Change an installed module and attempt to bless it with a forged
         # RECORD: original archive comparison must still reject.
         module=site/"zog/image_build/portable_authority.py"

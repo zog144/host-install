@@ -1,13 +1,14 @@
 name: Compiler destination installation evidence
 on:
   push:
-    branches: [regular/compiler-reconciled-aggregate-20261215]
+    branches: [regular/compiler-extension-aggregate-20261215]
   pull_request:
     paths:
       - src/zog/host_install/compiler_installation_evidence.py
       - tools/package_compiler_adoption_aggregate.py
       - tests/test_compiler_installation_evidence.py
       - tests/acceptance/compiler_adoption_aggregate.py
+      - tests/acceptance/compiler_extension_installed.py
       - .github/workflows/compiler-installation-evidence.yml
 permissions:
   contents: read
@@ -43,7 +44,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: edfa7bde8524c9fe2c9b4c38faed992da81f65b0
+          ref: 752afd7b0750048b765f29f83b7390e85fa9b520
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -67,7 +68,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/host-deploy
-          ref: c293b9108b219b0a0f1b6db16d7f091910d0813b
+          ref: 158ada917e8ad690010e27aa4c1202989bd172b1
           path: companions/host-deploy
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -79,7 +80,7 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
-      - run: python -m pip install 'setuptools>=80,<83' wheel
+      - run: python -m pip install 'setuptools>=80,<83' wheel 'pytest==8.4.2'
       - name: Assemble exact aggregate candidate
         run: |
           python tools/package_compiler_adoption_aggregate.py --base companions/zog --companions companions --host-install . --revision "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/adoption-candidate"
@@ -94,7 +95,7 @@ jobs:
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: compiler-reconciled-aggregate-offline-candidate
+          name: compiler-extension-aggregate-offline-candidate
           path: |
             ${{ runner.temp }}/adoption-candidate/wheels
             ${{ runner.temp }}/adoption-candidate/aggregate-source-receipt.json
