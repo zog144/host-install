@@ -47,18 +47,21 @@ def main():
 import importlib.metadata as md, json,sys
 from pathlib import Path
 from zog.image_build import portable_authority
-from zog.host_install import compiler_installation_evidence
+from zog.host_install import compiler_installation_evidence,compiler_current_verifier
+from zog.host_deploy import compiler_adoption_authority
 from zog.box_control.shared_builds import CLIENT_COMPLETE
 from zog.root_control.shared_compilation import LIVE_ACTIVATION
 from zog.root_control.shared_execution import CAPABILITY_COMPLETE
 d=md.distribution('zog')
-assert not CLIENT_COMPLETE and not LIVE_ACTIVATION and not CAPABILITY_COMPLETE
+assert CLIENT_COMPLETE and not LIVE_ACTIVATION and not CAPABILITY_COMPLETE
 eps={e.name:e.value for e in d.entry_points if e.group=='console_scripts'}
 assert eps['host-install-compiler-installation-inspect']=='zog.host_install.compiler_installation_evidence:main'
 assert eps['root-control']=='zog.root_control.daemon:main'
 assert eps['image-build']=='zog.image_build.__main__:main'
-assert all(Path(m.__file__).is_relative_to(Path(sys.prefix)) for m in (portable_authority,compiler_installation_evidence))
-print(json.dumps(dict(distribution=d.version,capability='off',installed=True,source_override=False)))
+assert eps['host-deploy-compiler-adoption-authority']=='zog.host_deploy.compiler_adoption_authority:main'
+assert eps['host-install-compiler-verify-current']=='zog.host_install.compiler_current_verifier:main'
+assert all(Path(m.__file__).is_relative_to(Path(sys.prefix)) for m in (portable_authority,compiler_installation_evidence,compiler_current_verifier,compiler_adoption_authority))
+print(json.dumps(dict(distribution=d.version,capability='client-capable',installed=True,source_override=False)))
 """
         print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",script],text=True).strip())
         print("AGGREGATE_INSTALLED_RECORD_PASS",len(result),sum(r["members"] for r in result.values()),len(measured))
@@ -68,7 +71,7 @@ print(json.dumps(dict(distribution=d.version,capability='off',installed=True,sou
         child=subprocess.run([prefix/"bin/python","-I","-B","-c",script],
                              user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],
                              env=e.ENV,cwd="/",check=True,text=True,stdout=subprocess.PIPE)
-        assert json.loads(child.stdout)["capability"]=="off"
+        assert json.loads(child.stdout)["capability"]=="client-capable"
         # Exercise the production runtime observer on this actual disposable
         # installation, including the system interpreter/stdlib and ELF
         # dependency closure. Fixture preparation selects the known hosted
@@ -130,7 +133,7 @@ print(json.dumps(dict(distribution=d.version,capability='off',installed=True,sou
         cfg["inventory"]=proposal["inventory"]
         report=e.runtime(cfg,{"project_path":runner.pw_dir+"/compiler-fixture"},
             {"project_owner":{"uid":runner.pw_uid,"gid":runner.pw_gid,"supplementary":[]}})
-        assert report["capability"]=="off" and report["producer_import"]=="observed-under-selected-uid-gid"
+        assert report["capability"]=="client-capable" and report["producer_import"]=="observed-under-selected-uid-gid"
         print("AGGREGATE_COMPLETE_RUNTIME_PASS",len(report["inventory"]),len(report["elf"]),len(aliases))
         # Actual installed RootControlDaemon transport only in disposable CI.
         # No manager activation, shared startup configuration or grant.

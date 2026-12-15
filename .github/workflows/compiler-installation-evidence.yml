@@ -1,7 +1,7 @@
 name: Compiler destination installation evidence
 on:
   push:
-    branches: [regular/compiler-installation-evidence-20261214]
+    branches: [regular/compiler-compatible-aggregate-20261215]
   pull_request:
     paths:
       - src/zog/host_install/compiler_installation_evidence.py
@@ -49,13 +49,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/box-control
-          ref: de44fc95945bb957bc3799f784bdf36679b16117
+          ref: 007bc2ff8b87ee2270b74a1adb7b7ca46e83132c
           path: companions/box-control
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/root-control
-          ref: 6d75a571bb3cc87d4d7fb026ee7405966f122032
+          ref: bac830f48c2b65c39f4b376245c2f74bacdbdb01
           path: companions/root-control
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/host-deploy
-          ref: 09bd7c939a3598c06e1ea6d29718c6c1aae29dae
+          ref: 98b4655c3c385a7a8e7a10371f2034924b871cf9
           path: companions/host-deploy
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -83,13 +83,13 @@ jobs:
       - name: Assemble exact aggregate candidate
         run: |
           python tools/package_compiler_adoption_aggregate.py --base companions/zog --companions companions --host-install . --revision "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/adoption-candidate"
-      - name: Actual installed aggregate closure and disabled capability
+      - name: Actual compatible installed aggregate and authority port
         run: |
           sudo env PYTHONPATH="$GITHUB_WORKSPACE/src" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(which python)" -B tests/acceptance/compiler_adoption_aggregate.py "$RUNNER_TEMP/adoption-candidate"
       - name: Build candidate wheelhouse inventory
         run: |
           cd "$RUNNER_TEMP/adoption-candidate"
-          sha256sum aggregate-source-receipt.json wheels/*.whl > SHA256SUMS
+          sha256sum aggregate-source-receipt.json journal-wait journal-build-receipt.json wheels/*.whl > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: compiler-adoption-aggregate-offline-candidate
@@ -97,5 +97,7 @@ jobs:
             ${{ runner.temp }}/adoption-candidate/wheels
             ${{ runner.temp }}/adoption-candidate/aggregate-source-receipt.json
             ${{ runner.temp }}/adoption-candidate/SHA256SUMS
+            ${{ runner.temp }}/adoption-candidate/journal-wait
+            ${{ runner.temp }}/adoption-candidate/journal-build-receipt.json
           retention-days: 14
           if-no-files-found: error
