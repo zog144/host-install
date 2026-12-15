@@ -38,8 +38,8 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
          "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72"}
 
 
-COMPATIBLE = dict(FIXED, **{"image-build":"752afd7b0750048b765f29f83b7390e85fa9b520", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-    "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032", "host-deploy":"158ada917e8ad690010e27aa4c1202989bd172b1"})
+COMPATIBLE = dict(FIXED, **{"image-build":"fb6dfff5e4df4c60deb5f3fe5e75ee00755b534c", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+    "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032", "host-deploy":"15230d3fd62ed77e8a4aa8704e42e33ee7db9a5c"})
 
 def compatible(sources):
     return all(sources.get(k)==v for k,v in COMPATIBLE.items())

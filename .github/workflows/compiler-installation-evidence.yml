@@ -1,7 +1,7 @@
 name: Compiler destination installation evidence
 on:
   push:
-    branches: [regular/compiler-extension-aggregate-20261215]
+    branches: [regular/compiler-extension-final-20261215]
   pull_request:
     paths:
       - src/zog/host_install/compiler_installation_evidence.py
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: 752afd7b0750048b765f29f83b7390e85fa9b520
+          ref: fb6dfff5e4df4c60deb5f3fe5e75ee00755b534c
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/host-deploy
-          ref: 158ada917e8ad690010e27aa4c1202989bd172b1
+          ref: 15230d3fd62ed77e8a4aa8704e42e33ee7db9a5c
           path: companions/host-deploy
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -95,7 +95,7 @@ jobs:
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: compiler-extension-aggregate-offline-candidate
+          name: compiler-extension-final-offline-candidate
           path: |
             ${{ runner.temp }}/adoption-candidate/wheels
             ${{ runner.temp }}/adoption-candidate/aggregate-source-receipt.json
