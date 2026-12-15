@@ -33,9 +33,12 @@ def stage_wrapper(interpreter, output):
 def held_lease():
     p=ROOT/"authority.lock"
     st=p.lstat();e.trusted(st)
-    e.need(any((lambda s:(s.st_dev,s.st_ino)==(st.st_dev,st.st_ino))(fd.stat())
-               for fd in Path("/proc/self/fd").iterdir() if fd.name.isdigit() and fd.exists()),
-           "missing inherited authority lease")
+    inherited=False
+    for name in os.listdir("/proc/self/fd"):
+        try:info=os.fstat(int(name))
+        except OSError:continue
+        inherited |= (info.st_dev,info.st_ino)==(st.st_dev,st.st_ino)
+    e.need(inherited,"missing inherited authority lease")
     fd=os.open(p,os.O_RDWR|os.O_NOFOLLOW)
     try:
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -81,6 +84,7 @@ def inspect(decision_path, expected, selector_path, operation):
     status=e.verify(selected,decision["installation"])
     e.need(status["service"]=="active-manager-observed" and status["shared_mode"]=="enabled"
            and status["client_capability"]=="client-capable"
+           and status["live_shared"]==dict(mode="enabled-dispatch-observed",grant_authorized=False)
            and status["authenticated_controller_peer"]=="transport-only"
            and status["journal_broker"]=="active-manager-observed" and status["peer_pidfd_supported"] is True,
            "native enabled manager/journal/transport evidence required")

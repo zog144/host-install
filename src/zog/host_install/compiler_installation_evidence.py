@@ -562,7 +562,7 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executabl
     # service launch or socket-peer authentication.
     a=account_report["project_owner"]
     producer=subprocess.run([interpreter,"-I","-B","-c",probe],user=a["uid"],group=a["gid"],
-        extra_groups=a["supplementary"],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
+        extra_groups=[] if compatible(revisions) else a["supplementary"],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120,check=True)
     need(decode(producer.stdout)==observation,"selected producer installed import differs")
     need(command([interpreter,"-I","-B","-m","pip","--isolated","check"]).strip()
@@ -605,7 +605,40 @@ print(json.dumps(dict(peer=[os.geteuid(),os.getegid()],server=list(observed),ope
     return observed
 
 
-def manager(cfg, runtime_cfg, measured, peer, groups):
+def probe_shared_mode(interpreter,sock,server_pid,peer,project):
+    """Prove the running dispatcher reached enabled mode, not only disk config.
+
+    Both an exact no-grant refusal and the exact shared capability response
+    establish the same mode observation. The grant remains separately owned.
+    """
+    program=r"""
+import json,os,socket,struct,sys,time
+from zog.box_control.root_protocol import encode,decode
+from zog.box_control.shared_protocol import CAPABILITIES
+uid,gid,pid=int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4])
+assert os.getresuid()==(uid,uid,uid) and os.getresgid()==(gid,gid,gid)
+assert not os.getgroups()
+assert os.readlink('/proc/self/ns/user')==sys.argv[6]
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+    s.settimeout(5);s.connect(sys.argv[1])
+    assert struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))==(pid,0,0)
+    s.sendall(encode(dict(operation='shared_compilation_capabilities',
+        project_root=sys.argv[5],shared_contract='zog-shared-compilation-v1')))
+    r=decode(s,deadline=time.monotonic()+5)
+assert r=={'ok':True,'result':CAPABILITIES} or (r.get('ok') is False and r.get('error')=='no selected shared Project/peer grant'),r
+print(json.dumps(dict(mode='enabled-dispatch-observed',grant_authorized=False)))
+"""
+    ns=os.readlink("/proc/self/ns/user")
+    need(ns==os.readlink("/proc/1/ns/user")==os.readlink(f"/proc/{server_pid}/ns/user"),"controller user namespace differs")
+    result=subprocess.run([interpreter,"-I","-B","-c",program,str(sock),str(peer[0]),str(peer[1]),str(server_pid),str(project),ns],
+        user=peer[0],group=peer[1],extra_groups=[],cwd="/",env=ENV,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15,check=True)
+    observed=decode(result.stdout)
+    need(observed==dict(mode="enabled-dispatch-observed",grant_authorized=False),"active shared mode differs")
+    return observed
+
+
+def manager(cfg, runtime_cfg, measured, peer, groups, project=None):
     fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256 journal_enabled peer_probe")
     need(type(cfg["peer_probe"]) is bool and type(cfg["journal_enabled"]) is bool,"explicit boolean service observations required")
     need(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", cfg["unit"]), "invalid service name")
@@ -727,9 +760,13 @@ def manager(cfg, runtime_cfg, measured, peer, groups):
                                    mode=stat.S_IMODE(st.st_mode),kernel_inode=sockid),
                        runtime="active-manager-observed")
     transport=None
+    live_shared=None
     if cfg["peer_probe"]:
         need(process["runtime"]=="active-manager-observed","peer probe requires active manager-observed service")
-        transport=probe_peer(runtime_cfg["interpreter"],sock,process["pid"],peer,groups)
+        transport=probe_peer(runtime_cfg["interpreter"],sock,process["pid"],peer,[] if compatible(runtime_cfg["sources"]) else groups)
+    if mode=="enabled" and process["runtime"]=="active-manager-observed":
+        need(transport is not None and project is not None,"active enabled mode requires selected peer observation")
+        live_shared=probe_shared_mode(runtime_cfg["interpreter"],sock,process["pid"],peer,project)
     protected_dirs={}
     for p in (Path("/var/lib/zog/shared-build-resources"),Path("/var/lib/zog/shared-build-approvals")):
         fd=directory(p,True)
@@ -739,7 +776,7 @@ def manager(cfg, runtime_cfg, measured, peer, groups):
             protected_dirs[str(p)]=dict(inode=[st.st_dev,st.st_ino],mount_id=mount_id(fd))
         finally:os.close(fd)
     return dict(unit=cfg["unit"],systemd=252,effective_sha256=sha(canonical(stable)),files=[r for _,r in files],
-                protected_dirs=protected_dirs,journal_enabled=cfg["journal_enabled"],shared_mode=mode,
+                protected_dirs=protected_dirs,journal_enabled=cfg["journal_enabled"],shared_mode=mode,live_shared=live_shared,
                 parser=parser_row,shared_config=shared_row,process=process,
                 authenticated_controller_peer="transport-only" if transport is not None else "not-observed",
                 transport_peer=transport,execution_peer_authorized=False)
@@ -876,11 +913,11 @@ def observe(selection, selected_digest):
         access(config_path,pair(owner["project_owner"]),4)
         for parent in config_path.parents:access(parent,pair(owner["project_owner"]),1)
     rt=runtime(selection["runtime"],owner,a)
-    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"])
+    sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])
     j=journal(selection["journal"],rt,sv,selection["runtime"])
     ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
     need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
-         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"])==sv
+         and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
          and current_installation(selection,selected_digest)==current
          and bound(selection["configs"]["provenance"])[1]==prov
@@ -997,6 +1034,7 @@ def verify(ref,descriptor):
          "summary or selected installation changed")
     return dict(status="current-installation-observation",service=observed["services"]["process"]["runtime"],
                 shared_mode=observed["services"].get("shared_mode","recovery"),
+                live_shared=observed["services"].get("live_shared"),
                 client_capability=observed["runtime"].get("capability","off"),
                 journal_broker=observed["journal"].get("broker",{}).get("status","not-running"),
                 peer_pidfd_supported=observed["journal"].get("peer_pidfd_supported",False),

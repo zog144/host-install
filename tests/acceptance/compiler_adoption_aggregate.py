@@ -163,6 +163,9 @@ print(json.dumps(dict(distribution=d.version,capability='client-capable',install
             observed=e.probe_peer(str(prefix/"bin/python"),sock,daemon.pid,(runner.pw_uid,runner.pw_gid),[])
             assert observed["transport_only"] and observed["peer"]==[runner.pw_uid,runner.pw_gid]
             print("AGGREGATE_KERNEL_TRANSPORT_PEER_PASS",observed["peer"])
+            mode=e.probe_shared_mode(str(prefix/"bin/python"),sock,daemon.pid,(runner.pw_uid,runner.pw_gid),runner.pw_dir+"/compiler-fixture")
+            assert mode==dict(mode="enabled-dispatch-observed",grant_authorized=False)
+            print("AGGREGATE_ACTUAL_ENABLED_MODE_PASS")
             # Actual enabled startup must refuse capabilities until separately
             # selected Project/peer opening grant exists. No grant is made.
             code=r"""import json,socket,sys,time
