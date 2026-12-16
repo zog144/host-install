@@ -357,6 +357,25 @@ print('AGGREGATE_NONROOT_DESCRIPTOR_PASS')
         # helpers/test dependencies are used to prepare synthetic custody.
         import importlib.util
         pytest_site=Path(importlib.util.find_spec("pytest").origin).parent.parent
+        # Run the changed-path collect/verify regression with the actual
+        # installed Host-install module and accepted companion tuple.
+        # Kernel block/mount observations and unrelated probes are fixtures.
+        storage_regression=r"""
+import sys
+from pathlib import Path
+sys.path.append(sys.argv[1])
+import pytest
+from zog.host_install import compiler_installation_evidence as e
+assert Path(e.__file__).resolve().is_relative_to(Path(sys.prefix))
+status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
+    sys.argv[2]+'::test_compatible_runtime_selected_storage_layout'])
+assert status==0, status
+assert Path(e.__file__).resolve().is_relative_to(Path(sys.prefix))
+print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
+"""
+        subprocess.run([prefix/"bin/python","-I","-B","-c",storage_regression,pytest_site,
+                        Path(__file__).resolve().parents[1]/"test_compiler_installation_evidence.py"],
+                        env=dict(e.ENV,PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),check=True,cwd="/",timeout=120)
         subprocess.run([prefix/"bin/python","-I","-B",Path(__file__).with_name("compiler_extension_installed.py"),
                         root,runner.pw_dir,str(runner.pw_uid),str(runner.pw_gid),
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],

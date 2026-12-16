@@ -233,3 +233,143 @@ def test_physical_state_mapping_requires_same_selected_inode(monkeypatch):
     assert e.check_host_state_alias(owner,logical,logicalrow)["source"]==source
     for change in (dict(inode=[1,12]),dict(mount_id=100),dict(major_minor="8:2"),dict(boot_id="old")):
         with pytest.raises(e.Hold,match="exact selected physical"):e.check_host_state_alias(owner,dict(logical,**change),logicalrow)
+
+
+@pytest.mark.parametrize("layout", ["root-directory", "dedicated-filesystem", "physical-bind"])
+def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout):
+    """Real protected collect/verify and directory inodes; synthetic block/mount
+    observations and unrelated service/runtime/identity probes. No native PASS."""
+    import stat
+    import time
+    from types import SimpleNamespace
+
+    project = root / "project"
+    state = project / "state"
+    package = project / "package"
+    project.mkdir()
+    state.mkdir()
+    package.mkdir()
+    ids = [1001, 1001]
+    for p in (project, state, package):
+        os.chown(p, *ids)
+    device = root / "fixture-device"
+    device.touch()
+    mount_path = "/" if layout == "root-directory" else str(state)
+    mount_root = "/explicit-fixture" if layout == "physical-bind" else "/"
+    owner = dict(project_path=str(project), state_path=str(state),
+                 project_owner=ids, controller_peer=ids,
+                 state_backing=dict(
+                     backend="root-directory" if layout == "root-directory" else "dedicated-filesystem",
+                     filesystem_uuid="fs", partition_uuid="part", device_identity="serial",
+                     mount_path=mount_path, mount_root=mount_root))
+    # Hardcode the accepted tuple independently of the implementation constant.
+    sources = {
+        "image-build": "fb6dfff5e4df4c60deb5f3fe5e75ee00755b534c",
+        "host-deploy": "15230d3fd62ed77e8a4aa8704e42e33ee7db9a5c",
+        "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+        "root-control": "6d75a571bb3cc87d4d7fb026ee7405966f122032",
+        "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
+    }
+    assert e.compatible(sources)
+    account = dict(uid=ids[0], gid=ids[1], home=str(root), supplementary=[])
+    monkeypatch.setattr(e, "account", lambda chosen: account)
+    assert e.accounts(owner)["project_owner"] == account
+
+    real_stat, real_lstat, real_read_text = Path.stat, Path.lstat, Path.read_text
+    boot_id = e.boot()
+    project_row = ["100", "1", "8:1", "/", "/", "rw", "-", "ext4", str(device), "rw"]
+    state_row = project_row if layout == "root-directory" else [
+        "101", "100", "8:1", mount_root, mount_path, "rw", "-", "ext4", str(device), "rw"]
+    physical_row = ["102", "100", "8:1", "/", "/state", "rw", "-", "ext4", str(device), "rw"]
+    observed = {"alias_inode": None, "serial": "serial"}
+    original_state_inode = state.stat()
+    def fake_stat(p, *args, **kwargs):
+        if p == device:
+            return SimpleNamespace(st_mode=stat.S_IFBLK | 0o600, st_rdev=os.makedev(8, 1))
+        return real_stat(p, *args, **kwargs)
+    def fake_lstat(p, *args, **kwargs):
+        if p == Path("/state/explicit-fixture"):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=ids[0], st_gid=ids[1])
+        return real_lstat(p, *args, **kwargs)
+    def fake_text(p, *args, **kwargs):
+        if p == Path("/proc/self/mountinfo"):
+            rows = [project_row]
+            if layout != "root-directory":
+                rows.append(state_row)
+            if layout == "physical-bind":
+                rows.append(physical_row)
+            return "\n".join(" ".join(row) for row in rows)
+        return real_read_text(p, *args, **kwargs)
+    def backing(p):
+        p = Path(p)
+        if p == project:
+            st, row = real_stat(p), project_row
+            inode = [st.st_dev, st.st_ino]
+        elif p == state:
+            st, row = real_stat(p), state_row
+            inode = [st.st_dev, st.st_ino]
+        elif layout == "physical-bind" and p == Path("/state"):
+            row, inode = physical_row, [original_state_inode.st_dev, 999]
+        elif layout == "physical-bind" and p == Path("/state/explicit-fixture"):
+            row = physical_row
+            inode = observed["alias_inode"] or [original_state_inode.st_dev, original_state_inode.st_ino]
+        else:
+            raise AssertionError("unexpected physical STATE access: " + str(p))
+        return dict(path=str(p), inode=inode, mount_id=int(row[0]), major_minor=row[2],
+                    root=row[3], source=row[-2], fstype=row[-3], boot_id=boot_id), row
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    monkeypatch.setattr(Path, "read_text", fake_text)
+    monkeypatch.setattr(e, "backing", backing)
+    monkeypatch.setattr(e, "command", lambda args: json.dumps({"blockdevices": [
+        {"uuid": "fs", "partuuid": "part", "maj:min": "8:1", "serial": observed["serial"], "model": "fixture"}]}))
+
+    prov = put(root / "provenance.json", dict(host_id="fixture-host", project_id="fixture-project"))
+    ctrl = put(root / "controller.json", dict(project_root=str(project), socket_path="/run/zog/root-control.sock"))
+    for ref in (prov, ctrl):
+        Path(ref["path"]).chmod(0o444)
+    fence = put(root / "fence.json", dict(schema=1, kind="zog-compiler-observation-fence-v1",
+        host_id="fixture-host", project_id="fixture-project", boot_id=boot_id,
+        expires_at=int(time.time())+600, authority="fixture", writer_exclusion=True))
+    selection = dict(schema=1, kind=e.SELECTION, host_id="fixture-host", project_id="fixture-project",
+        installation_id="fixture-install", owner_selection=owner, runtime={"sources":sources, "interpreter":"/fixture/python"},
+        services={"socket":"/run/zog/root-control.sock"}, journal={}, identity={}, fence=fence,
+        configs={"provenance":prov,"controller":ctrl}, epoch="a"*32,
+        current_installation=str(root/"current-installation.json"))
+    ref = put(root/"selection.json", selection)
+    put(root/"current-installation.json", dict(schema=1, kind="zog-compiler-current-installation-v1",
+        phase="current", host_id=selection["host_id"], installation_id=selection["installation_id"],
+        project_id=selection["project_id"], boot_id=boot_id, epoch=selection["epoch"],
+        selection_sha256=ref["sha256"]))
+    monkeypatch.setattr(e, "runtime", lambda *args: {"inventory":{}, "capability":"client-capable"})
+    monkeypatch.setattr(e, "configured_runner_observation", lambda *args: {"fixture":True})
+    monkeypatch.setattr(e, "manager", lambda *args: {"process":{"runtime":"inactive-not-observed"}})
+    monkeypatch.setattr(e, "journal", lambda *args: {})
+    monkeypatch.setattr(e, "identity", lambda *args: ({}, {}))
+
+    desc = e.collect(ref, root/"published")
+    storage = json.loads((root/"published/storage.json").read_bytes())["observation"]
+    assert ("physical_state_alias" in storage) == (layout == "physical-bind")
+    assert storage["backing"]["state"]["mount_id"] == int(state_row[0])
+    assert e.verify(ref, desc) == dict(status="current-installation-observation",
+        service="inactive-not-observed", authenticated_controller_peer="not-observed",
+        execution_authorized=False, grant_authorized=False, native_compiler_accepted=False)
+    # Actual selection and observed mount must agree, not just a layout label.
+    wrong = dict(owner, state_backing=dict(owner["state_backing"], mount_root="/foreign"))
+    with pytest.raises(e.Hold, match="selected mount differs"):
+        e.storage(wrong)
+    observed["serial"] = "substituted"
+    with pytest.raises(e.Hold, match="physical backing differs"):
+        e.verify(ref, desc)
+    observed["serial"] = "serial"
+    if layout == "physical-bind":
+        observed["alias_inode"] = [original_state_inode.st_dev, original_state_inode.st_ino+1]
+        with pytest.raises(e.Hold, match="exact selected physical"):
+            e.verify(ref, desc)
+        observed["alias_inode"] = None
+    state.rename(project/"old-state")
+    state.mkdir()
+    os.chown(state, *ids)
+    with pytest.raises(e.Hold, match="stale installed|exact selected physical"):
+        e.verify(ref, desc)
+    print("COMPATIBLE_STORAGE_LAYOUT_PASS", layout)

@@ -313,9 +313,15 @@ def check_host_state_alias(owner, logical, logical_row):
     return dict(physical=physical,source=source_backing,logical=logical)
 
 
-def storage(owner, *, host_state=False):
+def storage(owner):
     fields(owner["state_backing"], "backend filesystem_uuid partition_uuid device_identity mount_path mount_root")
     expected = owner["state_backing"]
+    # Storage layout is independently selected, not a runtime capability.
+    # A non-root mount root is supported only through the exact physical
+    # Host STATE alias contract below; ordinary and full filesystem mounts
+    # retain their existing device and mount identity checks.
+    host_state = (expected["backend"] == "dedicated-filesystem" and
+                  expected["mount_root"] != "/")
     project, _ = backing(owner["project_path"])
     state, row = backing(owner["state_path"])
     sep = row.index("-")
@@ -1015,8 +1021,7 @@ def observe(selection, selected_digest):
          and c["project_root"]==owner["project_path"] and c["socket_path"]==selection["services"]["socket"],
          "selected producer/controller configuration differs")
     a=accounts(owner)
-    host_state=compatible(selection["runtime"]["sources"])
-    st=storage(owner,host_state=host_state)
+    st=storage(owner)
     for ref in selection["configs"].values():
         config_path=path(ref["path"])
         access(config_path,pair(owner["project_owner"]),4)
@@ -1027,7 +1032,7 @@ def observe(selection, selected_digest):
     sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])
     j=journal(selection["journal"],rt,sv,selection["runtime"])
     ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
-    need(boot()==initial_boot and accounts(owner)==a and storage(owner,host_state=host_state)==st
+    need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
          and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
          and current_installation(selection,selected_digest)==current
