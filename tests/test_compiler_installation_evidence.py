@@ -332,7 +332,7 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout):
         host_id="fixture-host", project_id="fixture-project", boot_id=boot_id,
         expires_at=int(time.time())+600, authority="fixture", writer_exclusion=True))
     selection = dict(schema=1, kind=e.SELECTION, host_id="fixture-host", project_id="fixture-project",
-        installation_id="fixture-install", owner_selection=owner, runtime={"sources":sources},
+        installation_id="fixture-install", owner_selection=owner, runtime={"sources":sources, "interpreter":"/fixture/python"},
         services={"socket":"/run/zog/root-control.sock"}, journal={}, identity={}, fence=fence,
         configs={"provenance":prov,"controller":ctrl}, epoch="a"*32,
         current_installation=str(root/"current-installation.json"))
