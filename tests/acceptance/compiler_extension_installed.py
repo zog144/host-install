@@ -1,6 +1,6 @@
 """Installed additive plan and launcher invocation, disposable CI only.
 
-Fixture preparation uses PR50's existing synthetic source-custody helpers;
+Fixture preparation uses the accepted PR53 synthetic source-custody helpers;
 the actual planning and refusal subprocesses execute the installed aggregate
 under -I -B, without injected sources or monkeypatches. No positive native
 freshness, grant, actual compiler execution or adoption authority is asserted.
@@ -27,7 +27,7 @@ def put(directory, name, value):
     return p
 
 
-def fixture(work, protected, tests, pytest_site):
+def fixture(work, protected, tests, pytest_site, trusted_historical=False):
     # Test-only helper imports, never inherited by the actual CLI.
     sys.path.extend([str(tests),str(pytest_site)])
     from test_provenance import Scenario
@@ -58,6 +58,16 @@ def fixture(work, protected, tests, pytest_site):
     source.builder=ImageBuild(package_dir=source.builder.package_dir,state_dir=source.builder.state,
         provenance=source.provenance,runner=BoxControlRunner(execute=prepare_output),integrity_policy=DEVELOPMENT)
     selected=source.builder.ensure(["fixture"],toolchain=promoted_fixture(source))
+    if trusted_historical:
+        # Missing exact historical recipe/inventory are bound to unchanged
+        # original canonical descriptors; never synthesize the old bytes.
+        bundle=source.provenance.store.bundle([selected.manifest["build_record"]["record"]])
+        root_record=bundle["records"][selected.manifest["build_record"]["record"]]["data"]
+        assembly_inputs=bundle["records"][selected.manifest["build_record"]["inputs"]]["data"]
+        missing={assembly_inputs["recipe"]["digest"],root_record["inventory"]["digest"]}
+        assert len(missing)==2
+        for digest in missing:
+            (source.provenance.root/"artifacts"/digest[7:]).unlink()
     project=work/"project";project.mkdir()
     state=project/"state";state.mkdir()
     package,prov=write_recipes(project,state)
@@ -65,10 +75,10 @@ def fixture(work, protected, tests, pytest_site):
     importer=ImageBuild(package_dir=package,state_dir=state,provenance=prov,integrity_policy=DEVELOPMENT)
     envelope=work/"transfer"
     with tempfile.TemporaryFile() as stream:
-        transfer=export(source.builder,selected.generation,envelope,stream,source_owner=tuple(owner))
+        transfer=export(source.builder,selected.generation,envelope,stream,source_owner=tuple(owner),trusted_historical=trusted_historical)
         stream.seek(0)
         import_generation(importer,envelope,stream,expected_id=transfer["transfer_id"],
-            expected_source=["host-a","project-a"],destination_owner=tuple(owner))
+            expected_source=["host-a","project-a"],destination_owner=tuple(owner),trusted_historical=trusted_historical)
     generation=selected.generation
     target=state/"image-build/generations"/generation
     def publish(name,value):
@@ -93,6 +103,14 @@ def fixture(work, protected, tests, pytest_site):
     desc=dict(identity="fixture-only",evidence_path=summary["path"],evidence_sha256=summary["sha256"])
     subject=inspect_adoption(importer,generation,expected_transfer_id=transfer["transfer_id"],
         destination_owner=tuple(owner),controller_peer=tuple(owner),installation=desc)
+    if trusted_historical:
+        assert subject["trusted_historical"] is True
+        assert subject["historical_omissions"]==transfer["historical_omissions"]
+        assert {r["digest"] for r in subject["historical_omissions"]}>=missing
+        assert subject["provenance_root"]==selected.manifest["build_record"]["record"]
+        assert subject["manifest_sha256"]==transfer["manifest_sha256"]
+    else:
+        assert "trusted_historical" not in subject
     approval=dict(schema=1,kind="portable-generation-adoption-approval-v1",subject=subject,authority="disposable fixture")
     selector=dict(schema=1,kind=a.KIND,phase="pending",boot_id=_boot(),state_path=str(state),package_dir=str(package),
         selection=dict(generation=generation,approval_id=identity(approval)),installation=desc,
@@ -108,6 +126,11 @@ def fixture(work, protected, tests, pytest_site):
     receipt=json.loads(subprocess.check_output([*common,"generation-adopt",generation,"--approval",selector["approval"]["path"],
         "--expected-approval-id",selector["selection"]["approval_id"]],env=a.ENV,cwd="/",text=True))
     selector["phase"]="current";publish("current.json",selector)
+    if trusted_historical:
+        assert receipt["approval"]==approval and receipt["approval_id"]==identity(approval)
+        assert receipt["status"]=="accepted-custody-for-compiler-review"
+        assert (target/"manifest.json").read_bytes()==(envelope/"manifest.json").read_bytes()
+        print("AGGREGATE_INSTALLED_TRUSTED_PROTECTED_ADOPTION_PASS",flush=True)
     put(work,"fixture.json",dict(selector=selector,approval=approval,receipt=receipt,target=str(target),owner_selection=owner_selection))
 
 
@@ -201,5 +224,6 @@ def main():
 
 if __name__=="__main__":
     if sys.argv[1]=="fixture":fixture(*map(Path,sys.argv[2:6]))
+    elif sys.argv[1]=="fixture-trusted":fixture(*map(Path,sys.argv[2:6]),trusted_historical=True)
     elif sys.argv[1]=="resume-fixture":resume_fixture(*map(Path,sys.argv[2:5]))
     else:main()
