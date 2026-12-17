@@ -221,6 +221,46 @@ def main():
     finally:
         shutil.rmtree(work);shutil.rmtree(protected)
 
+    # Independent trusted scenario: actual installed CLI, original canonical
+    # records with explicitly missing historical descriptors, and protected
+    # approval/receipt. Neither installation identity nor grant is inherited
+    # from the strict case.
+    trusted_work=Path(tempfile.mkdtemp(prefix="compiler-trusted-fixture-",dir=home))
+    os.chown(trusted_work,uid,gid)
+    trusted_protected=root/"trusted-extension-authority"
+    trusted_protected.mkdir(mode=0o755)
+    try:
+        child("fixture-trusted",trusted_work,trusted_protected,tests,pytest_site)
+        info=json.loads((trusted_work/"fixture.json").read_bytes())
+        s=info["selector"]
+        approval=info["approval"]
+        subject=approval["subject"]
+        assert subject["trusted_historical"] is True and subject["historical_omissions"]
+        assert info["receipt"]["approval"]==approval
+        auth=a.Authority(trusted_protected)
+        journal=dict(decision=dict(
+            interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
+            owner_selection=info["owner_selection"],approval=approval),
+            receipt=identity(info["receipt"]))
+        with auth.locked():
+            result=auth.producer(journal,s,["plan-shared",info["target"],"alpha"],
+                                 capture=True,extend_compiler=True)
+            plan=json.loads(result.stdout)
+            assert auth.check_plan(journal,s,a.canonical(plan))==plan
+            assert plan["compiler_lineage"]["provenance_root"]==subject["provenance_root"]
+            assert plan["compiler_lineage"]["manifest_sha256"]==subject["manifest_sha256"]
+            for field in ("provenance_root","manifest_sha256"):
+                bad=json.loads(json.dumps(journal))
+                bad["decision"]["approval"]["subject"][field]="0"*64
+                try:auth.check_plan(bad,s,a.canonical(plan))
+                except a.AuthorityError as exc:assert "lineage differs" in str(exc)
+                else:raise AssertionError("historical "+field+" substitution admitted")
+            assert not (Path(s["state_path"])/"image-build/pipelines"/plan["opening"]["pipeline_id"]).exists()
+            print("AGGREGATE_INSTALLED_TRUSTED_PR72_LINEAGE_NO_GRANT_PASS",flush=True)
+    finally:
+        shutil.rmtree(trusted_work)
+        shutil.rmtree(trusted_protected)
+
 
 if __name__=="__main__":
     if sys.argv[1]=="fixture":fixture(*map(Path,sys.argv[2:6]))
