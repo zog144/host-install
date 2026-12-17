@@ -19,14 +19,14 @@ import tomllib
 
 BASE="d47d86b363824c718d9c165124cb55bbed12e0f9"
 PINS={
- "image-build":"fb6dfff5e4df4c60deb5f3fe5e75ee00755b534c",
+ "image-build":"e2ef9b4be39945a30216f838c3556d66bfcdd425",
  "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
  "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032",
  "build-record":"c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
  "host-deploy":"15230d3fd62ed77e8a4aa8704e42e33ee7db9a5c",
  "host-identify":"59dbc181f54c6ac29ee5eb1f83b6f322fb73c037",
 }
-VERSION="0.1.0+compiler.extension.state.layout"
+VERSION="0.1.0+compiler.trusted.historical"
 ENTRY='host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"\nhost-deploy-compiler-adoption-authority = "zog.host_deploy.compiler_adoption_authority:main"'
 
 
