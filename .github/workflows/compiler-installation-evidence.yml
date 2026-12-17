@@ -1,7 +1,7 @@
 name: Compiler destination installation evidence
 on:
   push:
-    branches: [regular/compiler-state-layout-20261216]
+    branches: [regular/trusted-historical-installation-20261217]
   pull_request:
     paths:
       - src/zog/host_install/compiler_installation_evidence.py
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: fb6dfff5e4df4c60deb5f3fe5e75ee00755b534c
+          ref: e2ef9b4be39945a30216f838c3556d66bfcdd425
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -95,7 +95,7 @@ jobs:
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: compiler-extension-state-layout-offline-candidate
+          name: compiler-trusted-historical-offline-candidate
           path: |
             ${{ runner.temp }}/adoption-candidate/wheels
             ${{ runner.temp }}/adoption-candidate/aggregate-source-receipt.json
