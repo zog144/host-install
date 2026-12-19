@@ -96,10 +96,10 @@ def stamp(s):
             s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
-def trusted(s, directory=False):
+def trusted(s, directory=False, native_bytecode=False):
     need(s.st_uid == 0 and s.st_gid == 0 and not s.st_mode & 0o022
          and (stat.S_ISDIR(s.st_mode) if directory else
-              stat.S_ISREG(s.st_mode) and s.st_nlink == 1),
+              stat.S_ISREG(s.st_mode) and (s.st_nlink == 1 or native_bytecode)),
          "unprotected installation evidence path")
 
 
@@ -127,14 +127,14 @@ def mount_id(fd):
                     if line.startswith("mnt_id:")))
 
 
-def read(p, *, limit=LIMIT, content=True):
+def read(p, *, limit=LIMIT, content=True, native_bytecode=False):
     p = path(p)
     parent = directory(p.parent, True)
     try:
         fd = os.open(p.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         try:
             before = os.fstat(fd)
-            trusted(before)
+            trusted(before, native_bytecode=native_bytecode)
             need(before.st_size <= limit, "selected file exceeds read bound")
             with open(f"/proc/self/fd/{fd}", "rb") as stream:
                 need(stamp(os.fstat(stream.fileno())) == stamp(before), "file redirected")
@@ -152,7 +152,7 @@ def read(p, *, limit=LIMIT, content=True):
                              inode=[before.st_dev, before.st_ino], uid=before.st_uid,
                              gid=before.st_gid, mode=stat.S_IMODE(before.st_mode),
                              mtime_ns=before.st_mtime_ns,ctime_ns=before.st_ctime_ns,
-                             mount_id=mount_id(fd))
+                             mount_id=mount_id(fd), **({"native_link_count": before.st_nlink} if native_bytecode and before.st_nlink > 1 else {}))
         finally:
             os.close(fd)
     finally:
@@ -408,13 +408,24 @@ def inventory(roots, singles=(), aliases=None):
                         mount_id=alias_mount,link_target=str(target))
                     seen_aliases.add(str(p))
                 else:
-                    _, row = read(p, content=False)
+                    _, row = read(p, content=False, native_bytecode=(index>0 and root.name=="python3.12" and p.suffix==".pyc" and p.parent.name=="__pycache__"))
                 need(row["mount_id"] == mid and str(p) not in result, "runtime file mount or duplicate")
                 result[str(p)] = row
     for p in singles:
         p = str(path(p))
         need(p not in result, "duplicate native runtime selection")
         result[p] = read(p, content=False)[1]
+    # RPM may share identical optimization-level bytecode in the native
+    # stdlib. Admit only complete, protected in-root inode groups; never
+    # extend this exception to wheel payloads, evidence or external files.
+    groups={}
+    for name,row in result.items():
+        if "native_link_count" in row:
+            groups.setdefault(tuple(row["inode"]),[]).append(row)
+    for rows in groups.values():
+        need(all(r["native_link_count"]==len(rows) and
+                 all(r[k]==rows[0][k] for k in ("sha256","size","mode","uid","gid","mtime_ns","ctime_ns","mount_id"))
+                 for r in rows), "native bytecode hardlink closure incomplete or changed")
     need(seen_aliases==set(aliases) and all(row["link_target"] in result and "link_target" not in result[row["link_target"]]
          for row in result.values() if "link_target" in row),"native alias target absent from selected closure")
     return dict(sorted(result.items()))
