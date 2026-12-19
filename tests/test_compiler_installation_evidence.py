@@ -373,3 +373,30 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout):
     with pytest.raises(e.Hold, match="stale installed|exact selected physical"):
         e.verify(ref, desc)
     print("COMPATIBLE_STORAGE_LAYOUT_PASS", layout)
+
+
+def test_native_bytecode_closed_hardlinks(root):
+    prefix=root/"venv";prefix.mkdir()
+    stdlib=root/"python3.12";stdlib.mkdir()
+    cache=stdlib/"__pycache__";cache.mkdir()
+    a=cache/"m.cpython-312.pyc";a.write_bytes(b"fixture")
+    b=cache/"m.cpython-312.opt-1.pyc";os.link(a,b)
+    c=cache/"m.cpython-312.opt-2.pyc";os.link(a,c)
+    rows=e.inventory([prefix,stdlib])
+    assert all(rows[str(p)]["native_link_count"]==3 for p in (a,b,c))
+    with pytest.raises(e.Hold):e.read(a)
+    c.unlink()
+    assert e.inventory([prefix,stdlib])[str(a)]["native_link_count"]==2
+    outside=root/"outside.pyc";os.link(a,outside)
+    with pytest.raises(e.Hold,match="hardlink closure"):e.inventory([prefix,stdlib])
+    outside.unlink()
+    a.chmod(0o666)
+    with pytest.raises(e.Hold):e.inventory([prefix,stdlib])
+    a.chmod(0o644)
+    v=prefix/"bad.pyc";os.link(a,v)
+    with pytest.raises(e.Hold):e.inventory([prefix,stdlib])
+    v.unlink()
+    a.unlink();b.unlink()
+    x=stdlib/"module.py";x.write_bytes(b"source")
+    os.link(x,stdlib/"other.py")
+    with pytest.raises(e.Hold):e.inventory([prefix,stdlib])
