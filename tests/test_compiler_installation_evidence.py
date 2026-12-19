@@ -264,8 +264,8 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout):
                      mount_path=mount_path, mount_root=mount_root))
     # Hardcode the accepted tuple independently of the implementation constant.
     sources = {
-        "image-build": "e2ef9b4be39945a30216f838c3556d66bfcdd425",
-        "host-deploy": "15230d3fd62ed77e8a4aa8704e42e33ee7db9a5c",
+        "image-build": "3d30d77b9a66c8efbbda546dd686edec6a7975f0",
+        "host-deploy": "2782a64eeee611c5e07e6442c297388dd96bb9a7",
         "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
         "root-control": "6d75a571bb3cc87d4d7fb026ee7405966f122032",
         "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
