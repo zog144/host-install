@@ -319,6 +319,16 @@ def main():
             assert lineage["manifest_sha256"]==subject["manifest_sha256"]
             assert plan["extend_compiler"] is True
             assert auth.check_plan(journal,s,a.canonical(plan))==plan
+            no_extension=dict(plan);no_extension.pop("extend_compiler")
+            try:auth.check_plan(journal,s,a.canonical(no_extension))
+            except a.AuthorityError:pass
+            else:raise AssertionError("filesystem-only opening without additive extension admitted")
+            legacy=json.loads(json.dumps(plan))
+            legacy["compiler_lineage"].pop("baseline_id")
+            legacy["compiler_lineage"].update(schema=1,provenance_root="0"*64)
+            try:auth.check_plan(journal,s,a.canonical(legacy))
+            except a.AuthorityError:pass
+            else:raise AssertionError("unreviewed legacy provenance root admitted for baseline")
             for field in ("baseline_id","manifest_sha256"):
                 tampered=json.loads(json.dumps(plan))
                 tampered["compiler_lineage"][field]="0"*64
