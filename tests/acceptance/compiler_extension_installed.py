@@ -289,6 +289,54 @@ def main():
         shutil.rmtree(trusted_work)
         shutil.rmtree(trusted_protected)
 
+    # PR56 filesystem-only mode has NO inherited canonical record store.
+    # Execute the separately selected schema-2 plan through the installed
+    # Host-deploy authority (not merely the Image-build fixture assertions).
+    baseline_work=Path(tempfile.mkdtemp(prefix="compiler-baseline-fixture-",dir=home))
+    os.chown(baseline_work,uid,gid)
+    baseline_protected=root/"filesystem-baseline-authority"
+    baseline_protected.mkdir(mode=0o755)
+    try:
+        child("fixture-filesystem",baseline_work,baseline_protected,tests,pytest_site)
+        info=json.loads((baseline_work/"fixture.json").read_bytes())
+        s=info["selector"];approval=info["approval"];receipt=info["receipt"]
+        subject=approval["subject"]
+        assert subject["mode"]=="filesystem-only"
+        assert "provenance_root" not in subject and "graph_sha256" not in subject
+        assert subject["baseline"]["historical_production"]=="unverified"
+        assert receipt["approval"]==approval
+        auth=a.Authority(baseline_protected)
+        journal=dict(decision=dict(
+            interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
+            owner_selection=info["owner_selection"],approval=approval),
+            receipt=identity(receipt))
+        with auth.locked():
+            result=auth.producer(journal,s,["plan-shared",info["target"],"alpha"],
+                                 capture=True,extend_compiler=True)
+            plan=json.loads(result.stdout)
+            lineage=plan["compiler_lineage"]
+            assert lineage["schema"]==2 and lineage["baseline_id"]==subject["baseline_id"]
+            assert lineage["manifest_sha256"]==subject["manifest_sha256"]
+            assert plan["extend_compiler"] is True
+            assert auth.check_plan(journal,s,a.canonical(plan))==plan
+            for field in ("baseline_id","manifest_sha256"):
+                tampered=json.loads(json.dumps(plan))
+                tampered["compiler_lineage"][field]="0"*64
+                try:auth.check_plan(journal,s,a.canonical(tampered))
+                except a.AuthorityError:pass
+                else:raise AssertionError("schema-2 "+field+" substitution admitted")
+            altered=json.loads(json.dumps(journal))
+            altered["decision"]["approval"]["subject"]["baseline"]["source_generation"]="0"*64
+            try:auth.check_plan(altered,s,a.canonical(plan))
+            except a.AuthorityError:pass
+            else:raise AssertionError("changed source baseline descriptor admitted")
+            assert not (Path(s["state_path"])/"image-build/pipelines"/plan["opening"]["pipeline_id"]).exists()
+            assert not (baseline_work/"absent-controller.sock").exists()
+            print("AGGREGATE_INSTALLED_FILESYSTEM_BASELINE_PR73_SCHEMA2_PLAN_PASS",flush=True)
+    finally:
+        shutil.rmtree(baseline_work)
+        shutil.rmtree(baseline_protected)
+
 
 if __name__=="__main__":
     if sys.argv[1]=="fixture":fixture(*map(Path,sys.argv[2:6]))
