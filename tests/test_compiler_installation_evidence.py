@@ -400,3 +400,33 @@ def test_native_bytecode_closed_hardlinks(root):
     x=stdlib/"module.py";x.write_bytes(b"source")
     os.link(x,stdlib/"other.py")
     with pytest.raises(e.Hold):e.inventory([prefix,stdlib])
+
+
+def test_configured_base_identity_with_generic_python_fallback(root):
+    # Real copied 3.12 interpreter; generic python3 points to actual 3.9.
+    import subprocess
+    old = Path(os.environ["ZOG_TEST_PYTHON39"]).resolve()
+    assert subprocess.check_output([old,"-I","-B","-c","import sys;print(sys.version_info[:2])"],text=True).strip()=="(3, 9)"
+    home=root/"base";home.mkdir()
+    base=home/"python3.12";shutil.copyfile("/usr/bin/python3.12",base);base.chmod(0o755)
+    (home/"python3").symlink_to(old)
+    prefix=root/"venv";(prefix/"bin").mkdir(parents=True)
+    interpreter=prefix/"bin/python";shutil.copyfile(base,interpreter);interpreter.chmod(0o755)
+    probe="import json,os,sys,sysconfig;print(json.dumps(dict(version=sys.version,soabi=sysconfig.get_config_var('SOABI'),base_prefix=sys.base_prefix,kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),platstdlib=sysconfig.get_path('platstdlib'),base_executable=os.path.realpath(sys._base_executable))))"
+    direct=json.loads(subprocess.check_output([base,"-I","-B","-c",probe],text=True))
+    cfg=prefix/"pyvenv.cfg"
+    cfg.write_text(f"home = {home}\ninclude-system-site-packages = false\nversion = {direct['version'].split()[0]}\nexecutable = {base}\n")
+    obs=json.loads(subprocess.check_output([interpreter,"-I","-B","-c",probe],text=True))
+    assert obs["base_executable"]==str(old)
+    assert obs["kernel_executable"]==str(interpreter)
+    roots=[prefix,*sorted({Path(direct[k]).resolve() for k in ("stdlib","platstdlib")})]
+    measured=e.inventory([prefix],[str(base)])
+    assert e.base_identity(prefix,interpreter,measured,obs,roots)["configured_base"]==str(base)
+    assert str(old) not in measured
+    for key,value in [("version","3.9.25"),("kernel_executable",str(old)),("stdlib","/foreign"),("soabi","wrong")]:
+        with pytest.raises(e.Hold):e.base_identity(prefix,interpreter,measured,dict(obs,**{key:value}),roots)
+    with pytest.raises(e.Hold):e.base_identity(prefix,interpreter,measured,obs,[prefix])
+    wrong=dict(measured);wrong[str(base)]=dict(wrong[str(base)],sha256="0"*64)
+    with pytest.raises(e.Hold):e.base_identity(prefix,interpreter,wrong,obs,roots)
+    cfg.write_text(cfg.read_text().replace(str(base),str(old)))
+    with pytest.raises(e.Hold):e.base_identity(prefix,interpreter,measured,obs,roots)
