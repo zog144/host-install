@@ -532,6 +532,35 @@ def runtime_layout(cfg, owner):
     return prefix,interpreter,site,roots
 
 
+def base_identity(prefix, interpreter, measured, observation, roots):
+    """Bind the configured copied base, not CPython's basename fallback."""
+    raw, row = read(prefix/"pyvenv.cfg")
+    need(row == measured[str(prefix/"pyvenv.cfg")], "venv configuration changed")
+    values = {}
+    for line in raw.decode("utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        need(sep and key.strip() not in values, "invalid venv configuration")
+        values[key.strip()] = value.strip()
+    base = path(values.get("executable", ""))
+    home = path(values.get("home", ""))
+    need(base.parent == home and base.name == "python3.12"
+         and not base.is_relative_to(prefix)
+         and str(base) in measured
+         and measured[str(base)]["sha256"] == measured[str(interpreter)]["sha256"]
+         and values.get("include-system-site-packages") == "false"
+         and observation["version"].split()[0] == values.get("version")
+         and observation["kernel_executable"] == str(interpreter),
+         "configured Python base identity differs")
+    direct = decode(command([base,"-I","-B","-c",
+        "import json,os,sys,sysconfig;print(json.dumps(dict(version=sys.version,soabi=sysconfig.get_config_var('SOABI'),base_prefix=sys.base_prefix,kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),platstdlib=sysconfig.get_path('platstdlib'))))"]).encode())
+    need(direct["kernel_executable"] == str(base)
+         and all(direct[k] == observation[k] for k in ("version","soabi","base_prefix"))
+         and direct["stdlib"] == observation["stdlib"]
+         and all(Path(p).resolve() in roots[1:] for p in (direct["stdlib"],direct["platstdlib"])),
+         "configured Python base runtime differs")
+    return dict(configured_base=str(base), configuration=row, direct=direct)
+
+
 def runtime(cfg, owner, account_report):
     fields(cfg, "prefix interpreter site wheels inventory native_roots native_files native_aliases manifest sources source_receipt launcher")
     prefix,interpreter,site,roots=runtime_layout(cfg,owner)
@@ -590,7 +619,7 @@ def runtime(cfg, owner, account_report):
     need(launcher == prefix/"bin/root-control" and str(launcher) in measured, "wrong selected daemon launcher")
     need(launcher.read_bytes().splitlines()[0] == b"#!" + os.fsencode(interpreter), "launcher interpreter differs")
     probe = r"""
-import importlib,importlib.metadata as md,json,sys,sysconfig
+import importlib,importlib.metadata as md,json,os,sys,sysconfig
 from pathlib import Path
 from zog.box_control.shared_builds import CLIENT_COMPLETE
 from zog.root_control.shared_compilation import LIVE_ACTIVATION
@@ -605,20 +634,19 @@ for name in ('image_build','box_control','root_control','build_record','host_ins
     module=importlib.import_module('zog.'+name)
     origins[name]=module.__file__
 print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executable=str(Path(sys._base_executable).resolve()),base_prefix=sys.base_prefix,version=sys.version,
-    soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),sys_path=sys.path,
+    kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),sys_path=sys.path,
     origins=origins,entry_points=entries,client_complete=CLIENT_COMPLETE,
     live_activation=LIVE_ACTIVATION,capability_complete=CAPABILITY_COMPLETE),sort_keys=True))
 """
     observation = decode(command([interpreter,"-I","-B","-c",probe]).encode())
     need(observation["prefix"] == str(prefix) and observation["executable"] == str(interpreter)
          and observation["site"] == str(site) and observation["version"].startswith("3.12.")
-         and observation["base_executable"] in measured
-         and measured[observation["base_executable"]]["sha256"]==measured[str(interpreter)]["sha256"]
          and all(v in measured for v in observation["origins"].values())
          and all(p and (Path(p).is_relative_to(site) or
                  any(Path(p).is_relative_to(root) for root in cfg["native_roots"]) or
                  (p.endswith(".zip") and not Path(p).exists())) for p in observation["sys_path"]),
          "installed interpreter/import closure differs")
+    base_binding = base_identity(prefix, interpreter, measured, observation, roots)
     need(observation["client_complete"] is compatible(revisions) and observation["live_activation"] is False
          and observation["capability_complete"] is False, "unreviewed capability selection")
     # Verify the exact producer can actually import and use the installed
@@ -633,7 +661,7 @@ print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executabl
          == "No broken requirements found.", "dependency closure differs")
     need(inventory([prefix,*cfg["native_roots"]],cfg["native_files"],cfg["native_aliases"]) == measured, "runtime changed during probe")
     return dict(inventory=measured, distributions=distributions, manifest=manifest_row,
-                sources=revisions, source_receipt=source_row, elf=elf, observation=observation, capability="client-capable" if compatible(revisions) else "off",
+                sources=revisions, source_receipt=source_row, elf=elf, observation=observation, base_binding=base_binding, capability="client-capable" if compatible(revisions) else "off",
                 producer_import="observed-under-selected-uid-gid",
                 pip_check="No broken requirements found.")
 
