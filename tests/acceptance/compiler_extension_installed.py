@@ -27,7 +27,7 @@ def put(directory, name, value):
     return p
 
 
-def fixture(work, protected, tests, pytest_site, trusted_historical=False):
+def fixture(work, protected, tests, pytest_site, trusted_historical=False, filesystem_only=False):
     # Test-only helper imports, never inherited by the actual CLI.
     sys.path.extend([str(tests),str(pytest_site)])
     from test_provenance import Scenario
@@ -68,6 +68,12 @@ def fixture(work, protected, tests, pytest_site, trusted_historical=False):
         assert len(missing)==2
         for digest in missing:
             (source.provenance.root/"artifacts"/digest[7:]).unlink()
+    if filesystem_only:
+        # PR56 must not recover or consume the original canonical history.
+        # The retained compiler's software bytes and original descriptive
+        # manifest are the imported baseline, not historical Build Records.
+        shutil.rmtree(source.provenance.root)
+        assert not source.provenance.root.exists()
     project=work/"project";project.mkdir()
     state=project/"state";state.mkdir()
     package,prov=write_recipes(project,state)
@@ -75,10 +81,25 @@ def fixture(work, protected, tests, pytest_site, trusted_historical=False):
     importer=ImageBuild(package_dir=package,state_dir=state,provenance=prov,integrity_policy=DEVELOPMENT)
     envelope=work/"transfer"
     with tempfile.TemporaryFile() as stream:
-        transfer=export(source.builder,selected.generation,envelope,stream,source_owner=tuple(owner),trusted_historical=trusted_historical)
-        stream.seek(0)
-        import_generation(importer,envelope,stream,expected_id=transfer["transfer_id"],
-            expected_source=["host-a","project-a"],destination_owner=tuple(owner),trusted_historical=trusted_historical)
+        if filesystem_only:
+            from zog.image_build import filesystem_transfer
+            from zog.image_build.compiler_baseline import stage
+            transfer=filesystem_transfer.export(source.builder.state,selected.generation,envelope,stream,
+                                                source_owner=tuple(owner))
+            stream.seek(0)
+            staging=work/"received"
+            filesystem_transfer.receive(envelope,staging,stream,
+                expected_id=transfer["transfer_id"],destination_owner=tuple(owner))
+            stage(importer,staging,expected_id=transfer["transfer_id"],
+                expected_source=["host-a","project-a"],destination_owner=tuple(owner))
+            assert not staging.exists()
+        else:
+            transfer=export(source.builder,selected.generation,envelope,stream,source_owner=tuple(owner),
+                            trusted_historical=trusted_historical)
+            stream.seek(0)
+            import_generation(importer,envelope,stream,expected_id=transfer["transfer_id"],
+                expected_source=["host-a","project-a"],destination_owner=tuple(owner),
+                trusted_historical=trusted_historical)
     generation=selected.generation
     target=state/"image-build/generations"/generation
     def publish(name,value):
@@ -109,6 +130,13 @@ def fixture(work, protected, tests, pytest_site, trusted_historical=False):
         assert {r["digest"] for r in subject["historical_omissions"]}>=missing
         assert subject["provenance_root"]==selected.manifest["build_record"]["record"]
         assert subject["manifest_sha256"]==transfer["manifest_sha256"]
+    elif filesystem_only:
+        assert subject["mode"]=="filesystem-only" and "provenance_root" not in subject
+        assert subject["baseline"]["historical_production"]=="unverified"
+        assert subject["baseline"]["inherited_packages"]==["fixture"]
+        descriptor=state/"image-build/imports"/generation/"compiler-baseline.json"
+        assert hashlib.sha256(descriptor.read_bytes()).hexdigest()==subject["baseline_id"]
+        assert subject["manifest_sha256"]==transfer["manifest_sha256"]
     else:
         assert "trusted_historical" not in subject
     approval=dict(schema=1,kind="portable-generation-adoption-approval-v1",subject=subject,authority="disposable fixture")
@@ -126,11 +154,11 @@ def fixture(work, protected, tests, pytest_site, trusted_historical=False):
     receipt=json.loads(subprocess.check_output([*common,"generation-adopt",generation,"--approval",selector["approval"]["path"],
         "--expected-approval-id",selector["selection"]["approval_id"]],env=a.ENV,cwd="/",text=True))
     selector["phase"]="current";publish("current.json",selector)
-    if trusted_historical:
+    if trusted_historical or filesystem_only:
         assert receipt["approval"]==approval and receipt["approval_id"]==identity(approval)
         assert receipt["status"]=="accepted-custody-for-compiler-review"
         assert (target/"manifest.json").read_bytes()==(envelope/"manifest.json").read_bytes()
-        print("AGGREGATE_INSTALLED_TRUSTED_PROTECTED_ADOPTION_PASS",flush=True)
+        print("AGGREGATE_INSTALLED_"+("BASELINE" if filesystem_only else "TRUSTED")+"_PROTECTED_ADOPTION_PASS",flush=True)
     put(work,"fixture.json",dict(selector=selector,approval=approval,receipt=receipt,target=str(target),owner_selection=owner_selection))
 
 
@@ -261,9 +289,68 @@ def main():
         shutil.rmtree(trusted_work)
         shutil.rmtree(trusted_protected)
 
+    # PR56 filesystem-only mode has NO inherited canonical record store.
+    # Execute the separately selected schema-2 plan through the installed
+    # Host-deploy authority (not merely the Image-build fixture assertions).
+    baseline_work=Path(tempfile.mkdtemp(prefix="compiler-baseline-fixture-",dir=home))
+    os.chown(baseline_work,uid,gid)
+    baseline_protected=root/"filesystem-baseline-authority"
+    baseline_protected.mkdir(mode=0o755)
+    try:
+        child("fixture-filesystem",baseline_work,baseline_protected,tests,pytest_site)
+        info=json.loads((baseline_work/"fixture.json").read_bytes())
+        s=info["selector"];approval=info["approval"];receipt=info["receipt"]
+        subject=approval["subject"]
+        assert subject["mode"]=="filesystem-only"
+        assert "provenance_root" not in subject and "graph_sha256" not in subject
+        assert subject["baseline"]["historical_production"]=="unverified"
+        assert receipt["approval"]==approval
+        auth=a.Authority(baseline_protected)
+        journal=dict(decision=dict(
+            interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
+            owner_selection=info["owner_selection"],approval=approval),
+            receipt=identity(receipt))
+        with auth.locked():
+            result=auth.producer(journal,s,["plan-shared",info["target"],"alpha"],
+                                 capture=True,extend_compiler=True)
+            plan=json.loads(result.stdout)
+            lineage=plan["compiler_lineage"]
+            assert lineage["schema"]==2 and lineage["baseline_id"]==subject["baseline_id"]
+            assert lineage["manifest_sha256"]==subject["manifest_sha256"]
+            assert plan["extend_compiler"] is True
+            assert auth.check_plan(journal,s,a.canonical(plan))==plan
+            no_extension=dict(plan);no_extension.pop("extend_compiler")
+            try:auth.check_plan(journal,s,a.canonical(no_extension))
+            except a.AuthorityError:pass
+            else:raise AssertionError("filesystem-only opening without additive extension admitted")
+            legacy=json.loads(json.dumps(plan))
+            legacy["compiler_lineage"].pop("baseline_id")
+            legacy["compiler_lineage"].update(schema=1,provenance_root="0"*64)
+            try:auth.check_plan(journal,s,a.canonical(legacy))
+            except a.AuthorityError:pass
+            else:raise AssertionError("unreviewed legacy provenance root admitted for baseline")
+            for field in ("baseline_id","manifest_sha256"):
+                tampered=json.loads(json.dumps(plan))
+                tampered["compiler_lineage"][field]="0"*64
+                try:auth.check_plan(journal,s,a.canonical(tampered))
+                except a.AuthorityError:pass
+                else:raise AssertionError("schema-2 "+field+" substitution admitted")
+            altered=json.loads(json.dumps(journal))
+            altered["decision"]["approval"]["subject"]["baseline"]["source_generation"]="0"*64
+            try:auth.check_plan(altered,s,a.canonical(plan))
+            except a.AuthorityError:pass
+            else:raise AssertionError("changed source baseline descriptor admitted")
+            assert not (Path(s["state_path"])/"image-build/pipelines"/plan["opening"]["pipeline_id"]).exists()
+            assert not (baseline_work/"absent-controller.sock").exists()
+            print("AGGREGATE_INSTALLED_FILESYSTEM_BASELINE_PR73_SCHEMA2_PLAN_PASS",flush=True)
+    finally:
+        shutil.rmtree(baseline_work)
+        shutil.rmtree(baseline_protected)
+
 
 if __name__=="__main__":
     if sys.argv[1]=="fixture":fixture(*map(Path,sys.argv[2:6]))
     elif sys.argv[1]=="fixture-trusted":fixture(*map(Path,sys.argv[2:6]),trusted_historical=True)
+    elif sys.argv[1]=="fixture-filesystem":fixture(*map(Path,sys.argv[2:6]),filesystem_only=True)
     elif sys.argv[1]=="resume-fixture":resume_fixture(*map(Path,sys.argv[2:5]))
     else:main()

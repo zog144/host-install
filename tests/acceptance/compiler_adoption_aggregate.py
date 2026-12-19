@@ -380,11 +380,10 @@ print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
                         root,runner.pw_dir,str(runner.pw_uid),str(runner.pw_gid),
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],
                         env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted"),check=True,cwd="/")
-        # Reuse the independently accepted corrected PR50 fixture against
-        # the installed aggregate (not a source producer). Disable upstream
-        # pytest pythonpath configuration, which would inject src/.
-        # The fixture exercises A -> B -> reapproval -> C and the new
-        # inherited-edge regressions using its existing hosted controller.
+        # Reuse PR56's existing actual GCC A -> B -> reapproval -> C fixture
+        # for strict, trusted-historical, and filesystem-only baseline modes.
+        # This is the installed wheel under -I -B, never the source producer;
+        # upstream pytest pythonpath injection is disabled.
         corrected=r"""
 import sys
 from pathlib import Path
@@ -400,7 +399,7 @@ status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
     sys.argv[2]+'/test_compiler_extension.py::test_compiler_descendant_real_compile_link_reapproval_and_next_input'])
 assert status==0, status
 assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
-print('AGGREGATE_CORRECTED_PR50_INHERITED_EDGE_AND_DESCENDANT_PASS',flush=True)
+print('AGGREGATE_PR56_INSTALLED_STRICT_TRUSTED_FILESYSTEM_GCC_A_B_C_PASS',flush=True)
 """
         subprocess.run([prefix/"bin/python","-I","-B","-c",corrected,pytest_site,
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests"],
