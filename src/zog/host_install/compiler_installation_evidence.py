@@ -978,7 +978,7 @@ def identity(cfg, selection, interpreter):
                 completion = consumed(operations_fd, authorization(b))
                 need(completion is not None and completion["receipt"] == p["receipt"],
                      "original consumed identity changed")
-                binding_raw = state_raw(operations_fd, "identity-binding.json", mode=0o444, links=(1, 2))
+                binding_raw = state_raw(operations_fd, "identity-binding.json", mode=0o444, links=(1,))
                 need(binding_raw is not None, "fresh Host identity binding not published")
                 identity_binding = decode(binding_raw)
                 fields(identity_binding, "schema kind installation_id state_volume_id host_uuid fingerprint authorization_id bootstrap_sha256 marker_sha256 consumption_sha256 created_boot_id")
