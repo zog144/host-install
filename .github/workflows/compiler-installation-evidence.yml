@@ -1,7 +1,7 @@
 name: Compiler destination installation evidence
 on:
   push:
-    branches: [regular/native-base-identity-20261219]
+    branches: [regular/native-split-site-20261220]
   pull_request:
     paths:
       - src/zog/host_install/compiler_installation_evidence.py
@@ -92,6 +92,15 @@ jobs:
       - name: Actual compatible installed aggregate and authority port
         run: |
           sudo env PYTHONPATH="$GITHUB_WORKSPACE/src" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(which python)" -B tests/acceptance/compiler_adoption_aggregate.py "$RUNNER_TEMP/adoption-candidate"
+      - name: Actual Amazon Linux split-site installed wheel regression
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/adoption-candidate:/bundle:ro" -v "$GITHUB_WORKSPACE/tests/acceptance/compiler_native_split_site.py:/test.py:ro" amazonlinux:2023 bash -euxc '
+            dnf install -y python3.12 python3.12-pip
+            /usr/bin/python3.12 -I -B -m venv --copies --without-pip /opt/runtime
+            if test -L /opt/runtime/lib64; then test "$(readlink /opt/runtime/lib64)" = lib; unlink /opt/runtime/lib64; fi
+            /usr/bin/python3.12 -I -B -m pip --python /opt/runtime/bin/python --isolated install --no-index --no-compile /bundle/wheels/*.whl
+            /opt/runtime/bin/python -I -B /test.py
+          '
       - name: Build candidate wheelhouse inventory
         run: |
           cd "$RUNNER_TEMP/adoption-candidate"
@@ -99,7 +108,7 @@ jobs:
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: compiler-native-base-identity-offline-candidate
+          name: compiler-native-split-site-offline-candidate
           path: |
             ${{ runner.temp }}/adoption-candidate/wheels
             ${{ runner.temp }}/adoption-candidate/aggregate-source-receipt.json
