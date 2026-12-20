@@ -202,7 +202,7 @@ def validate_fresh_identity_binding(bundle, binding, consumed_record, host_uuid,
     installation ID, STATE association and key. A successor must independently
     authenticate its current bundle, not reconstruct an original bootstrap.
     """
-    from .state_contract import identifier, installation_mode
+    from .state_contract import identifier
     identifier(host_uuid)
     sha(fingerprint)
     fields(binding, 'schema kind installation_id state_volume_id host_uuid fingerprint authorization_id bootstrap_sha256 marker_sha256 consumption_sha256 created_boot_id')
@@ -241,8 +241,8 @@ def validate_fresh_identity_binding(bundle, binding, consumed_record, host_uuid,
     else:
         require(current['operation'] in ('upgrade', 'reinstall')
                 and bundle['bootstrap']['mode'] in ('fresh', 'existing')
-                and bundle['bootstrap']['configuration_revision'] > 0
-                and installation_mode(current) == 'non-resident',
+                and type(bundle['bootstrap']['configuration_revision']) is int
+                and bundle['bootstrap']['configuration_revision'] > 0,
                 'identity-binding', 'unreviewed successor identity transition')
         # Current configuration is trusted only after canonical installation,
         # state and independently selected current-installation verification.
