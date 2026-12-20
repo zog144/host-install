@@ -26,7 +26,7 @@ PINS={
  "host-deploy":"2782a64eeee611c5e07e6442c297388dd96bb9a7",
  "host-identify":"59dbc181f54c6ac29ee5eb1f83b6f322fb73c037",
 }
-VERSION="0.1.0+compiler.native.base.identity"
+VERSION="0.1.0+compiler.native.split.site"
 ENTRY='host-install-compiler-installation-inspect = "zog.host_install.compiler_installation_evidence:main"\nhost-deploy-compiler-adoption-authority = "zog.host_deploy.compiler_adoption_authority:main"'
 
 
