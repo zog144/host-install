@@ -242,7 +242,7 @@ def bind_fresh_identity_live(host_uuid, fingerprint):
 def worker_process(action, auth, receipt):
     """Use subprocess's credential setup, not a shell or root key loading."""
     request = dict(action=action, authorization=auth, receipt=receipt)
-    result = subprocess.run([sys.executable, '-m', 'zog.host_install.identity_worker'], input=canonical(request),
+    result = subprocess.run([sys.executable, '-I', '-B', '-m', 'zog.host_install.identity_worker'], input=canonical(request),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
                             user=970, group=970, extra_groups=[972, 973], close_fds=True,
                             cwd='/', env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
