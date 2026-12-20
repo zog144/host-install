@@ -49,9 +49,22 @@ def test_bind_fresh_identity_after_durable_consumption():
             ops=root/"host-install/operations"
             original=(ops/"identity-consumed.json").read_bytes()
             calls.clear()
-            with pytest.raises(StateError):bind_fresh_identity(c,HOST,"b"*64,worker,BOOT)
+            with pytest.raises(StateError):bind_fresh_identity(c,HOST,"b"*64,worker,BOOT,projected_receipt=result['receipt'])
             assert not (ops/"identity-binding.json").exists()
-            chosen=bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)
+            # Even an internal root helper cannot bypass the same-boot
+            # original projection receipt publication precondition.
+            binding_before=root/"host-install/operations/identity-binding.json"
+            key_dir=root/"host-discover/identity"
+            key_info=key_dir.stat()
+            old_consumed=(ops/"identity-consumed.json").read_bytes()
+            with pytest.raises(TypeError):
+                bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)
+            with pytest.raises(StateError):
+                bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT,projected_receipt=None)
+            assert not binding_before.exists()
+            assert (ops/"identity-consumed.json").read_bytes()==old_consumed
+            assert key_dir.stat().st_ino==key_info.st_ino
+            chosen=bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT,projected_receipt=result['receipt'])
             assert chosen["control_authorized"] is False
             assert calls==["load-existing", "load-existing"]
             binding=(ops/"identity-binding.json")
@@ -61,12 +74,12 @@ def test_bind_fresh_identity_after_durable_consumption():
             assert record["consumption_sha256"]==digest(__import__("json").loads(original))
             assert binding.stat().st_mode&0o777==0o444
             assert (ops/"identity-consumed.json").read_bytes()==original
-            assert bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)==chosen
-            with pytest.raises(StateError):bind_fresh_identity(c,"ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee",FINGERPRINT,worker,BOOT)
+            assert bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT,projected_receipt=result['receipt'])==chosen
+            with pytest.raises(StateError):bind_fresh_identity(c,"ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee",FINGERPRINT,worker,BOOT,projected_receipt=result['receipt'])
             assert binding.read_bytes()==canonical(record)
             binding.unlink()
             (ops/"identity-consumed.json").unlink()
-            with pytest.raises(StateError):bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)
+            with pytest.raises(StateError):bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT,projected_receipt=result['receipt'])
             assert not binding.exists()
         finally: c.close()
 
