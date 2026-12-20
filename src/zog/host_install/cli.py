@@ -11,7 +11,7 @@ from .state_probe import probe_live
 from .state_provision import stage_overlay, prepare_live, prepare_directory_live
 from .non_resident import build_plan as build_non_resident_plan
 from . import state_device
-from .state_initialize import authorize_live, initialize_live
+from .state_initialize import authorize_live, initialize_live, bind_fresh_identity_live
 from .state_admission import serve_stdin, serve_listener
 from .certificate_gate import decide as certificate_decide
 from .welcome_readiness import serve_stdin as welcome_readiness_serve
@@ -89,6 +89,9 @@ def main(argv=None):
     cmd = sub.add_parser("state-authorize", help="explicit root-owned identity initialization authorization")
     cmd.add_argument("--initialization-id", required=True)
     sub.add_parser("state-initialize", help="consume an existing installer authorization using UID 970")
+    cmd = sub.add_parser("state-bind-fresh-identity", help="bind explicitly selected Host UUID to the original consumed identity")
+    cmd.add_argument("--host-uuid", required=True)
+    cmd.add_argument("--fingerprint", required=True)
     sub.add_parser("state-admission-serve", help="serve one privileged observation on a systemd accepted socket")
     cmd = sub.add_parser("beacon-prepare", help="explicit supervisor provisioning; never run at boot")
     cmd.add_argument("--state-volume-id", required=True)
@@ -331,6 +334,8 @@ def main(argv=None):
             result = authorize_live(args.initialization_id)
         elif args.command == "state-initialize":
             result = initialize_live()
+        elif args.command == "state-bind-fresh-identity":
+            result = bind_fresh_identity_live(args.host_uuid, args.fingerprint)
         elif args.command == "state-device-apply":
             with args.bundle.open("rb") as stream:
                 bundle = validate(decode(stream.read(65537)))
