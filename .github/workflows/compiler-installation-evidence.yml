@@ -9,6 +9,7 @@ on:
       - tests/test_compiler_installation_evidence.py
       - tests/acceptance/compiler_adoption_aggregate.py
       - tests/acceptance/compiler_extension_installed.py
+      - tests/acceptance/compiler_native_split_site.py
       - .github/workflows/compiler-installation-evidence.yml
 permissions:
   contents: read
@@ -95,7 +96,7 @@ jobs:
       - name: Actual Amazon Linux split-site installed wheel regression
         run: |
           docker run --rm -v "$RUNNER_TEMP/adoption-candidate:/bundle:ro" -v "$GITHUB_WORKSPACE/tests/acceptance/compiler_native_split_site.py:/test.py:ro" amazonlinux:2023 bash -euxc '
-            dnf install -y python3.12 python3.12-pip
+            dnf install -y python3.12 python3.12-pip binutils
             /usr/bin/python3.12 -I -B -m venv --copies --without-pip /opt/runtime
             if test -L /opt/runtime/lib64; then test "$(readlink /opt/runtime/lib64)" = lib; unlink /opt/runtime/lib64; fi
             /usr/bin/python3.12 -I -B -m pip --python /opt/runtime/bin/python --isolated install --no-index --no-compile /bundle/wheels/*.whl
