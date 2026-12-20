@@ -161,6 +161,11 @@ def fresh_identity_binding(bundle, host_uuid, fingerprint, consumed_record, crea
     identifier(host_uuid)
     sha(fingerprint)
     identifier(created_boot_id)
+    require(type(consumed_record) is dict and
+            set(consumed_record) == {'schema', 'kind', 'receipt'} and
+            consumed_record['schema'] == 1 and
+            consumed_record['kind'] == 'zog-host-identity-consumption',
+            'identity-binding', 'original consumed receipt shape differs')
     require(bundle['bootstrap']['mode'] == 'fresh'
             and bundle['bootstrap']['initialization']['expected_host_uuid'] is None
             and bundle['bootstrap']['initialization']['expected_fingerprint'] is None,
@@ -194,11 +199,15 @@ def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id, checkpoint=l
         require(worker('load-existing', auth, completion['receipt']) == completion['receipt'],
                 'identity-mismatch', 'original private key no longer matches receipt')
         value = fresh_identity_binding(c.bundle, host_uuid, fingerprint, completion, boot_id)
-        existing = raw(fd, 'identity-binding.json', mode=0o444, links=(1,2))
+        existing = raw(fd, 'identity-binding.json', mode=0o444, links=(1, 2))
         require(existing is None or existing == canonical(value),
                 'identity-binding', 'conflicting Host UUID binding')
         c.recheck()
         publish(fd, 'identity-binding.json', canonical(value), 0o444, checkpoint=checkpoint)
+        require(raw(fd, 'identity-binding.json', mode=0o444, links=(1,)) == canonical(value),
+                'identity-binding', 'incomplete binding publication')
+        require(consumed(fd, auth) == completion,
+                'identity-binding', 'original consumption changed')
         c.recheck()
     return dict(status='fresh-identity-bound', installation_id=value['installation_id'],
                 host_uuid=value['host_uuid'], fingerprint=value['fingerprint'],
