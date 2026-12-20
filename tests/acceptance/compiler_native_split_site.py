@@ -28,7 +28,7 @@ print("AMAZON_SPLIT_SITE_RECORD_PASS",len(rows),sum(r["members"] for r in rows.v
 
 # Bind actual native executable and standard library, including absent
 # configured platform stdlib. Do not create placeholder directories.
-probe="import json,os,sys,sysconfig;print(json.dumps(dict(version=sys.version,soabi=sysconfig.get_config_var('SOABI'),base_prefix=sys.base_prefix,kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),platstdlib=sysconfig.get_path('platstdlib'))))"
+probe="import json,os,sys,sysconfig;print(json.dumps(dict(version=sys.version,soabi=sysconfig.get_config_var('SOABI'),base_prefix=sys.base_prefix,kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),platstdlib=sysconfig.get_path('platstdlib'),sys_path=sys.path)))"
 base=Path("/usr/bin/python3.12")
 direct=json.loads(subprocess.check_output([base,"-I","-B","-c",probe],text=True))
 obs=json.loads(subprocess.check_output([prefix/"bin/python","-I","-B","-c",probe],text=True))
