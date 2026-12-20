@@ -1,0 +1,86 @@
+"""Root-owned post-consumption Host binding does not regenerate keys or grant control."""
+import copy
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import pytest
+from zog.host_install.state_contract import StateError, canonical, digest
+from zog.host_install.state_inspect import directory
+from zog.host_install.state_provision import prepare_tree
+from zog.host_install.state_initialize import (authorize, coordinate, authorization,
+    bind_fresh_identity, fresh_identity_binding)
+
+BUNDLE = __import__("json").loads((Path(__file__).resolve().parents[1]/
+    "examples/state-contract-v1/bundle.json").read_text())
+BOOT = "11111111-2222-4333-8444-555555555555"
+HOST = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+FINGERPRINT = "a"*64
+
+class Context:
+    def __init__(self, root):
+        self.fd = directory(str(root))
+        self.bundle = copy.deepcopy(BUNDLE)
+        self.bundle["bootstrap"]["state"]["identity_directory"] = str(root/"host-discover/identity")
+    def recheck(self): pass
+    def close(self): os.close(self.fd)
+
+
+def test_bind_fresh_identity_after_durable_consumption():
+    if os.geteuid(): pytest.skip("actual root-owned filesystem required")
+    with tempfile.TemporaryDirectory(dir="/var/lib",prefix="zog-fresh-binding-") as name:
+        root=Path(name);root.chmod(0o755)
+        c=Context(root)
+        try:
+            prepare_tree(c,c.bundle["bootstrap"]["state"]["state_volume_id"],service_ids=(0,0,0,0))
+            calls=[]
+            def worker(action, auth, receipt):
+                calls.append(action)
+                if action == "prepare":
+                    return dict(schema=1,kind="zog-identity-receipt",
+                        authorization_sha256=hashlib.sha256(canonical(auth)+b"\n").hexdigest(),
+                        authorization_id=auth["authorization_id"],
+                        installation_id=auth["installation_id"],
+                        state_volume_id=auth["state_volume_id"],fingerprint=FINGERPRINT)
+                assert action=="load-existing"
+                return receipt
+            authorize(c,c.bundle["bootstrap"]["initialization"]["authorization_id"])
+            result=coordinate(c,worker,service_ids=(0,0))
+            ops=root/"host-install/operations"
+            original=(ops/"identity-consumed.json").read_bytes()
+            calls.clear()
+            with pytest.raises(StateError):bind_fresh_identity(c,HOST,"b"*64,worker,BOOT)
+            assert not (ops/"identity-binding.json").exists()
+            chosen=bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)
+            assert chosen["control_authorized"] is False
+            assert calls==["load-existing"]
+            binding=(ops/"identity-binding.json")
+            record=__import__("json").loads(binding.read_bytes())
+            assert record["host_uuid"]==HOST
+            assert record["fingerprint"]==result["receipt"]["fingerprint"]
+            assert record["consumption_sha256"]==digest(__import__("json").loads(original))
+            assert binding.stat().st_mode&0o777==0o444
+            assert (ops/"identity-consumed.json").read_bytes()==original
+            assert bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)==chosen
+            with pytest.raises(StateError):bind_fresh_identity(c,"ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee",FINGERPRINT,worker,BOOT)
+            assert binding.read_bytes()==canonical(record)
+            binding.unlink()
+            (ops/"identity-consumed.json").unlink()
+            with pytest.raises(StateError):bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)
+            assert not binding.exists()
+        finally: c.close()
+
+
+def test_fresh_binding_rejects_nonfresh_and_wrong_fingerprint():
+    b=copy.deepcopy(BUNDLE)
+    auth=authorization(b)
+    receipt=dict(schema=1,kind="zog-identity-receipt",
+        authorization_sha256=hashlib.sha256(canonical(auth)+b"\n").hexdigest(),
+        authorization_id=auth["authorization_id"],installation_id=auth["installation_id"],
+        state_volume_id=auth["state_volume_id"],fingerprint=FINGERPRINT)
+    consumed=dict(schema=1,kind="zog-host-identity-consumption",receipt=receipt)
+    assert fresh_identity_binding(b,HOST,FINGERPRINT,consumed,BOOT)["host_uuid"]==HOST
+    with pytest.raises(StateError):fresh_identity_binding(b,HOST,"0"*64,consumed,BOOT)
+    b["bootstrap"]["initialization"]["expected_host_uuid"]=HOST
+    b["bootstrap"]["initialization"]["expected_fingerprint"]=FINGERPRINT
+    with pytest.raises(StateError):fresh_identity_binding(b,HOST,FINGERPRINT,consumed,BOOT)
