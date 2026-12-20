@@ -156,7 +156,13 @@ The worker returns public metadata only; this process never handles key bytes.
 
 
 def fresh_identity_binding(bundle, host_uuid, fingerprint, consumed_record, created_boot_id):
-    """Immutable owner-selected UUID association to the consumed original key."""
+    """Original immutable UUID binding, anchored to first consumption.
+
+    Construction is only for the original fresh installation. A subsequent
+    accepted upgrade/reinstall must validate the original record against the
+    consumed transaction and stable STATE/initialization fields, not build a
+    replacement using the successor bootstrap digest.
+    """
     from .state_contract import identifier
     identifier(host_uuid)
     sha(fingerprint)
@@ -167,9 +173,10 @@ def fresh_identity_binding(bundle, host_uuid, fingerprint, consumed_record, crea
             consumed_record['kind'] == 'zog-host-identity-consumption',
             'identity-binding', 'original consumed receipt shape differs')
     require(bundle['bootstrap']['mode'] == 'fresh'
+            and bundle['installation']['operation'] == 'fresh'
             and bundle['bootstrap']['initialization']['expected_host_uuid'] is None
             and bundle['bootstrap']['initialization']['expected_fingerprint'] is None,
-            'identity-binding', 'fresh unbound Host required')
+            'identity-binding', 'original fresh unbound Host required')
     auth = authorization(bundle)
     receipt_valid(consumed_record['receipt'], auth)
     require(consumed_record['receipt']['fingerprint'] == fingerprint,
@@ -185,7 +192,67 @@ def fresh_identity_binding(bundle, host_uuid, fingerprint, consumed_record, crea
                 created_boot_id=created_boot_id)
 
 
-def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id, checkpoint=lambda _: None):
+def validate_fresh_identity_binding(bundle, binding, consumed_record, host_uuid,
+                                    fingerprint):
+    """Validate an original immutable binding against a selected successor.
+
+    The original full bootstrap hash cannot equal an authorized successor's
+    new revision/installation-record hash. All durable binding fields remain
+    immutable; the authorized transition keeps original authorization ID,
+    installation ID, STATE association and key. A successor must independently
+    authenticate its current bundle, not reconstruct an original bootstrap.
+    """
+    from .state_contract import identifier, installation_mode
+    identifier(host_uuid)
+    sha(fingerprint)
+    fields(binding, 'schema kind installation_id state_volume_id host_uuid fingerprint authorization_id bootstrap_sha256 marker_sha256 consumption_sha256 created_boot_id')
+    require(type(binding['schema']) is int and binding['schema'] == 1 and
+            binding['kind'] == 'zog-fresh-host-identity-binding',
+            'identity-binding', 'wrong binding record schema')
+    sha(binding['bootstrap_sha256'])
+    sha(binding['marker_sha256'])
+    identifier(binding['created_boot_id'])
+    auth = authorization(bundle)
+    require(type(consumed_record) is dict and
+            set(consumed_record) == {'schema', 'kind', 'receipt'} and
+            consumed_record['schema'] == 1 and
+            consumed_record['kind'] == 'zog-host-identity-consumption',
+            'identity-binding', 'original consumed receipt shape differs')
+    receipt_valid(consumed_record['receipt'], auth)
+    require(binding['installation_id'] == bundle['installation']['installation_id']
+            == auth['installation_id']
+            and binding['state_volume_id'] == bundle['bootstrap']['state']['state_volume_id']
+            == auth['state_volume_id']
+            and binding['authorization_id'] == auth['authorization_id']
+            and binding['host_uuid'] == host_uuid
+            and binding['fingerprint'] == fingerprint == consumed_record['receipt']['fingerprint']
+            and binding['consumption_sha256'] == digest(consumed_record)
+            and binding['marker_sha256'] == digest(bundle['marker']),
+            'identity-binding', 'original Host/STATE/key binding differs')
+    init = bundle['bootstrap']['initialization']
+    require(init['expected_host_uuid'] is None and
+            init['expected_fingerprint'] is None,
+            'identity-binding', 'original independent Host binding superseded')
+    current = bundle['installation']
+    if current['operation'] == 'fresh':
+        require(bundle['bootstrap']['mode'] == 'fresh' and
+                binding['bootstrap_sha256'] == digest(bundle['bootstrap']),
+                'identity-binding', 'original bootstrap changed')
+    else:
+        require(current['operation'] in ('upgrade', 'reinstall')
+                and bundle['bootstrap']['mode'] in ('fresh', 'existing')
+                and bundle['bootstrap']['configuration_revision'] > 0
+                and installation_mode(current) == 'non-resident',
+                'identity-binding', 'unreviewed successor identity transition')
+        # Current configuration is trusted only after canonical installation,
+        # state and independently selected current-installation verification.
+        # The original digest remains frozen; a successor may not replace it
+        # with its new bootstrap hash.
+    return binding
+
+
+def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id,
+                        checkpoint=lambda _: None, projected_receipt=None):
     """One explicit post-consumption binding; never prepares or replaces a key."""
     c.recheck()
     prepared_layout(c)
@@ -196,6 +263,12 @@ def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id, checkpoint=l
                 'identity-binding', 'original authorization missing')
         completion = consumed(fd, auth)
         require(completion is not None, 'identity-binding', 'original consumption missing')
+        # This comparison must precede any irreversible UUID publication and
+        # occur under the SAME durable operations lock as the original receipt.
+        if projected_receipt is not None:
+            receipt_valid(projected_receipt, auth)
+            require(canonical(projected_receipt) == canonical(completion['receipt']),
+                    'identity-binding', 'same-boot projection receipt differs from consumption')
         require(worker('load-existing', auth, completion['receipt']) == completion['receipt'],
                 'identity-mismatch', 'original private key no longer matches receipt')
         value = fresh_identity_binding(c.bundle, host_uuid, fingerprint, completion, boot_id)
@@ -238,7 +311,9 @@ def bind_fresh_identity_live(host_uuid, fingerprint):
                 require(p['bootstrap_sha256'] == digest(c.bundle['bootstrap'])
                         and p['marker_sha256'] == digest(c.bundle['marker']),
                         'identity-binding', 'projection not bound to installed STATE')
-                result = bind_fresh_identity(c,host_uuid,fingerprint,worker_process,boot_id)
+                receipt_valid(p['receipt'], authorization(c.bundle))
+                result = bind_fresh_identity(c,host_uuid,fingerprint,worker_process,boot_id,
+                                             projected_receipt=p['receipt'])
                 require(raw(fd, 'identity-consumed.json', mode=0o444, links=(1,2)) == projection,
                         'identity-binding', 'projection changed during binding')
                 c.recheck()
