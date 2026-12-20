@@ -13,32 +13,10 @@ from zog.host_install.state_provision import (
 )
 from zog.host_install.state_inspect import directory, metadata
 
-def fixture_bundle():
-    from zog.host_install.state_contract import digest
-    from zog.host_install.state_provision import stage_overlay
-    import json
-    bundle = json.loads((Path(__file__).resolve().parents[1] /
-        "examples/state-directory-v1/bundle.json").read_text())
-    return bundle
-
 @pytest.mark.skipif(os.geteuid() != 0, reason="real root-owned paths required")
 def test_fresh_root_directory_live_overlay_checked_before_any_publication():
-    from zog.host_install.state_contract import validate
-    # Select a validated disposable root-directory fixture, never a live Host.
-    import json
-    cases=Path(__file__).resolve().parents[1]/"examples"
-    chosen=None
-    for candidate in cases.rglob("bundle.json"):
-        try:
-            value=json.loads(candidate.read_text())
-            if (validate(value)["marker"]["kind"]=="zog-state-directory"
-                    and value["bootstrap"]["mode"]=="fresh"):
-                chosen=value
-                break
-        except (ValueError, KeyError, StateError, OSError):
-            pass
-    if chosen is None:
-        pytest.skip("no fresh root-directory fixture present")
+    from test_state_directory_runtime import directory_bundle
+    chosen = directory_bundle()
     with tempfile.TemporaryDirectory(dir="/var/lib") as temp:
         output=Path(temp)/"overlay"
         stage_overlay(chosen, output)
