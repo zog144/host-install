@@ -952,7 +952,8 @@ def identity(cfg, selection, interpreter):
     # Use canonical Host-install installed record and same-boot identity
     # projection, not arbitrary fixture or source-transfer identities.
     from .state_inspect import inspect_live
-    from .state_initialize import authorization, receipt_valid
+    from .state_initialize import authorization, receipt_valid, operations, consumed, fresh_identity_binding
+    from .state_io import raw as state_raw
     from .state_contract import digest
     need(row["path"]=="/etc/zog/host-install/installation.json", "unsupported installation record")
     projection, projection_row=bound(cfg["host_reference"])
@@ -967,9 +968,29 @@ def identity(cfg, selection, interpreter):
              "installed identity projection differs")
         receipt_valid(p["receipt"],authorization(b))
         init=b["bootstrap"]["initialization"]
-        # No derivation of a Host UUID from EC2, fingerprint or install ID.
-        need(init["expected_host_uuid"]==selection["host_id"] and
-             init["expected_fingerprint"]==p["receipt"]["fingerprint"], "independent Host UUID/fingerprint not bound")
+        # A fresh Host receives an independently selected UUID after its original
+        # key and consumption receipt exist. Never rewrite the fresh bootstrap.
+        identity_binding = None
+        if init["expected_host_uuid"] is None:
+            need(b["bootstrap"]["mode"] == "fresh",
+                 "post-consumption binding requires fresh Host")
+            with operations(c) as operations_fd:
+                completion = consumed(operations_fd, authorization(b))
+                need(completion is not None and completion["receipt"] == p["receipt"],
+                     "original consumed identity changed")
+                binding_raw = state_raw(operations_fd, "identity-binding.json", mode=0o444, links=(1, 2))
+                need(binding_raw is not None, "fresh Host identity binding not published")
+                identity_binding = decode(binding_raw)
+                fields(identity_binding, "schema kind installation_id state_volume_id host_uuid fingerprint authorization_id bootstrap_sha256 marker_sha256 consumption_sha256 created_boot_id")
+                expected_binding = fresh_identity_binding(
+                    b, selection["host_id"], p["receipt"]["fingerprint"],
+                    completion, identity_binding["created_boot_id"])
+                need(identity_binding == expected_binding,
+                     "independent fresh Host UUID/fingerprint binding differs")
+        else:
+            need(init["expected_host_uuid"] == selection["host_id"] and
+                 init["expected_fingerprint"] == p["receipt"]["fingerprint"],
+                 "independent Host UUID/fingerprint not bound")
         state_raw,state_row=bound(cfg["state_reference"])
         # Owner-selected protected association of compiler Project STATE and
         # canonical installed Host STATE, separate from transfer provenance.
@@ -988,7 +1009,8 @@ def identity(cfg, selection, interpreter):
         c.recheck()
     return dict(path=row["path"],sha256=row["sha256"],record_id=record["record_id"],
                 host_identity_reference=projection_row["path"],host_public_fingerprint=p["receipt"]["fingerprint"],
-                state_identity_reference=state_row["path"]), dict(record=row,projection=projection_row,state=state_row)
+                state_identity_reference=state_row["path"],
+                fresh_identity_binding_sha256=sha(canonical(identity_binding)) if identity_binding else None), dict(record=row,projection=projection_row,state=state_row)
 
 
 def current_installation(selection, selected_digest):
