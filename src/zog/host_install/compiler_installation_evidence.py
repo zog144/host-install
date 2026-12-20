@@ -529,6 +529,7 @@ def platform_site(prefix, site):
     # The protected inventory binds every file in the prefix; the isolated
     # interpreter must independently confirm this exact installation scheme.
     candidate = prefix/"lib64/python3.12/site-packages"
+    need(not (prefix/"lib64").is_symlink(), "redundant library alias")
     if candidate.exists() or candidate.is_symlink():
         need(path(candidate)==candidate and candidate.is_dir(), "invalid platform site")
         return candidate
@@ -1226,7 +1227,8 @@ def inventory_candidate(ref,dest):
     dest=path(dest);fd=directory(dest.parent,True);os.close(fd)
     need(not dest.exists() and not dest.is_symlink() and not dest.is_relative_to(path(request["owner_selection"]["project_path"])),"foreign inventory output")
     measured=inventory(roots,cfg["native_files"],cfg["native_aliases"])
-    distributions=wheel_closure(prefix,site,cfg["wheels"],measured,platform_site(prefix,site))
+    platlib=platform_site(prefix,site)
+    distributions=wheel_closure(prefix,site,cfg["wheels"],measured,platlib)
     need(inventory(roots,cfg["native_files"],cfg["native_aliases"])==measured and load_selection(ref)==request,"inventory observation changed")
     temp=dest.parent/(".runtime-inventory-"+uuid.uuid4().hex);temp.mkdir(mode=0o700)
     raw=canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in measured.items()})
