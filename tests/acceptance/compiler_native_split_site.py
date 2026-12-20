@@ -66,6 +66,53 @@ while queue:
 all_files=e.inventory(roots,sorted(native),aliases)
 assert not e.base_identity(prefix,prefix/"bin/python",all_files,obs,roots)["platstdlib_present"]
 assert e.wheel_closure(prefix,site,refs,all_files,plat)==rows
+# Execute the complete installed runtime verifier, not only wheel_closure and
+# base_identity in isolation. Its independently selected inventory/receipt are
+# read through the same protected on-disk boundaries used by native Work.
+from shutil import copyfile
+from zog.host_install.compiler_installation_evidence import canonical,sha
+import importlib.metadata as md
+protected=Path("/var/lib/zog-ci-wheelhouse")
+receipt=protected/"aggregate-source-receipt.json"
+copyfile("/bundle/aggregate-source-receipt.json",receipt)
+receipt.chmod(0o444)
+inventory_file=protected/"runtime-inventory.json"
+inventory_file.write_bytes(canonical({key:{k:value[k] for k in ("sha256","size","mode")}
+    for key,value in all_files.items()}))
+inventory_file.chmod(0o444)
+manifest=site/"zog/_release_manifest.json"
+sources={component["program"]:component["revision"]
+    for component in json.loads(manifest.read_text())["components"]}
+cfg=dict(prefix=str(prefix),interpreter=str(prefix/"bin/python"),site=str(site),
+    wheels=refs,inventory=dict(path=str(inventory_file),
+        sha256=hashlib.sha256(inventory_file.read_bytes()).hexdigest()),
+    native_roots=[str(r) for r in roots[1:]],native_files=sorted(native),
+    native_aliases=aliases,
+    manifest=dict(path=str(manifest),sha256=hashlib.sha256(manifest.read_bytes()).hexdigest()),
+    sources=sources,source_receipt=dict(path=str(receipt),
+        sha256=hashlib.sha256(receipt.read_bytes()).hexdigest()),
+    launcher=str(prefix/"bin/root-control"))
+owner={"project_path":"/var/lib/zog-ci-project"}
+account_report={"project_owner":{"uid":65534,"gid":65534,"supplementary":[]}}
+verified=e.runtime(cfg,owner,account_report)
+assert len(verified["distributions"])==26
+assert set(verified["distributions"])==set(rows)
+assert len(verified["inventory"])==len(all_files)
+assert verified["base_binding"]["platstdlib_present"] is False
+assert verified["pip_check"]=="No broken requirements found."
+assert verified["capability"]=="client-capable"
+print("AMAZON_FULL_RUNTIME_VERIFIER_PASS",len(verified["distributions"]),len(verified["inventory"]))
+for folder in (site,plat):
+    unowned=folder/"unexpected-full-runtime.py"
+    unowned.write_text("unexpected")
+    try:
+        e.runtime(cfg,owner,account_report)
+    except e.Hold:
+        pass
+    else:
+        raise AssertionError("complete runtime accepted unowned site member")
+    finally:
+        unowned.unlink()
 for flag in ("-h","--help"):
     subprocess.run([prefix/"bin/python","-I","-B","-m","zog.root_control.daemon",flag],check=True,timeout=15)
 print("AMAZON_NATIVE_CLOSURE_PASS",len(all_files))
