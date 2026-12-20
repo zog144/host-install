@@ -525,6 +525,17 @@ def wheel_closure(prefix, site, wheels, measured, platlib=None):
          "aggregate zog required, not component wheels")
     return distributions
 
+def platform_site(prefix, purelib):
+    """Pip may create a real lib64; never accept a redirected directory alias."""
+    candidate = prefix/"lib64/python3.12/site-packages"
+    need(not (prefix/"lib64").is_symlink(), "redundant library alias")
+    if candidate.exists() or candidate.is_symlink():
+        need(candidate.is_dir() and path(candidate)==candidate,
+             "invalid platform site")
+        return candidate
+    return purelib
+
+
 def runtime_layout(cfg, owner):
     prefix, interpreter, site = map(path, (cfg["prefix"], cfg["interpreter"], cfg["site"]))
     need(interpreter == prefix / "bin/python" and site.is_relative_to(prefix), "invalid selected runtime layout")
@@ -562,9 +573,16 @@ def base_identity(prefix, interpreter, measured, observation, roots):
     need(direct["kernel_executable"] == str(base)
          and all(direct[k] == observation[k] for k in ("version","soabi","base_prefix"))
          and direct["stdlib"] == observation["stdlib"]
-         and all(Path(p).resolve() in roots[1:] for p in (direct["stdlib"],direct["platstdlib"])),
+         and Path(direct["stdlib"]).is_dir()
+         and Path(direct["stdlib"]).resolve() in roots[1:]
+         and (Path(direct["platstdlib"]).is_dir()
+              and Path(direct["platstdlib"]).resolve() in roots[1:]
+              or (not Path(direct["platstdlib"]).exists()
+                  and not Path(direct["platstdlib"]).is_symlink()
+                  and direct["platstdlib"] not in observation["sys_path"])),
          "configured Python base runtime differs")
-    return dict(configured_base=str(base), configuration=row, direct=direct)
+    return dict(configured_base=str(base), configuration=row, direct=direct,
+                platstdlib_present=Path(direct["platstdlib"]).is_dir())
 
 
 def runtime(cfg, owner, account_report):
@@ -575,11 +593,14 @@ def runtime(cfg, owner, account_report):
     compare_inventory(measured, decode(expected))
     need("include-system-site-packages = false" in (prefix/"pyvenv.cfg").read_text().splitlines(),"system site-packages enabled")
     # No ambient import hook, editable source or stale bytecode.
-    need(not list(site.glob("*.pth")) and not (site/"sitecustomize.py").exists()
-         and not (site/"usercustomize.py").exists()
-         and not any(p.endswith(".pyc") and Path(p).is_relative_to(site) for p in measured),
+    platlib = platform_site(prefix, site)
+    sites = {site, platlib}
+    need(all(not list(root.glob("*.pth")) and not (root/"sitecustomize.py").exists()
+                 and not (root/"usercustomize.py").exists() for root in sites)
+         and not any(p.endswith(".pyc") and any(Path(p).is_relative_to(root) for root in sites)
+                     for p in measured),
          "ambient import or bytecode")
-    distributions = wheel_closure(prefix, site, cfg["wheels"], measured)
+    distributions = wheel_closure(prefix, site, cfg["wheels"], measured, platlib)
     manifest_raw, manifest_row = bound(cfg["manifest"])
     need(path(cfg["manifest"]["path"]) == site/"zog/_release_manifest.json", "foreign aggregate manifest")
     manifest = decode(manifest_raw)
@@ -640,15 +661,18 @@ for name in ('image_build','box_control','root_control','build_record','host_ins
     module=importlib.import_module('zog.'+name)
     origins[name]=module.__file__
 print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executable=str(Path(sys._base_executable).resolve()),base_prefix=sys.base_prefix,version=sys.version,
-    kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),sys_path=sys.path,
+    kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),platlib=sysconfig.get_path('platlib'),sys_path=sys.path,
     origins=origins,entry_points=entries,client_complete=CLIENT_COMPLETE,
     live_activation=LIVE_ACTIVATION,capability_complete=CAPABILITY_COMPLETE),sort_keys=True))
 """
     observation = decode(command([interpreter,"-I","-B","-c",probe]).encode())
     need(observation["prefix"] == str(prefix) and observation["executable"] == str(interpreter)
-         and observation["site"] == str(site) and observation["version"].startswith("3.12.")
+         and observation["site"] == str(site)
+         and (observation["platlib"] == str(platlib)
+              or (platlib == site and not Path(observation["platlib"]).exists()))
+         and observation["version"].startswith("3.12.")
          and all(v in measured for v in observation["origins"].values())
-         and all(p and (Path(p).is_relative_to(site) or
+         and all(p and (any(Path(p).is_relative_to(root) for root in sites) or
                  any(Path(p).is_relative_to(root) for root in cfg["native_roots"]) or
                  (p.endswith(".zip") and not Path(p).exists())) for p in observation["sys_path"]),
          "installed interpreter/import closure differs")
@@ -1208,7 +1232,7 @@ def inventory_candidate(ref,dest):
     dest=path(dest);fd=directory(dest.parent,True);os.close(fd)
     need(not dest.exists() and not dest.is_symlink() and not dest.is_relative_to(path(request["owner_selection"]["project_path"])),"foreign inventory output")
     measured=inventory(roots,cfg["native_files"],cfg["native_aliases"])
-    distributions=wheel_closure(prefix,site,cfg["wheels"],measured)
+    distributions=wheel_closure(prefix,site,cfg["wheels"],measured,platform_site(prefix,site))
     need(inventory(roots,cfg["native_files"],cfg["native_aliases"])==measured and load_selection(ref)==request,"inventory observation changed")
     temp=dest.parent/(".runtime-inventory-"+uuid.uuid4().hex);temp.mkdir(mode=0o700)
     raw=canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in measured.items()})
