@@ -103,6 +103,12 @@ jobs:
             /usr/bin/python3.12 -I -B -m venv --copies --without-pip /opt/runtime
             if test -L /opt/runtime/lib64; then test "$(readlink /opt/runtime/lib64)" = lib; unlink /opt/runtime/lib64; fi
             /usr/bin/python3.12 -I -B -m pip --python /opt/runtime/bin/python --isolated install --no-index --no-compile /bundle/wheels/*.whl
+            mkdir -p /var/lib/zog-ci-wheelhouse
+            cp /bundle/wheels/*.whl /var/lib/zog-ci-wheelhouse/
+            chown root:root /var/lib/zog-ci-wheelhouse /var/lib/zog-ci-wheelhouse/*.whl
+            chmod 0755 /var/lib/zog-ci-wheelhouse
+            chmod 0644 /var/lib/zog-ci-wheelhouse/*.whl
+            for f in /bundle/wheels/*.whl; do cmp -s "$f" "/var/lib/zog-ci-wheelhouse/$(basename "$f")"; done
             /opt/runtime/bin/python -I -B /test.py
           '
       - name: Build candidate wheelhouse inventory
