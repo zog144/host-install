@@ -12,7 +12,11 @@ refs=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p 
 measured=e.inventory([prefix])
 rows=e.wheel_closure(prefix,site,refs,measured,plat)
 assert len(rows)==26
-assert list(site.glob("*.dist-info")) and list(plat.glob("*.dist-info"))
+pure_dists={p.name for p in site.glob("*.dist-info")}
+platform_dists={p.name for p in plat.glob("*.dist-info")}
+assert len(pure_dists)==23 and len(platform_dists)==3
+assert len(pure_dists | platform_dists)==len(rows)==26
+assert {name for name,record in rows.items() if record["installation_root"]==str(plat)}==platform_dists
 assert (prefix/"bin/root-control").read_bytes().splitlines()[0]==b"#!"+os.fsencode(prefix/"bin/python")
 for folder in (site,plat):
     bad=folder/"unexpected.py";bad.write_text("unexpected")
