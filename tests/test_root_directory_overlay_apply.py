@@ -49,10 +49,10 @@ def test_live_overlay_explicit_reuses_protected_existing_publishers():
         def selected_lock():
             yield
         with patch("zog.host_install.state_inspect._mount",
-                   return_value={"backend":"root-directory"}) as backing, \\
-             patch("zog.host_install.state_device._host_transaction_lock",selected_lock), \\
-             patch("zog.host_install.state_device.ensure_accounts") as accounts, \\
-             patch("zog.host_install.state_device.publish_configuration") as publish, \\
+                   return_value={"backend":"root-directory"}) as backing, \
+             patch("zog.host_install.state_device._host_transaction_lock",selected_lock), \
+             patch("zog.host_install.state_device.ensure_accounts") as accounts, \
+             patch("zog.host_install.state_device.publish_configuration") as publish, \
              patch("zog.host_install.state_provision.load_configuration",
                    return_value=bundle):
             result=apply_root_directory_overlay_live(bundle,overlay)
