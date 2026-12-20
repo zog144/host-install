@@ -252,7 +252,7 @@ def validate_fresh_identity_binding(bundle, binding, consumed_record, host_uuid,
 
 
 def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id,
-                        checkpoint=lambda _: None, projected_receipt=None):
+                        checkpoint=lambda _: None, *, projected_receipt):
     """One explicit post-consumption binding; never prepares or replaces a key."""
     c.recheck()
     prepared_layout(c)
