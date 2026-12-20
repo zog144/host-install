@@ -39,7 +39,7 @@ def main():
         site=prefix/"lib/python3.12/site-packages"
         refs=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(wheelhouse.glob("*.whl"))]
         measured=e.inventory([prefix])
-        result=e.wheel_closure(prefix,site,refs,measured)
+        result=e.wheel_closure(prefix,site,refs,measured,e.platform_site(prefix,site))
         receipt=json.loads((bundle/"aggregate-source-receipt.json").read_bytes())
         assert next(v["wheel"]["sha256"] for k,v in result.items() if k.startswith("zog-"))==receipt["aggregate_wheel"]
         assert subprocess.check_output([prefix/"bin/python","-I","-B","-m","pip","--isolated","check"],text=True).strip()=="No broken requirements found."
@@ -418,7 +418,7 @@ print('AGGREGATE_PR56_INSTALLED_STRICT_TRUSTED_FILESYSTEM_GCC_A_B_C_PASS',flush=
             if row[0]=="zog/image_build/portable_authority.py":
                 row[1]=e.record_hash(module.read_bytes());row[2]=str(module.stat().st_size)
         buf=io.StringIO();csv.writer(buf).writerows(rows);record.write_text(buf.getvalue())
-        try:e.wheel_closure(prefix,site,refs,e.inventory([prefix]))
+        try:e.wheel_closure(prefix,site,refs,e.inventory([prefix]),e.platform_site(prefix,site))
         except e.Hold as exc:assert "installed wheel member differs" in str(exc)
         else:raise AssertionError("forged installed RECORD accepted")
         print("AGGREGATE_TAMPER_REFUSED")
