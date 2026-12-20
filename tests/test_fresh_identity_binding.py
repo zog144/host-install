@@ -97,3 +97,57 @@ def test_identity_worker_uses_measured_isolated_no_bytecode_interpreter():
     kw=run.call_args.kwargs
     assert kw["user"]==kw["group"]==970 and kw["extra_groups"]==[972,973]
     assert not any(k.startswith("PYTHON") for k in kw["env"])
+
+
+def test_same_boot_live_binding_preserves_projection_and_consumption():
+    if os.geteuid(): pytest.skip("root-owned disposable files required")
+    from contextlib import contextmanager
+    from unittest.mock import patch
+    from zog.host_install import state_initialize as init
+    from zog.host_install.state_inspect import directory
+    with tempfile.TemporaryDirectory(dir="/var/lib",prefix="zog-identity-live-") as name:
+        base=Path(name)
+        state=base/"state";state.mkdir(mode=0o755)
+        runtime=base/"run";runtime.mkdir(mode=0o755)
+        entry=runtime/"host-install";entry.mkdir(mode=0o755)
+        c=Context(state)
+        try:
+            prepare_tree(c,c.bundle["bootstrap"]["state"]["state_volume_id"],service_ids=(0,0,0,0))
+            def worker(action, auth, receipt):
+                if action=="prepare":
+                    return dict(schema=1,kind="zog-identity-receipt",
+                        authorization_sha256=hashlib.sha256(canonical(auth)+b"\n").hexdigest(),
+                        authorization_id=auth["authorization_id"],
+                        installation_id=auth["installation_id"],
+                        state_volume_id=auth["state_volume_id"],fingerprint=FINGERPRINT)
+                assert action=="load-existing"
+                return receipt
+            authorize(c,c.bundle["bootstrap"]["initialization"]["authorization_id"])
+            result=coordinate(c,worker,service_ids=(0,0))
+            original=(state/"host-install/operations/identity-consumed.json").read_bytes()
+            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            fd=directory(str(entry))
+            try:
+                init.publish_projection(fd,c.bundle,result,boot)
+            finally: os.close(fd)
+            original_projection=(entry/"identity-consumed.json").read_bytes()
+            @contextmanager
+            def installed():
+                yield c
+            real_directory=directory
+            def selected_run(location):
+                return real_directory(str(runtime) if location=="/run" else location)
+            with patch("zog.host_install.state_inspect.directory",side_effect=selected_run), \
+                 patch("zog.host_install.state_initialize.inspect_live",side_effect=installed), \
+                 patch("zog.host_install.state_initialize.worker_process",side_effect=worker):
+                with pytest.raises(StateError):
+                    init.bind_fresh_identity_live(HOST,"b"*64)
+                assert not (state/"host-install/operations/identity-binding.json").exists()
+                selected=init.bind_fresh_identity_live(HOST,FINGERPRINT)
+                assert selected["host_uuid"]==HOST and selected["control_authorized"] is False
+                assert init.bind_fresh_identity_live(HOST,FINGERPRINT)==selected
+                with pytest.raises(StateError):
+                    init.bind_fresh_identity_live("ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee",FINGERPRINT)
+            assert (entry/"identity-consumed.json").read_bytes()==original_projection
+            assert (state/"host-install/operations/identity-consumed.json").read_bytes()==original
+        finally: c.close()
