@@ -265,10 +265,11 @@ def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id,
         require(completion is not None, 'identity-binding', 'original consumption missing')
         # This comparison must precede any irreversible UUID publication and
         # occur under the SAME durable operations lock as the original receipt.
-        if projected_receipt is not None:
-            receipt_valid(projected_receipt, auth)
-            require(canonical(projected_receipt) == canonical(completion['receipt']),
-                    'identity-binding', 'same-boot projection receipt differs from consumption')
+        require(projected_receipt is not None,
+                'identity-binding', 'same-boot projection receipt is mandatory')
+        receipt_valid(projected_receipt, auth)
+        require(canonical(projected_receipt) == canonical(completion['receipt']),
+                'identity-binding', 'same-boot projection receipt differs from consumption')
         require(worker('load-existing', auth, completion['receipt']) == completion['receipt'],
                 'identity-mismatch', 'original private key no longer matches receipt')
         value = fresh_identity_binding(c.bundle, host_uuid, fingerprint, completion, boot_id)
