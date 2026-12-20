@@ -475,7 +475,7 @@ def wheel_closure(prefix, site, wheels, measured, platlib=None):
             rows = record_rows(z.read(record))
             need(set(rows) == set(names) and rows[record] == ("", ""), "wheel RECORD coverage")
             wheel_metadata = z.read(dist+"/WHEEL").decode("utf-8")
-            flags = re.findall(r"^Root-Is-Purelib:[ \\t]*(true|false)[ \\t]*\\r?$",
+            flags = re.findall(r"^Root-Is-Purelib:[ \t]*(true|false)[ \t]*\r?$",
                                wheel_metadata, re.M | re.I)
             need(len(flags) == 1, "invalid wheel installation scheme")
             root = purelib if flags[0].lower() == "true" else platlib
