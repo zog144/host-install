@@ -267,7 +267,7 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout):
         "image-build": "3d30d77b9a66c8efbbda546dd686edec6a7975f0",
         "host-deploy": "2782a64eeee611c5e07e6442c297388dd96bb9a7",
         "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-        "root-control": "6d75a571bb3cc87d4d7fb026ee7405966f122032",
+        "root-control": "ad34e00f65abc2cfe43a280a673739e314d620e4",
         "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
     }
     assert e.compatible(sources)
