@@ -505,8 +505,8 @@ def wheel_closure(prefix, site, wheels, measured, platlib=None):
                     destination = {"purelib":purelib,"platlib":platlib,
                                    "data":prefix,"scripts":prefix/"bin"}[scheme]/tail
                     relative = os.path.relpath(destination, root)
-                    if scheme == "scripts" and data.startswith((b"#!python\\n",b"#!pythonw\\n")):
-                        data = b"#!" + os.fsencode(prefix/"bin/python") + b"\\n" + data.split(b"\\n",1)[1]
+                    if scheme == "scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
+                        data = b"#!" + os.fsencode(prefix/"bin/python") + b"\n" + data.split(b"\n",1)[1]
                 destination = (root/relative).resolve(strict=True)
                 need(relative in installed and measured[str(destination)]["sha256"] == sha(data),
                      "installed wheel member differs: "+name)
