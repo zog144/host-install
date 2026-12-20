@@ -276,8 +276,19 @@ def apply_root_directory_overlay_live(bundle, overlay, *, ca_bytes=None):
     # The original offline overlay must already be committed with its exact
     # canonical input. It is never assumed to have updated /etc.
     overlay = Path(overlay)
-    require(overlay.is_absolute() and not overlay.is_symlink(),
-            'live-overlay', 'absolute protected offline overlay required')
+    require(overlay.is_absolute() and overlay.name not in ('', '.', '..')
+            and overlay.resolve(strict=True) == overlay and not overlay.is_symlink(),
+            'live-overlay', 'canonical protected offline overlay required')
+    # No source bytes can be selected through a writable ancestor; a staged
+    # directory under /tmp or an owner-writable path is not installation
+    # authority even when its leaf files have root-only ownership.
+    for ancestor in (Path('/'), *reversed(overlay.parents)):
+        ancestor_fd = directory(str(ancestor))
+        try:
+            st = os.fstat(ancestor_fd)
+            require(st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022,
+                    'live-overlay', 'writable or foreign overlay parent')
+        finally: os.close(ancestor_fd)
     parent = directory(str(overlay.parent))
     try:
         output = os.open(overlay.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
