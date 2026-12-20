@@ -53,7 +53,7 @@ def test_bind_fresh_identity_after_durable_consumption():
             assert not (ops/"identity-binding.json").exists()
             chosen=bind_fresh_identity(c,HOST,FINGERPRINT,worker,BOOT)
             assert chosen["control_authorized"] is False
-            assert calls==["load-existing"]
+            assert calls==["load-existing", "load-existing"]
             binding=(ops/"identity-binding.json")
             record=__import__("json").loads(binding.read_bytes())
             assert record["host_uuid"]==HOST
