@@ -8,7 +8,7 @@ site=prefix/"lib/python3.12/site-packages"
 plat=prefix/"lib64/python3.12/site-packages"
 assert plat.is_dir() and not (prefix/"lib64").is_symlink()
 assert e.platform_site(prefix,site)==plat
-refs=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(Path("/bundle/wheels").glob("*.whl"))]
+refs=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(Path("/var/lib/zog-ci-wheelhouse").glob("*.whl"))]
 measured=e.inventory([prefix])
 rows=e.wheel_closure(prefix,site,refs,measured,plat)
 assert len(rows)==26
