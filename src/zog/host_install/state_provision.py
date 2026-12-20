@@ -272,6 +272,14 @@ def apply_root_directory_overlay_live(bundle, overlay, *, ca_bytes=None):
             'live-overlay', 'only explicitly selected fresh root-directory STATE')
     from .state_inspect import _mount
     from .state_device import ensure_accounts, publish_configuration, _host_transaction_lock
+    ca_bytes = ca_bytes or {}
+    expected_ca = {r['registry_id']: r['ca'] for r in bundle['bootstrap']['registries']
+                   if r['ca'] is not None}
+    require(set(ca_bytes) == set(expected_ca), 'live-overlay', 'CA selection differs')
+    for name, data in ca_bytes.items():
+        require(type(data) is bytes and len(data) <= 65536 and
+                hashlib.sha256(data).hexdigest() == expected_ca[name]['sha256'],
+                'live-overlay', 'CA bytes differ')
 
     # The original offline overlay must already be committed with its exact
     # canonical input. It is never assumed to have updated /etc.
@@ -309,6 +317,14 @@ def apply_root_directory_overlay_live(bundle, overlay, *, ca_bytes=None):
                     require(raw(inner, rel, mode=0o444) == body,
                             'live-overlay', 'offline overlay record differs: '+rel)
                 finally: os.close(inner)
+            if ca_bytes:
+                ca_dir = directory(str(overlay/'etc/zog/host-install/ca'))
+                try:
+                    metadata(ca_dir, 0, 0, 0o755)
+                    for name, data in ca_bytes.items():
+                        require(raw(ca_dir, name+'.pem', mode=0o444) == data,
+                                'live-overlay', 'offline CA bytes differ: '+name)
+                finally: os.close(ca_dir)
         finally: os.close(output)
     finally: os.close(parent)
 
