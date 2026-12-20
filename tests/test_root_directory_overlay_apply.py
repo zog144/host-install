@@ -63,5 +63,5 @@ def test_live_overlay_explicit_reuses_protected_existing_publishers():
             assert result["installation_id"]==bundle["installation"]["installation_id"]
             assert backing.call_count == 2
             accounts.assert_called_once_with()
-            publish.assert_called_once_with(bundle,None)
+            publish.assert_called_once_with(bundle,{})
         assert (overlay/"etc/zog/host-install/bootstrap.json").read_bytes()==canonical(bundle["bootstrap"])
