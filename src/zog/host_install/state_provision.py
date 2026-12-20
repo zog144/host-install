@@ -302,6 +302,15 @@ def apply_root_directory_overlay_live(bundle, overlay, *, ca_bytes=None):
     finally: os.close(parent)
 
     require(not Path('/state').is_symlink(), 'live-overlay', 'redirected Host STATE')
+    # A partially populated or foreign /state is never adopted by an overlay.
+    # Only subsequent explicit STATE preparation may initialize the Host tree.
+    if Path('/state').exists():
+        state_fd = directory('/state')
+        try:
+            metadata(state_fd, 0, 0, 0o755)
+            require(not os.listdir(state_fd),
+                    'live-overlay', 'preexisting Host STATE needs separately reviewed recovery')
+        finally: os.close(state_fd)
     # Validate root UUID/PARTUUID, writable backing, and no independently
     # mounted /state before modifying local accounts or configuration.
     require(_mount(bundle)['backend'] == 'root-directory',
