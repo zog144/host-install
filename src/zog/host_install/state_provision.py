@@ -254,3 +254,70 @@ def prepare_directory_live(initialize_state_id):
                 'state-backend', 'root-directory backend must be selected explicitly')
         return dict(prepare_tree(c, initialize_state_id),
                     backend='root-directory', filesystem_independent=False)
+
+
+def apply_root_directory_overlay_live(bundle, overlay, *, ca_bytes=None):
+    """Explicit non-destructive live publication for a selected root-directory Host.
+
+    Reuses the dedicated-STATE installer's account and configuration writer.
+    This does not authorize identity initialization, service launch, a mount,
+    an executable selector or a controller grant. It cannot replace existing
+    conflicting live records and never adopts unrelated /state contents.
+    """
+    require(os.geteuid() == 0, 'root-required', 'live overlay apply requires root')
+    validate(bundle)
+    require(bundle['marker']['kind'] == 'zog-state-directory' and
+            bundle['installation']['operation'] == 'fresh' and
+            bundle['bootstrap']['mode'] == 'fresh',
+            'live-overlay', 'only explicitly selected fresh root-directory STATE')
+    from .state_inspect import _mount
+    from .state_device import ensure_accounts, publish_configuration, _host_transaction_lock
+
+    # The original offline overlay must already be committed with its exact
+    # canonical input. It is never assumed to have updated /etc.
+    overlay = Path(overlay)
+    require(overlay.is_absolute() and not overlay.is_symlink(),
+            'live-overlay', 'absolute protected offline overlay required')
+    parent = directory(str(overlay.parent))
+    try:
+        output = os.open(overlay.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            metadata(output, 0, 0, 0o700)
+            from .state_io import raw
+            intent = raw(output, 'overlay-intent.json', mode=0o444)
+            require(intent == canonical(dict(schema=1, kind='zog-offline-overlay',
+                                              bundle_sha256=digest(bundle),
+                                              previous_sha256=None)),
+                    'live-overlay', 'overlay intent differs')
+            for rel, body in (('accounts.json', canonical(bundle['accounts'])),
+                              ('installation.json', canonical(bundle['installation'])),
+                              ('bootstrap.json', canonical(bundle['bootstrap']))):
+                inner = directory(str(overlay/'etc/zog/host-install'))
+                try:
+                    metadata(inner, 0, 0, 0o755)
+                    require(raw(inner, rel, mode=0o444) == body,
+                            'live-overlay', 'offline overlay record differs: '+rel)
+                finally: os.close(inner)
+        finally: os.close(output)
+    finally: os.close(parent)
+
+    require(not Path('/state').is_symlink(), 'live-overlay', 'redirected Host STATE')
+    # Validate root UUID/PARTUUID, writable backing, and no independently
+    # mounted /state before modifying local accounts or configuration.
+    require(_mount(bundle)['backend'] == 'root-directory',
+            'live-overlay', 'selected root filesystem differs')
+    with _host_transaction_lock():
+        # Recheck under the same existing root-held writer fence. The
+        # accounts/config files use existing fail-closed idempotent publishers.
+        require(_mount(bundle)['backend'] == 'root-directory',
+                'live-overlay', 'root backing changed')
+        ensure_accounts()
+        publish_configuration(bundle, ca_bytes)
+        actual = load_configuration()
+        require(canonical(actual) == canonical(bundle),
+                'live-overlay', 'installed configuration differs')
+        return dict(status='fresh-root-directory-overlay-installed',
+                    installation_id=bundle['installation']['installation_id'],
+                    state_volume_id=bundle['bootstrap']['state']['state_volume_id'],
+                    identity_created=False, control_authorized=False,
+                    service_started=False, selector_published=False)
