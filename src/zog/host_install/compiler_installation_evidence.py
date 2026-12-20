@@ -452,37 +452,37 @@ def record_hash(raw):
 
 
 def wheel_closure(prefix, site, wheels, measured, platlib=None):
-    """Compare actual wheel payload with installed bytes, not installed RECORD alone."""
-    prefix, site = path(prefix), path(site)
-    purelib = site
+    """Verify exact wheel RECORDs across independently measured pip schemes."""
+    prefix, purelib = path(prefix), path(site)
     platlib = path(platlib) if platlib is not None else purelib
-    sites = set((purelib, platlib))
+    sites = {purelib, platlib}
     need(all(p.is_relative_to(prefix) for p in sites), "foreign site-packages")
-    distributions = {}
-    owned = set()
+    distributions, owned = {}, set()
     for ref in wheels:
         raw, wheel = bound(ref)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            members=[i for i in z.infolist() if not i.is_dir()]
-            need(sum(i.file_size for i in members)<=LIMIT*8
-                 and all(stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG) for i in members), "unsafe wheel member type or size")
+            members = [i for i in z.infolist() if not i.is_dir()]
+            need(sum(i.file_size for i in members) <= LIMIT*8
+                 and all(stat.S_IFMT(i.external_attr>>16) in (0, stat.S_IFREG) for i in members),
+                 "unsafe wheel member type or size")
             names = [i.filename for i in members]
             need(len(names) == len(set(names)) and len(names) < 100000
                  and all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names),
                  "unsafe wheel members")
             record, = [n for n in names if n.endswith(".dist-info/RECORD")]
             dist = record.rsplit("/", 1)[0]
-            need(dist not in distributions, "duplicate wheel distribution")
+            need(dist not in distributions and dist.endswith(".dist-info"), "duplicate wheel distribution")
             rows = record_rows(z.read(record))
             need(set(rows) == set(names) and rows[record] == ("", ""), "wheel RECORD coverage")
-            wheel_metadata = z.read(dist + '/WHEEL').decode('utf-8')
-            flags = re.findall(r'^Root-Is-Purelib: (true|false)\s*$', wheel_metadata, re.M|re.I)
-            need(len(flags)==1, 'invalid wheel installation scheme')
-            site = purelib if flags[0].lower()=='true' else platlib
-            installed_raw, installed_row = read(site / record)
+            wheel_metadata = z.read(dist+"/WHEEL").decode("utf-8")
+            flags = re.findall(r"^Root-Is-Purelib:[ \\t]*(true|false)[ \\t]*\\r?$",
+                               wheel_metadata, re.M | re.I)
+            need(len(flags) == 1, "invalid wheel installation scheme")
+            root = purelib if flags[0].lower() == "true" else platlib
+            installed_raw, installed_row = read(root/record)
             installed = record_rows(installed_raw)
             for name, (digest, size) in installed.items():
-                p = (site / name).resolve(strict=True)
+                p = (root/name).resolve(strict=True)
                 need(p.is_relative_to(prefix) and str(p) in measured and p not in owned,
                      "foreign or overlapping installed RECORD")
                 owned.add(p)
@@ -497,34 +497,33 @@ def wheel_closure(prefix, site, wheels, measured, platlib=None):
                     continue
                 data = z.read(name)
                 need(rows[name] == (record_hash(data), str(len(data))), "wheel RECORD hash differs")
-                # Wheel spread phase: account for the exact installed
-                # destination; never accept a relocated payload merely
-                # because its digest appears somewhere in the venv.
-                relative=name
+                relative = name
                 if name.startswith(dist.removesuffix(".dist-info")+".data/"):
-                    _,scheme,tail=name.split("/",2)
+                    _, scheme, tail = name.split("/", 2)
                     need(scheme in ("purelib","platlib","data","scripts") and tail,
                          "unsupported relocated wheel scheme: "+scheme)
-                    destination={"purelib":site,"platlib":site,"data":prefix,"scripts":prefix/"bin"}[scheme]/tail
-                    relative=os.path.relpath(destination,site)
-                    # pip rewrites the wheel's literal #!python placeholder
-                    # to the exact final-prefix executable. No other byte
-                    # substitution is admitted.
-                    if scheme=="scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
-                        data=b"#!"+os.fsencode(prefix/"bin/python")+b"\n"+data.split(b"\n",1)[1]
-                destination=(site/relative).resolve(strict=True)
+                    destination = {"purelib":purelib,"platlib":platlib,
+                                   "data":prefix,"scripts":prefix/"bin"}[scheme]/tail
+                    relative = os.path.relpath(destination, root)
+                    if scheme == "scripts" and data.startswith((b"#!python\\n",b"#!pythonw\\n")):
+                        data = b"#!" + os.fsencode(prefix/"bin/python") + b"\\n" + data.split(b"\\n",1)[1]
+                destination = (root/relative).resolve(strict=True)
                 need(relative in installed and measured[str(destination)]["sha256"] == sha(data),
                      "installed wheel member differs: "+name)
-            distributions[dist] = dict(wheel=wheel, record=installed_row, members=len(installed))
-    need({p.name for p in site.glob("*.dist-info")} == set(distributions), "extra or missing installed distribution")
-    for p in site.rglob("*"):
-        if p.is_file():
-            need(p in owned, "unowned installed module")
+            distributions[dist] = dict(wheel=wheel, record=installed_row,
+                                       members=len(installed), installation_root=str(root))
+    found = [p.name for root in sites for p in root.glob("*.dist-info")]
+    need(len(found) == len(distributions) and set(found) == set(distributions),
+         "extra or missing installed distribution")
+    for root in sites:
+        for p in root.rglob("*"):
+            if p.is_file():
+                need(p in owned, "unowned installed module")
     need(len([d for d in distributions if d.startswith("zog-")]) == 1
-         and not any(d.startswith(("image_build-", "box_control-", "root_control-", "build_record-", "host_install-"))
-                     for d in distributions), "aggregate zog required, not component wheels")
+         and not any(d.startswith(("image_build-","box_control-","root_control-",
+                                   "build_record-","host_install-")) for d in distributions),
+         "aggregate zog required, not component wheels")
     return distributions
-
 
 def runtime_layout(cfg, owner):
     prefix, interpreter, site = map(path, (cfg["prefix"], cfg["interpreter"], cfg["site"]))
