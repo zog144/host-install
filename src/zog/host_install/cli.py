@@ -8,10 +8,10 @@ from . import InstallError
 from .state_contract import StateError, decode, validate
 from .state_inspect import inspect_report
 from .state_probe import probe_live
-from .state_provision import stage_overlay, prepare_live, prepare_directory_live
+from .state_provision import stage_overlay, prepare_live, prepare_directory_live, apply_root_directory_overlay_live
 from .non_resident import build_plan as build_non_resident_plan
 from . import state_device
-from .state_initialize import authorize_live, initialize_live
+from .state_initialize import authorize_live, initialize_live, bind_fresh_identity_live
 from .state_admission import serve_stdin, serve_listener
 from .certificate_gate import decide as certificate_decide
 from .welcome_readiness import serve_stdin as welcome_readiness_serve
@@ -82,6 +82,10 @@ def main(argv=None):
     cmd.add_argument("--output", type=Path, required=True)
     cmd.add_argument("--previous-bundle", type=Path)
     cmd.add_argument("--ca-directory", type=Path)
+    cmd = sub.add_parser("state-directory-overlay-apply", help="apply a protected staged fresh root-directory Host overlay to live configuration")
+    cmd.add_argument("bundle", type=Path)
+    cmd.add_argument("--overlay", type=Path, required=True)
+    cmd.add_argument("--ca-directory", type=Path)
     cmd = sub.add_parser("state-directory-prepare", help="prepare only an explicitly configured root-directory STATE")
     cmd.add_argument("--state-volume-id", required=True, help="exact existing installation STATE UUID")
     cmd = sub.add_parser("state-prepare", help="provision directories only on verified live STATE")
@@ -89,6 +93,9 @@ def main(argv=None):
     cmd = sub.add_parser("state-authorize", help="explicit root-owned identity initialization authorization")
     cmd.add_argument("--initialization-id", required=True)
     sub.add_parser("state-initialize", help="consume an existing installer authorization using UID 970")
+    cmd = sub.add_parser("state-bind-fresh-identity", help="bind explicitly selected Host UUID to the original consumed identity")
+    cmd.add_argument("--host-uuid", required=True)
+    cmd.add_argument("--fingerprint", required=True)
     sub.add_parser("state-admission-serve", help="serve one privileged observation on a systemd accepted socket")
     cmd = sub.add_parser("beacon-prepare", help="explicit supervisor provisioning; never run at boot")
     cmd.add_argument("--state-volume-id", required=True)
@@ -323,6 +330,16 @@ def main(argv=None):
                         with (args.ca_directory / (reg["registry_id"] + ".pem")).open("rb") as stream:
                             ca[reg["registry_id"]] = stream.read(65537)
             result = stage_overlay(bundle, args.output, previous, ca)
+        elif args.command == "state-directory-overlay-apply":
+            with args.bundle.open("rb") as stream:
+                bundle = validate(decode(stream.read(65537)))
+            ca = {}
+            if args.ca_directory:
+                for reg in bundle["bootstrap"]["registries"]:
+                    if reg["ca"] is not None:
+                        with (args.ca_directory / (reg["registry_id"] + ".pem")).open("rb") as stream:
+                            ca[reg["registry_id"]] = stream.read(65537)
+            result = apply_root_directory_overlay_live(bundle, args.overlay, ca_bytes=ca)
         elif args.command == "state-directory-prepare":
             result = prepare_directory_live(args.state_volume_id)
         elif args.command == "state-prepare":
@@ -331,6 +348,8 @@ def main(argv=None):
             result = authorize_live(args.initialization_id)
         elif args.command == "state-initialize":
             result = initialize_live()
+        elif args.command == "state-bind-fresh-identity":
+            result = bind_fresh_identity_live(args.host_uuid, args.fingerprint)
         elif args.command == "state-device-apply":
             with args.bundle.open("rb") as stream:
                 bundle = validate(decode(stream.read(65537)))

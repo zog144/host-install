@@ -39,7 +39,7 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
 
 
 COMPATIBLE = dict(FIXED, **{"image-build":"3d30d77b9a66c8efbbda546dd686edec6a7975f0", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-    "root-control":"6d75a571bb3cc87d4d7fb026ee7405966f122032", "host-deploy":"2782a64eeee611c5e07e6442c297388dd96bb9a7"})
+    "root-control":"ad34e00f65abc2cfe43a280a673739e314d620e4", "host-deploy":"2782a64eeee611c5e07e6442c297388dd96bb9a7"})
 
 def compatible(sources):
     return all(sources.get(k)==v for k,v in COMPATIBLE.items())
@@ -451,31 +451,38 @@ def record_hash(raw):
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
 
 
-def wheel_closure(prefix, site, wheels, measured):
-    """Compare actual wheel payload with installed bytes, not installed RECORD alone."""
-    prefix, site = path(prefix), path(site)
-    need(site.is_relative_to(prefix), "foreign site-packages")
-    distributions = {}
-    owned = set()
+def wheel_closure(prefix, site, wheels, measured, platlib=None):
+    """Verify exact wheel RECORDs across independently measured pip schemes."""
+    prefix, purelib = path(prefix), path(site)
+    platlib = path(platlib) if platlib is not None else purelib
+    sites = {purelib, platlib}
+    need(all(p.is_relative_to(prefix) for p in sites), "foreign site-packages")
+    distributions, owned = {}, set()
     for ref in wheels:
         raw, wheel = bound(ref)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            members=[i for i in z.infolist() if not i.is_dir()]
-            need(sum(i.file_size for i in members)<=LIMIT*8
-                 and all(stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG) for i in members), "unsafe wheel member type or size")
+            members = [i for i in z.infolist() if not i.is_dir()]
+            need(sum(i.file_size for i in members) <= LIMIT*8
+                 and all(stat.S_IFMT(i.external_attr>>16) in (0, stat.S_IFREG) for i in members),
+                 "unsafe wheel member type or size")
             names = [i.filename for i in members]
             need(len(names) == len(set(names)) and len(names) < 100000
                  and all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names),
                  "unsafe wheel members")
             record, = [n for n in names if n.endswith(".dist-info/RECORD")]
             dist = record.rsplit("/", 1)[0]
-            need(dist not in distributions, "duplicate wheel distribution")
+            need(dist not in distributions and dist.endswith(".dist-info"), "duplicate wheel distribution")
             rows = record_rows(z.read(record))
             need(set(rows) == set(names) and rows[record] == ("", ""), "wheel RECORD coverage")
-            installed_raw, installed_row = read(site / record)
+            wheel_metadata = z.read(dist+"/WHEEL").decode("utf-8")
+            flags = re.findall(r"^Root-Is-Purelib:[ \t]*(true|false)[ \t]*\r?$",
+                               wheel_metadata, re.M | re.I)
+            need(len(flags) == 1, "invalid wheel installation scheme")
+            root = purelib if flags[0].lower() == "true" else platlib
+            installed_raw, installed_row = read(root/record)
             installed = record_rows(installed_raw)
             for name, (digest, size) in installed.items():
-                p = (site / name).resolve(strict=True)
+                p = (root/name).resolve(strict=True)
                 need(p.is_relative_to(prefix) and str(p) in measured and p not in owned,
                      "foreign or overlapping installed RECORD")
                 owned.add(p)
@@ -490,33 +497,43 @@ def wheel_closure(prefix, site, wheels, measured):
                     continue
                 data = z.read(name)
                 need(rows[name] == (record_hash(data), str(len(data))), "wheel RECORD hash differs")
-                # Wheel spread phase: account for the exact installed
-                # destination; never accept a relocated payload merely
-                # because its digest appears somewhere in the venv.
-                relative=name
+                relative = name
                 if name.startswith(dist.removesuffix(".dist-info")+".data/"):
-                    _,scheme,tail=name.split("/",2)
+                    _, scheme, tail = name.split("/", 2)
                     need(scheme in ("purelib","platlib","data","scripts") and tail,
                          "unsupported relocated wheel scheme: "+scheme)
-                    destination={"purelib":site,"platlib":site,"data":prefix,"scripts":prefix/"bin"}[scheme]/tail
-                    relative=os.path.relpath(destination,site)
-                    # pip rewrites the wheel's literal #!python placeholder
-                    # to the exact final-prefix executable. No other byte
-                    # substitution is admitted.
-                    if scheme=="scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
-                        data=b"#!"+os.fsencode(prefix/"bin/python")+b"\n"+data.split(b"\n",1)[1]
-                destination=(site/relative).resolve(strict=True)
+                    destination = {"purelib":purelib,"platlib":platlib,
+                                   "data":prefix,"scripts":prefix/"bin"}[scheme]/tail
+                    relative = os.path.relpath(destination, root)
+                    if scheme == "scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
+                        data = b"#!" + os.fsencode(prefix/"bin/python") + b"\n" + data.split(b"\n",1)[1]
+                destination = (root/relative).resolve(strict=True)
                 need(relative in installed and measured[str(destination)]["sha256"] == sha(data),
                      "installed wheel member differs: "+name)
-            distributions[dist] = dict(wheel=wheel, record=installed_row, members=len(installed))
-    need({p.name for p in site.glob("*.dist-info")} == set(distributions), "extra or missing installed distribution")
-    for p in site.rglob("*"):
-        if p.is_file():
-            need(p in owned, "unowned installed module")
+            distributions[dist] = dict(wheel=wheel, record=installed_row,
+                                       members=len(installed), installation_root=str(root))
+    found = [p.name for root in sites for p in root.glob("*.dist-info")]
+    need(len(found) == len(distributions) and set(found) == set(distributions),
+         "extra or missing installed distribution")
+    for root in sites:
+        for p in root.rglob("*"):
+            if p.is_file():
+                need(p in owned, "unowned installed module")
     need(len([d for d in distributions if d.startswith("zog-")]) == 1
-         and not any(d.startswith(("image_build-", "box_control-", "root_control-", "build_record-", "host_install-"))
-                     for d in distributions), "aggregate zog required, not component wheels")
+         and not any(d.startswith(("image_build-","box_control-","root_control-",
+                                   "build_record-","host_install-")) for d in distributions),
+         "aggregate zog required, not component wheels")
     return distributions
+
+def platform_site(prefix, purelib):
+    """Pip may create a real lib64; never accept a redirected directory alias."""
+    candidate = prefix/"lib64/python3.12/site-packages"
+    need(not (prefix/"lib64").is_symlink(), "redundant library alias")
+    if candidate.exists() or candidate.is_symlink():
+        need(candidate.is_dir() and path(candidate)==candidate,
+             "invalid platform site")
+        return candidate
+    return purelib
 
 
 def runtime_layout(cfg, owner):
@@ -556,9 +573,16 @@ def base_identity(prefix, interpreter, measured, observation, roots):
     need(direct["kernel_executable"] == str(base)
          and all(direct[k] == observation[k] for k in ("version","soabi","base_prefix"))
          and direct["stdlib"] == observation["stdlib"]
-         and all(Path(p).resolve() in roots[1:] for p in (direct["stdlib"],direct["platstdlib"])),
+         and Path(direct["stdlib"]).is_dir()
+         and Path(direct["stdlib"]).resolve() in roots[1:]
+         and (Path(direct["platstdlib"]).is_dir()
+              and Path(direct["platstdlib"]).resolve() in roots[1:]
+              or (not Path(direct["platstdlib"]).exists()
+                  and not Path(direct["platstdlib"]).is_symlink()
+                  and direct["platstdlib"] not in observation["sys_path"])),
          "configured Python base runtime differs")
-    return dict(configured_base=str(base), configuration=row, direct=direct)
+    return dict(configured_base=str(base), configuration=row, direct=direct,
+                platstdlib_present=Path(direct["platstdlib"]).is_dir())
 
 
 def runtime(cfg, owner, account_report):
@@ -569,11 +593,14 @@ def runtime(cfg, owner, account_report):
     compare_inventory(measured, decode(expected))
     need("include-system-site-packages = false" in (prefix/"pyvenv.cfg").read_text().splitlines(),"system site-packages enabled")
     # No ambient import hook, editable source or stale bytecode.
-    need(not list(site.glob("*.pth")) and not (site/"sitecustomize.py").exists()
-         and not (site/"usercustomize.py").exists()
-         and not any(p.endswith(".pyc") and Path(p).is_relative_to(site) for p in measured),
+    platlib = platform_site(prefix, site)
+    sites = {site, platlib}
+    need(all(not list(root.glob("*.pth")) and not (root/"sitecustomize.py").exists()
+                 and not (root/"usercustomize.py").exists() for root in sites)
+         and not any(p.endswith(".pyc") and any(Path(p).is_relative_to(root) for root in sites)
+                     for p in measured),
          "ambient import or bytecode")
-    distributions = wheel_closure(prefix, site, cfg["wheels"], measured)
+    distributions = wheel_closure(prefix, site, cfg["wheels"], measured, platlib)
     manifest_raw, manifest_row = bound(cfg["manifest"])
     need(path(cfg["manifest"]["path"]) == site/"zog/_release_manifest.json", "foreign aggregate manifest")
     manifest = decode(manifest_raw)
@@ -634,15 +661,18 @@ for name in ('image_build','box_control','root_control','build_record','host_ins
     module=importlib.import_module('zog.'+name)
     origins[name]=module.__file__
 print(json.dumps(dict(prefix=sys.prefix,executable=sys.executable,base_executable=str(Path(sys._base_executable).resolve()),base_prefix=sys.base_prefix,version=sys.version,
-    kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),sys_path=sys.path,
+    kernel_executable=os.readlink('/proc/self/exe'),stdlib=sysconfig.get_path('stdlib'),soabi=sysconfig.get_config_var('SOABI'),site=sysconfig.get_path('purelib'),platlib=sysconfig.get_path('platlib'),sys_path=sys.path,
     origins=origins,entry_points=entries,client_complete=CLIENT_COMPLETE,
     live_activation=LIVE_ACTIVATION,capability_complete=CAPABILITY_COMPLETE),sort_keys=True))
 """
     observation = decode(command([interpreter,"-I","-B","-c",probe]).encode())
     need(observation["prefix"] == str(prefix) and observation["executable"] == str(interpreter)
-         and observation["site"] == str(site) and observation["version"].startswith("3.12.")
+         and observation["site"] == str(site)
+         and (observation["platlib"] == str(platlib)
+              or (platlib == site and not Path(observation["platlib"]).exists()))
+         and observation["version"].startswith("3.12.")
          and all(v in measured for v in observation["origins"].values())
-         and all(p and (Path(p).is_relative_to(site) or
+         and all(p and (any(Path(p).is_relative_to(root) for root in sites) or
                  any(Path(p).is_relative_to(root) for root in cfg["native_roots"]) or
                  (p.endswith(".zip") and not Path(p).exists())) for p in observation["sys_path"]),
          "installed interpreter/import closure differs")
@@ -922,7 +952,8 @@ def identity(cfg, selection, interpreter):
     # Use canonical Host-install installed record and same-boot identity
     # projection, not arbitrary fixture or source-transfer identities.
     from .state_inspect import inspect_live
-    from .state_initialize import authorization, receipt_valid
+    from .state_initialize import authorization, receipt_valid, operations, consumed, validate_fresh_identity_binding
+    from .state_io import raw as state_raw
     from .state_contract import digest
     need(row["path"]=="/etc/zog/host-install/installation.json", "unsupported installation record")
     projection, projection_row=bound(cfg["host_reference"])
@@ -937,9 +968,27 @@ def identity(cfg, selection, interpreter):
              "installed identity projection differs")
         receipt_valid(p["receipt"],authorization(b))
         init=b["bootstrap"]["initialization"]
-        # No derivation of a Host UUID from EC2, fingerprint or install ID.
-        need(init["expected_host_uuid"]==selection["host_id"] and
-             init["expected_fingerprint"]==p["receipt"]["fingerprint"], "independent Host UUID/fingerprint not bound")
+        # A fresh Host receives an independently selected UUID after its original
+        # key and consumption receipt exist. Never rewrite the fresh bootstrap.
+        identity_binding = None
+        if init["expected_host_uuid"] is None:
+            need(b["installation"]["operation"] in ("fresh", "upgrade", "reinstall")
+                 and b["bootstrap"]["mode"] in ("fresh", "existing"),
+                 "unreviewed Host identity transition")
+            with operations(c) as operations_fd:
+                completion = consumed(operations_fd, authorization(b))
+                need(completion is not None and completion["receipt"] == p["receipt"],
+                     "original consumed identity changed")
+                binding_raw = state_raw(operations_fd, "identity-binding.json", mode=0o444, links=(1,))
+                need(binding_raw is not None, "fresh Host identity binding not published")
+                identity_binding = decode(binding_raw)
+                validate_fresh_identity_binding(
+                    b, identity_binding, completion, selection["host_id"],
+                    p["receipt"]["fingerprint"])
+        else:
+            need(init["expected_host_uuid"] == selection["host_id"] and
+                 init["expected_fingerprint"] == p["receipt"]["fingerprint"],
+                 "independent Host UUID/fingerprint not bound")
         state_raw,state_row=bound(cfg["state_reference"])
         # Owner-selected protected association of compiler Project STATE and
         # canonical installed Host STATE, separate from transfer provenance.
@@ -958,7 +1007,8 @@ def identity(cfg, selection, interpreter):
         c.recheck()
     return dict(path=row["path"],sha256=row["sha256"],record_id=record["record_id"],
                 host_identity_reference=projection_row["path"],host_public_fingerprint=p["receipt"]["fingerprint"],
-                state_identity_reference=state_row["path"]), dict(record=row,projection=projection_row,state=state_row)
+                state_identity_reference=state_row["path"],
+                fresh_identity_binding_sha256=sha(canonical(identity_binding)) if identity_binding else None), dict(record=row,projection=projection_row,state=state_row)
 
 
 def current_installation(selection, selected_digest):
@@ -1202,7 +1252,7 @@ def inventory_candidate(ref,dest):
     dest=path(dest);fd=directory(dest.parent,True);os.close(fd)
     need(not dest.exists() and not dest.is_symlink() and not dest.is_relative_to(path(request["owner_selection"]["project_path"])),"foreign inventory output")
     measured=inventory(roots,cfg["native_files"],cfg["native_aliases"])
-    distributions=wheel_closure(prefix,site,cfg["wheels"],measured)
+    distributions=wheel_closure(prefix,site,cfg["wheels"],measured,platform_site(prefix,site))
     need(inventory(roots,cfg["native_files"],cfg["native_aliases"])==measured and load_selection(ref)==request,"inventory observation changed")
     temp=dest.parent/(".runtime-inventory-"+uuid.uuid4().hex);temp.mkdir(mode=0o700)
     raw=canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in measured.items()})

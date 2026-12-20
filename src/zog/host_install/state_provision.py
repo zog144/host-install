@@ -254,3 +254,105 @@ def prepare_directory_live(initialize_state_id):
                 'state-backend', 'root-directory backend must be selected explicitly')
         return dict(prepare_tree(c, initialize_state_id),
                     backend='root-directory', filesystem_independent=False)
+
+
+def apply_root_directory_overlay_live(bundle, overlay, *, ca_bytes=None):
+    """Explicit non-destructive live publication for a selected root-directory Host.
+
+    Reuses the dedicated-STATE installer's account and configuration writer.
+    This does not authorize identity initialization, service launch, a mount,
+    an executable selector or a controller grant. It cannot replace existing
+    conflicting live records and never adopts unrelated /state contents.
+    """
+    require(os.geteuid() == 0, 'root-required', 'live overlay apply requires root')
+    validate(bundle)
+    require(bundle['marker']['kind'] == 'zog-state-directory' and
+            bundle['installation']['operation'] == 'fresh' and
+            bundle['bootstrap']['mode'] == 'fresh',
+            'live-overlay', 'only explicitly selected fresh root-directory STATE')
+    from .state_inspect import _mount
+    from .state_device import ensure_accounts, publish_configuration, _host_transaction_lock
+    ca_bytes = ca_bytes or {}
+    expected_ca = {r['registry_id']: r['ca'] for r in bundle['bootstrap']['registries']
+                   if r['ca'] is not None}
+    require(set(ca_bytes) == set(expected_ca), 'live-overlay', 'CA selection differs')
+    for name, data in ca_bytes.items():
+        require(type(data) is bytes and len(data) <= 65536 and
+                hashlib.sha256(data).hexdigest() == expected_ca[name]['sha256'],
+                'live-overlay', 'CA bytes differ')
+
+    # The original offline overlay must already be committed with its exact
+    # canonical input. It is never assumed to have updated /etc.
+    overlay = Path(overlay)
+    require(overlay.is_absolute() and overlay.name not in ('', '.', '..')
+            and overlay.resolve(strict=True) == overlay and not overlay.is_symlink(),
+            'live-overlay', 'canonical protected offline overlay required')
+    # No source bytes can be selected through a writable ancestor; a staged
+    # directory under /tmp or an owner-writable path is not installation
+    # authority even when its leaf files have root-only ownership.
+    for ancestor in (Path('/'), *reversed(overlay.parents)):
+        ancestor_fd = directory(str(ancestor))
+        try:
+            st = os.fstat(ancestor_fd)
+            require(st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022,
+                    'live-overlay', 'writable or foreign overlay parent')
+        finally: os.close(ancestor_fd)
+    parent = directory(str(overlay.parent))
+    try:
+        output = os.open(overlay.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            metadata(output, 0, 0, 0o700)
+            from .state_io import raw
+            intent = raw(output, 'overlay-intent.json', mode=0o444)
+            require(intent == canonical(dict(schema=1, kind='zog-offline-overlay',
+                                              bundle_sha256=digest(bundle),
+                                              previous_sha256=None)),
+                    'live-overlay', 'overlay intent differs')
+            for rel, body in (('accounts.json', canonical(bundle['accounts'])),
+                              ('installation.json', canonical(bundle['installation'])),
+                              ('bootstrap.json', canonical(bundle['bootstrap']))):
+                inner = directory(str(overlay/'etc/zog/host-install'))
+                try:
+                    metadata(inner, 0, 0, 0o755)
+                    require(raw(inner, rel, mode=0o444) == body,
+                            'live-overlay', 'offline overlay record differs: '+rel)
+                finally: os.close(inner)
+            if ca_bytes:
+                ca_dir = directory(str(overlay/'etc/zog/host-install/ca'))
+                try:
+                    metadata(ca_dir, 0, 0, 0o755)
+                    for name, data in ca_bytes.items():
+                        require(raw(ca_dir, name+'.pem', mode=0o444) == data,
+                                'live-overlay', 'offline CA bytes differ: '+name)
+                finally: os.close(ca_dir)
+        finally: os.close(output)
+    finally: os.close(parent)
+
+    # Validate root UUID/PARTUUID, writable backing, and no independently
+    # mounted /state before modifying local accounts or configuration.
+    require(_mount(bundle)['backend'] == 'root-directory',
+            'live-overlay', 'selected root filesystem differs')
+    with _host_transaction_lock():
+        # Recheck under the same existing root-held writer fence. The
+        # accounts/config files use existing fail-closed idempotent publishers.
+        require(_mount(bundle)['backend'] == 'root-directory',
+                'live-overlay', 'root backing changed')
+        require(not Path('/state').is_symlink(),
+                'live-overlay', 'redirected Host STATE')
+        if Path('/state').exists():
+            state_fd = directory('/state')
+            try:
+                metadata(state_fd, 0, 0, 0o755)
+                require(not os.listdir(state_fd),
+                        'live-overlay', 'preexisting Host STATE needs separately reviewed recovery')
+            finally: os.close(state_fd)
+        ensure_accounts()
+        publish_configuration(bundle, ca_bytes)
+        actual = load_configuration()
+        require(canonical(actual) == canonical(bundle),
+                'live-overlay', 'installed configuration differs')
+        return dict(status='fresh-root-directory-overlay-installed',
+                    installation_id=bundle['installation']['installation_id'],
+                    state_volume_id=bundle['bootstrap']['state']['state_volume_id'],
+                    identity_created=False, control_authorized=False,
+                    service_started=False, selector_published=False)
