@@ -952,7 +952,7 @@ def identity(cfg, selection, interpreter):
     # Use canonical Host-install installed record and same-boot identity
     # projection, not arbitrary fixture or source-transfer identities.
     from .state_inspect import inspect_live
-    from .state_initialize import authorization, receipt_valid, operations, consumed, fresh_identity_binding
+    from .state_initialize import authorization, receipt_valid, operations, consumed, validate_fresh_identity_binding
     from .state_io import raw as state_raw
     from .state_contract import digest
     need(row["path"]=="/etc/zog/host-install/installation.json", "unsupported installation record")
@@ -972,8 +972,9 @@ def identity(cfg, selection, interpreter):
         # key and consumption receipt exist. Never rewrite the fresh bootstrap.
         identity_binding = None
         if init["expected_host_uuid"] is None:
-            need(b["bootstrap"]["mode"] == "fresh",
-                 "post-consumption binding requires fresh Host")
+            need(b["installation"]["operation"] in ("fresh", "upgrade", "reinstall")
+                 and b["bootstrap"]["mode"] in ("fresh", "existing"),
+                 "unreviewed Host identity transition")
             with operations(c) as operations_fd:
                 completion = consumed(operations_fd, authorization(b))
                 need(completion is not None and completion["receipt"] == p["receipt"],
@@ -981,12 +982,9 @@ def identity(cfg, selection, interpreter):
                 binding_raw = state_raw(operations_fd, "identity-binding.json", mode=0o444, links=(1,))
                 need(binding_raw is not None, "fresh Host identity binding not published")
                 identity_binding = decode(binding_raw)
-                fields(identity_binding, "schema kind installation_id state_volume_id host_uuid fingerprint authorization_id bootstrap_sha256 marker_sha256 consumption_sha256 created_boot_id")
-                expected_binding = fresh_identity_binding(
-                    b, selection["host_id"], p["receipt"]["fingerprint"],
-                    completion, identity_binding["created_boot_id"])
-                need(identity_binding == expected_binding,
-                     "independent fresh Host UUID/fingerprint binding differs")
+                validate_fresh_identity_binding(
+                    b, identity_binding, completion, selection["host_id"],
+                    p["receipt"]["fingerprint"])
         else:
             need(init["expected_host_uuid"] == selection["host_id"] and
                  init["expected_fingerprint"] == p["receipt"]["fingerprint"],
