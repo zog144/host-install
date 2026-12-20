@@ -8,7 +8,7 @@ from . import InstallError
 from .state_contract import StateError, decode, validate
 from .state_inspect import inspect_report
 from .state_probe import probe_live
-from .state_provision import stage_overlay, prepare_live, prepare_directory_live
+from .state_provision import stage_overlay, prepare_live, prepare_directory_live, apply_root_directory_overlay_live
 from .non_resident import build_plan as build_non_resident_plan
 from . import state_device
 from .state_initialize import authorize_live, initialize_live, bind_fresh_identity_live
@@ -81,6 +81,10 @@ def main(argv=None):
     cmd.add_argument("bundle", type=Path)
     cmd.add_argument("--output", type=Path, required=True)
     cmd.add_argument("--previous-bundle", type=Path)
+    cmd.add_argument("--ca-directory", type=Path)
+    cmd = sub.add_parser("state-directory-overlay-apply", help="apply a protected staged fresh root-directory Host overlay to live configuration")
+    cmd.add_argument("bundle", type=Path)
+    cmd.add_argument("--overlay", type=Path, required=True)
     cmd.add_argument("--ca-directory", type=Path)
     cmd = sub.add_parser("state-directory-prepare", help="prepare only an explicitly configured root-directory STATE")
     cmd.add_argument("--state-volume-id", required=True, help="exact existing installation STATE UUID")
@@ -326,6 +330,16 @@ def main(argv=None):
                         with (args.ca_directory / (reg["registry_id"] + ".pem")).open("rb") as stream:
                             ca[reg["registry_id"]] = stream.read(65537)
             result = stage_overlay(bundle, args.output, previous, ca)
+        elif args.command == "state-directory-overlay-apply":
+            with args.bundle.open("rb") as stream:
+                bundle = validate(decode(stream.read(65537)))
+            ca = {}
+            if args.ca_directory:
+                for reg in bundle["bootstrap"]["registries"]:
+                    if reg["ca"] is not None:
+                        with (args.ca_directory / (reg["registry_id"] + ".pem")).open("rb") as stream:
+                            ca[reg["registry_id"]] = stream.read(65537)
+            result = apply_root_directory_overlay_live(bundle, args.overlay, ca_bytes=ca)
         elif args.command == "state-directory-prepare":
             result = prepare_directory_live(args.state_volume_id)
         elif args.command == "state-prepare":
