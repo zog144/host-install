@@ -155,6 +155,90 @@ The worker returns public metadata only; this process never handles key bytes.
                     control_authorized=False, transport_enabled=False)
 
 
+def fresh_identity_binding(bundle, host_uuid, fingerprint, consumed_record, created_boot_id):
+    """Immutable owner-selected UUID association to the consumed original key."""
+    from .state_contract import identifier
+    identifier(host_uuid)
+    sha(fingerprint)
+    identifier(created_boot_id)
+    require(bundle['bootstrap']['mode'] == 'fresh'
+            and bundle['bootstrap']['initialization']['expected_host_uuid'] is None
+            and bundle['bootstrap']['initialization']['expected_fingerprint'] is None,
+            'identity-binding', 'fresh unbound Host required')
+    auth = authorization(bundle)
+    receipt_valid(consumed_record['receipt'], auth)
+    require(consumed_record['receipt']['fingerprint'] == fingerprint,
+            'identity-binding', 'selected fingerprint differs from consumed key')
+    return dict(schema=1, kind='zog-fresh-host-identity-binding',
+                installation_id=bundle['installation']['installation_id'],
+                state_volume_id=bundle['bootstrap']['state']['state_volume_id'],
+                host_uuid=host_uuid, fingerprint=fingerprint,
+                authorization_id=auth['authorization_id'],
+                bootstrap_sha256=digest(bundle['bootstrap']),
+                marker_sha256=digest(bundle['marker']),
+                consumption_sha256=digest(consumed_record),
+                created_boot_id=created_boot_id)
+
+
+def bind_fresh_identity(c, host_uuid, fingerprint, worker, boot_id, checkpoint=lambda _: None):
+    """One explicit post-consumption binding; never prepares or replaces a key."""
+    c.recheck()
+    prepared_layout(c)
+    with operations(c) as fd, lock(fd):
+        held(fd)
+        auth = authorization(c.bundle)
+        require(raw(fd, 'identity-authorization.json', links=(1, 2)) == canonical(transaction(c)),
+                'identity-binding', 'original authorization missing')
+        completion = consumed(fd, auth)
+        require(completion is not None, 'identity-binding', 'original consumption missing')
+        require(worker('load-existing', auth, completion['receipt']) == completion['receipt'],
+                'identity-mismatch', 'original private key no longer matches receipt')
+        value = fresh_identity_binding(c.bundle, host_uuid, fingerprint, completion, boot_id)
+        existing = raw(fd, 'identity-binding.json', mode=0o444, links=(1,2))
+        require(existing is None or existing == canonical(value),
+                'identity-binding', 'conflicting Host UUID binding')
+        c.recheck()
+        publish(fd, 'identity-binding.json', canonical(value), 0o444, checkpoint=checkpoint)
+        c.recheck()
+    return dict(status='fresh-identity-bound', installation_id=value['installation_id'],
+                host_uuid=value['host_uuid'], fingerprint=value['fingerprint'],
+                control_authorized=False, transport_enabled=False)
+
+
+def bind_fresh_identity_live(host_uuid, fingerprint):
+    """Run only after same-boot initialization and independent UUID selection."""
+    require(os.geteuid() == 0, 'root-required', 'identity binding requires root')
+    from .state_inspect import directory, metadata
+    run = directory('/run')
+    fd = None
+    try:
+        metadata(run, 0, 0, 0o755)
+        fd = os.open('host-install', os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW, dir_fd=run)
+        metadata(fd, 0, 0, 0o755)
+        with lock(fd):
+            projection = raw(fd, 'identity-consumed.json', mode=0o444, links=(1,2))
+            require(projection is not None, 'identity-binding', 'same-boot projection absent')
+            p = decode(projection)
+            fields(p, 'schema kind boot_id bootstrap_sha256 marker_sha256 receipt control_authorized transport_enabled')
+            boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            require(p['schema'] == 1 and p['kind'] == 'zog-host-identity-projection'
+                    and p['boot_id'] == boot_id and p['receipt']['fingerprint'] == fingerprint
+                    and p['control_authorized'] is False and p['transport_enabled'] is False,
+                    'identity-binding', 'projection differs')
+            with inspect_live() as c:
+                require(p['bootstrap_sha256'] == digest(c.bundle['bootstrap'])
+                        and p['marker_sha256'] == digest(c.bundle['marker']),
+                        'identity-binding', 'projection not bound to installed STATE')
+                result = bind_fresh_identity(c,host_uuid,fingerprint,worker_process,boot_id)
+                require(raw(fd, 'identity-consumed.json', mode=0o444, links=(1,2)) == projection,
+                        'identity-binding', 'projection changed during binding')
+                c.recheck()
+                return result
+    finally:
+        if fd is not None: os.close(fd)
+        os.close(run)
+
+
 def worker_process(action, auth, receipt):
     """Use subprocess's credential setup, not a shell or root key loading."""
     request = dict(action=action, authorization=auth, receipt=receipt)
