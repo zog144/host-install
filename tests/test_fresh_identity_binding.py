@@ -84,3 +84,16 @@ def test_fresh_binding_rejects_nonfresh_and_wrong_fingerprint():
     b["bootstrap"]["initialization"]["expected_host_uuid"]=HOST
     b["bootstrap"]["initialization"]["expected_fingerprint"]=FINGERPRINT
     with pytest.raises(StateError):fresh_identity_binding(b,HOST,FINGERPRINT,consumed,BOOT)
+
+def test_identity_worker_uses_measured_isolated_no_bytecode_interpreter():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from zog.host_install.state_initialize import worker_process
+    with patch("zog.host_install.state_initialize.subprocess.run",
+               return_value=SimpleNamespace(returncode=0,stdout=b"{}")) as run:
+        worker_process("load-existing",{"fixture":True},{"receipt":"fixture"})
+    args=run.call_args.args[0]
+    assert args[1:4]==["-I","-B","-m"] and args[4]=="zog.host_install.identity_worker"
+    kw=run.call_args.kwargs
+    assert kw["user"]==kw["group"]==970 and kw["extra_groups"]==[972,973]
+    assert not any(k.startswith("PYTHON") for k in kw["env"])
