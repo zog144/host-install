@@ -122,19 +122,12 @@ digests, installs it on disposable Amazon Linux 2023 using the corrected
 software-umask boundary, then executes true dropped-credential entrypoints.
 It does not rebuild, select or repin the release.
 
-## Separate NSS/source-authority HOLD
+## NSS provider order
 
-Accepted PR86 compiler_installation_evidence.account() currently refuses
-NSS passwd/group source order other than files and files systemd. Native
-Amazon Linux 2023 has passwd/group **sss files**; local selected 24201 is
-unique at present and sss-only lookups reported no user, but SSSD is
-enabled/inactive. Zero records *now* do not prove no future remote
-identity collision. Do not change nsswitch.conf, disable SSSD as a side
-effect of installing software, or treat one-time negative lookups as
-permanent identity authority. Require a distinct independently accepted
-NSS policy correction or durable owner-selected exclusion before PR86
-current-installation selection. The runtime permission repair cannot
-close this separate gate.
+By owner decision, the verifier no longer restricts NSS provider order.
+Retain numeric reverse mapping, current enumeration and unique static local
+account checks. These establish current observations, not future remote
+collision exclusion. Do not edit NSS configuration or SSSD during installation.
 
 ## Pre-exec identity recovery remains protected
 
