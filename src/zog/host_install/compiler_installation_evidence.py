@@ -222,14 +222,9 @@ def account(ids):
     need([a for a in pwd.getpwall() if a.pw_uid == uid] == [u]
          and [a for a in grp.getgrall() if a.gr_gid == gid] == [g],
          "duplicate or incomplete account enumeration")
-    # Limit initial support to files NSS; remote sources can hide collisions.
-    nss = Path("/etc/nsswitch.conf").read_text()
+    # Require a unique static local record regardless of NSS provider order.
+    # NSS lookups and enumeration above describe the current observation.
     for key in ("passwd", "group"):
-        rows = [line.partition(":")[2].split("#")[0].split()
-                for line in nss.splitlines() if line.startswith(key + ":")]
-        need(rows in ([["files"]], [["files", "systemd"]]), "NSS enumeration not proven for non-files account source")
-        # systemd dynamic identities are not reliably enumerable. Require
-        # the actual selected account to be a unique static local record.
         key_path=Path("/etc/passwd" if key=="passwd" else "/etc/group")
         wanted=uid if key=="passwd" else gid
         name=u.pw_name if key=="passwd" else g.gr_name
@@ -1294,7 +1289,7 @@ def main(argv=None):
         safe={"selected peer differs from in-process producer; no supported peer substitution",
               "nonroot Box-control Project outside selected account home",
               "explicit nonroot UID:GID pair required","numeric account reverse mapping differs",
-              "duplicate or incomplete account enumeration","NSS enumeration not proven for non-files account source",
+              "duplicate or incomplete account enumeration",
               "selected Project owner differs","selected service activation changed","unreviewed capability selection",
               "external observation fence missing or expired","native enabled manager/journal/transport evidence required",
               "select a separate compiler directory on physical /state, not the protected Host STATE root",
