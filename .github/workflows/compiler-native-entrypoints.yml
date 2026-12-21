@@ -1,0 +1,72 @@
+name: Accepted PR86 nonroot compiler entrypoints (source-only validation)
+on:
+  push:
+    branches: [regular/native-runtime-publication-20261221]
+  pull_request:
+    paths:
+      - tests/acceptance/compiler_native_entrypoints.py
+      - .github/workflows/compiler-native-entrypoints.yml
+      - docs/host-install/compiler-native-runtime-publication.md
+permissions:
+  contents: read
+  actions: read
+jobs:
+  entrypoints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out only this supplemental test branch
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Download exact already-accepted PR86 artifact, not a new aggregate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/zog144/host-install/actions/artifacts/17376465832/zip \
+            -o "$RUNNER_TEMP/accepted-pr86.zip"
+          echo '71e73442af31fbdd699bae7da3bbe665bc2f774e602a691bb64397e64deef48c  '"$RUNNER_TEMP/accepted-pr86.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/accepted-pr86"
+          unzip -q "$RUNNER_TEMP/accepted-pr86.zip" -d "$RUNNER_TEMP/accepted-pr86"
+          (
+            cd "$RUNNER_TEMP/accepted-pr86"
+            sha256sum -c SHA256SUMS
+            test "$(find wheels -type f -name '*.whl' | wc -l)" -eq 26
+            echo 'e7c9081621dc76eda44293b31b9e34a233fd99044488782f74812068a3e9b2b7  aggregate-source-receipt.json' | sha256sum -c -
+          )
+      - name: Actual Amazon Linux 2023 nonroot entrypoint and package access regression
+        run: |
+          docker run --rm \
+            -v "$RUNNER_TEMP/accepted-pr86:/bundle:ro" \
+            -v "$GITHUB_WORKSPACE/tests/acceptance/compiler_native_entrypoints.py:/test.py:ro" \
+            amazonlinux:2023 bash -euxc '
+              dnf install -y python3.12 python3.12-pip
+              # Private evidence and operation records keep 077. This must NOT
+              # leak into public root-owned software and wheel installation.
+              umask 077
+              mkdir -p /var/lib/zog-private-test
+              test "$(stat -c %a /var/lib/zog-private-test)" = 700
+              (
+                umask 022
+                install -d -o root -g root -m 0755 \
+                  /var/lib/zog \
+                  /var/lib/zog/compiler-installation \
+                  /var/lib/zog/compiler-installation/prefixes \
+                  /var/lib/zog/compiler-installation/prefixes/pr86-17376465832
+                export PREFIX=/var/lib/zog/compiler-installation/prefixes/pr86-17376465832/runtime
+                /usr/bin/python3.12 -I -B -m venv --copies --without-pip "$PREFIX"
+                if test -L "$PREFIX/lib64"; then
+                  test "$(readlink "$PREFIX/lib64")" = lib
+                  unlink "$PREFIX/lib64"
+                fi
+                /usr/bin/python3.12 -I -B -m pip --python "$PREFIX/bin/python" \
+                  --isolated install --no-index --no-compile /bundle/wheels/*.whl
+              )
+              umask 077
+              /var/lib/zog/compiler-installation/prefixes/pr86-17376465832/runtime/bin/python -I -B /test.py
+            '
