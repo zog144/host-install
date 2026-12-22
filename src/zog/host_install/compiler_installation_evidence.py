@@ -222,14 +222,9 @@ def account(ids):
     need([a for a in pwd.getpwall() if a.pw_uid == uid] == [u]
          and [a for a in grp.getgrall() if a.gr_gid == gid] == [g],
          "duplicate or incomplete account enumeration")
-    # Limit initial support to files NSS; remote sources can hide collisions.
-    nss = Path("/etc/nsswitch.conf").read_text()
+    # Require a unique static local record regardless of NSS provider order.
+    # NSS lookups and enumeration above describe the current observation.
     for key in ("passwd", "group"):
-        rows = [line.partition(":")[2].split("#")[0].split()
-                for line in nss.splitlines() if line.startswith(key + ":")]
-        need(rows in ([["files"]], [["files", "systemd"]]), "NSS enumeration not proven for non-files account source")
-        # systemd dynamic identities are not reliably enumerable. Require
-        # the actual selected account to be a unique static local record.
         key_path=Path("/etc/passwd" if key=="passwd" else "/etc/group")
         wanted=uid if key=="passwd" else gid
         name=u.pw_name if key=="passwd" else g.gr_name
@@ -1011,6 +1006,29 @@ def identity(cfg, selection, interpreter):
                 fresh_identity_binding_sha256=sha(canonical(identity_binding)) if identity_binding else None), dict(record=row,projection=projection_row,state=state_row)
 
 
+def local_installation(cfg, selection):
+    """Observe local installation custody, not cryptographic Host identity."""
+    fields(cfg,"record host_reference state_reference")
+    need(cfg["host_reference"] is None, "explicit local-only selection required")
+    raw,row=bound(cfg["record"])
+    need(row["path"]=="/etc/zog/host-install/installation.json", "unsupported installation record")
+    record=decode(raw)
+    from .state_inspect import inspect_live
+    with inspect_live() as c:
+        b=c.bundle
+        need(record==b["installation"] and record["installation_id"]==selection["installation_id"],
+             "installed record differs")
+        state_raw,state_row=bound(cfg["state_reference"])
+        need(decode(state_raw)==dict(schema=1,installation_id=selection["installation_id"],
+             state_volume_id=b["bootstrap"]["state"]["state_volume_id"],
+             owner_selection=selection["owner_selection"]), "compiler/Host STATE association differs")
+        c.recheck()
+    return dict(path=row["path"],sha256=row["sha256"],record_id=record["record_id"],
+                host_identity_reference=None,host_public_fingerprint=None,
+                state_identity_reference=state_row["path"],fresh_identity_binding_sha256=None), dict(
+                record=row,projection=None,state=state_row,scope="local-installation-only")
+
+
 def current_installation(selection, selected_digest):
     p=path(selection["current_installation"])
     need(p.name=="current-installation.json" and not p.is_relative_to(path(selection["owner_selection"]["project_path"])), "foreign current installation path")
@@ -1120,7 +1138,10 @@ def observe(selection, selected_digest):
         rt["configured_runner"]=configured_runner_observation(selection, a["project_owner"])
     sv=manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])
     j=journal(selection["journal"],rt,sv,selection["runtime"])
-    ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
+    if selection["identity"]["host_reference"] is None:
+        ir,ident=local_installation(selection["identity"],selection)
+    else:
+        ir,ident=identity(selection["identity"],selection,selection["runtime"]["interpreter"])
     need(boot()==initial_boot and accounts(owner)==a and storage(owner)==st
          and manager(selection["services"],selection["runtime"],rt["inventory"],pair(owner["controller_peer"]),a["controller_peer"]["supplementary"],owner["project_path"])==sv
          and bound(selection["fence"])[1]==fence_row and time.time()<fence["expires_at"]
@@ -1294,7 +1315,7 @@ def main(argv=None):
         safe={"selected peer differs from in-process producer; no supported peer substitution",
               "nonroot Box-control Project outside selected account home",
               "explicit nonroot UID:GID pair required","numeric account reverse mapping differs",
-              "duplicate or incomplete account enumeration","NSS enumeration not proven for non-files account source",
+              "duplicate or incomplete account enumeration",
               "selected Project owner differs","selected service activation changed","unreviewed capability selection",
               "external observation fence missing or expired","native enabled manager/journal/transport evidence required",
               "select a separate compiler directory on physical /state, not the protected Host STATE root",
