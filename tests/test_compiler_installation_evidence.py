@@ -430,3 +430,35 @@ def test_configured_base_identity_with_generic_python_fallback(root):
     with pytest.raises(e.Hold):e.base_identity(prefix,interpreter,wrong,obs,roots)
     cfg.write_text(cfg.read_text().replace(str(base),str(old)))
     with pytest.raises(e.Hold):e.base_identity(prefix,interpreter,measured,obs,roots)
+
+
+def test_local_installation_without_identity_projection(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from zog.host_install import state_inspect
+    record={"installation_id":"install","record_id":"record"}
+    owner={"project_path":"/project"}
+    association=dict(schema=1,installation_id="install",state_volume_id="volume",owner_selection=owner)
+    cfg=dict(record={"path":"/etc/zog/host-install/installation.json","sha256":"a"*64},
+             host_reference=None,state_reference={"path":"/etc/state-reference.json","sha256":"b"*64})
+    selection=dict(installation_id="install",owner_selection=owner)
+    calls=[]
+    def bound(ref):
+        assert ref in (cfg["record"],cfg["state_reference"])
+        return e.canonical(record if ref==cfg["record"] else association),ref
+    monkeypatch.setattr(e,"bound",bound)
+    monkeypatch.setattr(state_inspect,"inspect_live",lambda:nullcontext(SimpleNamespace(
+        bundle=dict(installation=record,bootstrap=dict(state=dict(state_volume_id="volume"))),
+        recheck=lambda:calls.append("recheck"))))
+    monkeypatch.setattr(e.subprocess,"run",lambda *a,**k:pytest.fail("identity subprocess invoked"))
+    ir,report=e.local_installation(cfg,selection)
+    assert calls==["recheck"]
+    assert ir["host_public_fingerprint"] is None and ir["host_identity_reference"] is None
+    assert report["scope"]=="local-installation-only" and report["projection"] is None
+    with pytest.raises(e.Hold,match="explicit local-only"):
+        e.local_installation(dict(cfg,host_reference={}),selection)
+    with pytest.raises(e.Hold,match="installed record differs"):
+        e.local_installation(cfg,dict(selection,installation_id="foreign"))
+    association["state_volume_id"]="foreign"
+    with pytest.raises(e.Hold,match="STATE association differs"):
+        e.local_installation(cfg,selection)
