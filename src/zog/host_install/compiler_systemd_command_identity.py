@@ -99,6 +99,47 @@ def validate_commands(name, commands):
                 "invalid reviewed " + name + " execution flags")
 
 
+
+# systemctl show serializes scalar properties as KEY=VALUE lines, but omits
+# zero-element array properties entirely.  These five properties have native
+# array signatures on systemd 252; their absence from the text rendering means
+# an empty array, not an absent/unknown manager property.  Keep this allowlist
+# exact: a missing scalar or any other requested property remains a HOLD.
+EMPTY_ARRAY_PROPERTIES = frozenset({
+    "EnvironmentFiles", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
+})
+
+
+def parse_show_output(output, keys):
+    """Parse systemctl show KEY=VALUE output, accounting for omitted empty arrays.
+
+    systemctl exits successfully while omitting zero-length array-valued
+    properties. Only the known systemd properties above may be reconstructed
+    as empty strings; duplicate, unknown, malformed, or other missing keys
+    remain refusals. The D-Bus API confirms these properties are typed arrays.
+    """
+    require(type(output) is str and len(output) <= 262144
+            and "\\x00" not in output, "invalid systemctl show output")
+    require(type(keys) in (tuple, list) and len(keys) == len(set(keys))
+            and all(type(key) is str and key for key in keys),
+            "invalid requested systemd property set")
+    requested = set(keys)
+    require(EMPTY_ARRAY_PROPERTIES <= requested,
+            "incomplete requested systemd property contract")
+    parsed = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        require(bool(sep) and key in requested and key not in parsed,
+                "malformed, unexpected or duplicate systemd property")
+        parsed[key] = value
+    missing = requested - set(parsed)
+    require(missing <= EMPTY_ARRAY_PROPERTIES,
+            "incomplete manager evidence")
+    for key in missing:
+        parsed[key] = ""
+    return parsed
+
+
 def normalize_effective(raw, keys):
     """Return immutable effective selection and separate process evidence."""
     require(type(raw) is dict and set(raw) == set(keys),
