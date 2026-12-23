@@ -7,6 +7,8 @@ on:
       - src/zog/host_install/compiler_installation_evidence.py
       - tools/package_compiler_adoption_aggregate.py
       - tests/test_compiler_installation_evidence.py
+      - tests/test_systemd_252_empty_array_properties.py
+      - src/zog/host_install/compiler_systemd_command_identity.py
       - tests/test_fresh_identity_binding.py
       - src/zog/host_install/state_initialize.py
       - src/zog/host_install/state_provision.py
@@ -36,7 +38,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install 'pytest==8.4.2'
       - name: Protected evidence custody and stale observation cases
-        run: sudo env ZOG_TEST_PYTHON39="${{ steps.python39.outputs.python-path }}" PYTHONPATH="$GITHUB_WORKSPACE/src" "$(which python)" -B -m pytest -q -rs tests/test_compiler_installation_evidence.py tests/test_fresh_identity_binding.py tests/test_root_directory_overlay_apply.py
+        run: sudo env ZOG_TEST_PYTHON39="${{ steps.python39.outputs.python-path }}" PYTHONPATH="$GITHUB_WORKSPACE/src" "$(which python)" -B -m pytest -q -rs tests/test_compiler_installation_evidence.py tests/test_fresh_identity_binding.py tests/test_root_directory_overlay_apply.py tests/test_systemd_252_empty_array_properties.py
   aggregate:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

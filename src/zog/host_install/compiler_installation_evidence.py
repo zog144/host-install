@@ -781,8 +781,10 @@ def manager(cfg, runtime_cfg, measured, peer, groups, project=None):
     keys = stable_keys + volatile
     result = command(["/usr/bin/systemctl","--no-pager","--all","show",
                       "--property="+",".join(keys),cfg["unit"]])
-    raw = dict(l.split("=",1) for l in result.splitlines())
-    need(set(raw) == set(keys), "incomplete manager evidence")
+    # The output contract belongs to Host-install; the selected command
+    # normalizer may be the unchanged legacy Host-deploy parser.
+    from .compiler_systemd_command_identity import parse_show_output
+    raw = parse_show_output(result, keys)
     need(raw["LoadState"] == "loaded" and raw["NeedDaemonReload"] == "no"
          and raw["ControlPID"] == "0" and raw["Job"] in ("","0"), "service change or job pending")
     # Unsupported extra hooks refuse, rather than treat volatile text as stable.

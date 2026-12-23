@@ -12,6 +12,8 @@ import pytest
 
 from zog.host_install import compiler_installation_evidence as e
 
+REAL_MANAGER = e.manager
+
 
 @pytest.fixture
 def root():
@@ -364,6 +366,49 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout, l
     monkeypatch.setattr(e, "journal", lambda *args: {})
     monkeypatch.setattr(e, "identity", lambda *args: pytest.fail("strict identity invoked") if local_only else ({}, {}))
 
+    # Exercise the real collector -> observe -> manager path before the
+    # synthetic successful storage observation. Stop at a deliberately wrong
+    # effective digest, after native text parsing and command normalization.
+    from zog.host_install import compiler_systemd_command_identity as parser
+    from test_systemd_252_empty_array_properties import NATIVE
+    parser_path = root/"site/zog/host_install/compiler_systemd_command_identity.py"
+    parser_path.parent.mkdir(parents=True)
+    shutil.copyfile(parser.__file__, parser_path)
+    parser_path.chmod(0o400)
+    parser_bytes, parser_row = e.read(parser_path)
+    services = dict(unit="zog-root-control.service", files=[], expected_sha256="0"*64,
+        parser=dict(path=str(parser_path),sha256=e.sha(parser_bytes)),
+        socket="/run/zog/root-control.sock", shared_config={}, expected_state="active",
+        process_argv_sha256="0"*64, journal_enabled=True, peer_probe=True)
+    native_selection = dict(selection, services=services,
+        runtime=dict(selection["runtime"], site=str(root/"site")))
+    native_ref = put(root/"native-selection.json", native_selection)
+    current_path = root/"current-installation.json"
+    current_bytes = current_path.read_bytes()
+    current = e.decode(current_bytes)
+    current["selection_sha256"] = native_ref["sha256"]
+    current_path.chmod(0o600)
+    current_path.write_bytes(e.canonical(current))
+    current_path.chmod(0o400)
+    original_manager = REAL_MANAGER
+    with monkeypatch.context() as m:
+        m.setattr(e,"manager",original_manager)
+        m.setattr(e,"runtime",lambda *args: {"inventory":{str(parser_path):parser_row},"capability":"client-capable"})
+        m.setattr(Path,"read_text",lambda p,*a,**kw: "systemd" if p==Path("/proc/1/comm") else fake_text(p,*a,**kw))
+        storage_command = e.command
+        def native_command(args):
+            if args[0]=="/usr/bin/systemctl":
+                if "--version" in args: return "systemd 252"
+                if "--property=Version" in args: return "252"
+                return NATIVE
+            return storage_command(args)
+        m.setattr(e,"command",native_command)
+        with pytest.raises(e.Hold,match="effective service selection differs"):
+            e.collect(native_ref,root/"native-refused")
+        assert not (root/"native-refused").exists()
+    current_path.chmod(0o600)
+    current_path.write_bytes(current_bytes)
+    current_path.chmod(0o400)
     desc = e.collect(ref, root/"published")
     if local_only:
         assert json.loads((root/"published/identity.json").read_bytes())["observation"]["scope"]=="local-installation-only"
