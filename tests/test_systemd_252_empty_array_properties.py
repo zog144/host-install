@@ -55,7 +55,7 @@ def test_native_systemd_252_omitted_empty_arrays_are_normalized_only_by_allowlis
 
 def test_native_empty_execstartpre_flows_through_command_normalizer():
     keys = ("ExecStart", "ExecStartPre")
-    output = NATIVE.split("MemoryMax=", 1)[0]
+    output = NATIVE.splitlines()[0]
     raw = identity.parse_show_output(output, keys)
     stable, evidence = identity.normalize_effective(raw, keys)
     assert len(stable["ExecStart"]) == 1
