@@ -406,6 +406,82 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout, l
         with pytest.raises(e.Hold,match="effective service selection differs"):
             e.collect(native_ref,root/"native-refused")
         assert not (root/"native-refused").exists()
+        # Exercise the actual manager mapping boundary with real kernel mmap
+        # rows and real inventory. Other service observations are fixtures.
+        import mmap
+        from contextlib import ExitStack
+        native = root/"locale-fixture"
+        native.mkdir()
+        archive = native/"locale-archive"
+        with archive.open("wb") as stream:
+            stream.truncate(223542144)
+        alias = native/"locale-archive.real"
+        os.link(archive, alias)
+        cache, ctype = native/"gconv-modules.cache", native/"LC_CTYPE"
+        for item in (cache, ctype):
+            item.write_bytes(b"native fixture")
+        interpreter = native/"python"
+        interpreter.write_bytes(b"fixture interpreter")
+        unit = root/"fixture.service"
+        argv = [str(interpreter), "-I", "-B", "-m", "zog.root_control.daemon"]
+        unit.write_text("[Service]\nExecStart="+" ".join(argv)+"\n")
+        unit_ref = dict(path=str(unit), sha256=e.sha(unit.read_bytes()))
+        shared = put(root/"shared.json",dict(schema="zog-shared-startup-v1",mode="recovery"))
+        Path(shared["path"]).chmod(0o600)
+        shared_ref = dict(shared,path="/etc/zog/shared-execution.json")
+        previous_bound = e.bound
+        def service_bound(ref,*args,**kwargs):
+            if ref == shared_ref:
+                body,row = previous_bound(shared,*args,**kwargs)
+                return body,dict(row,path=shared_ref["path"])
+            return previous_bound(ref,*args,**kwargs)
+        m.setattr(e,"bound",service_bound)
+        output = NATIVE.replace("/var/lib/zog/compiler-installation/prefixes/pr87-17553165168/runtime/bin/python",str(interpreter)).replace("/etc/systemd/system/zog-root-control.service",str(unit)).replace("ROOT_CONTROL_SOCKET_GID=24201","ROOT_CONTROL_SOCKET_GID=1001")
+        keys = tuple(line.partition("=")[0] for line in output.splitlines()) + tuple(sorted(parser.EMPTY_ARRAY_PROPERTIES))
+        raw = parser.parse_show_output(output, keys)
+        stable_keys = tuple(k for k in keys if k not in ("ActiveState","SubState","MainPID","ControlPID","InvocationID","Job","NeedDaemonReload","ControlGroup"))
+        stable,_ = parser.normalize_effective({k:raw[k] for k in stable_keys},stable_keys)
+        cmdline = b"\0".join(v.encode() for v in argv)+b"\0"
+        services.update(files=[unit_ref],expected_sha256=e.sha(e.canonical(stable)),
+                        shared_config=shared_ref,process_argv_sha256=e.sha(cmdline))
+        native_selection["runtime"]["interpreter"]=str(interpreter)
+        native_ref=put(root/"mapping-selection.json",native_selection)
+        current["selection_sha256"]=native_ref["sha256"]
+        current_path.chmod(0o600)
+        current_path.write_bytes(e.canonical(current))
+        current_path.chmod(0o400)
+        measured=e.inventory([], [parser_path,interpreter,archive,alias,cache,ctype])
+        m.setattr(e,"runtime",lambda *args: {"inventory":measured,"capability":"client-capable"})
+        m.setattr(e,"command",lambda args: output if args[0]=="/usr/bin/systemctl" and "--all" in args else native_command(args))
+        proc=Path("/proc")/raw["MainPID"]
+        original_resolve,original_bytes=Path.resolve,Path.read_bytes
+        m.setattr(Path,"resolve",lambda p,*a,**kw: interpreter if p==proc/"exe" else original_resolve(p,*a,**kw))
+        m.setattr(Path,"stat",lambda p,*a,**kw: real_stat(interpreter) if p==proc/"exe" else fake_stat(p,*a,**kw))
+        m.setattr(Path,"read_bytes",lambda p,*a,**kw: cmdline if p==proc/"cmdline" else b"ROOT_CONTROL_SOCKET=/run/zog/root-control.sock\0ROOT_CONTROL_SOCKET_GID=1001\0ROOT_CONTROL_JOURNAL_BARRIER=1\0" if p==proc/"environ" else original_bytes(p,*a,**kw))
+        with ExitStack() as stack:
+            for item in (archive,cache,ctype):
+                stream=stack.enter_context(item.open("rb"))
+                stack.enter_context(mmap.mmap(stream.fileno(),0,access=mmap.ACCESS_READ))
+            lines=[line for line in real_read_text(Path("/proc/self/maps")).splitlines()
+                   if line.split(None,5)[-1] in {str(archive),str(cache),str(ctype)}]
+            assert len(lines)>=3
+            def process_text(p,*a,**kw):
+                if p==proc/"maps": return "\n".join(lines)
+                if p==proc/"status": return "Uid: 0 0 0 0\nGid: 0 0 0 0"
+                if p==proc/"cgroup": return "0::"+raw["ControlGroup"]
+                if p==proc/"stat": return "(fixture) "+" ".join(["0"]*20)
+                if p==Path("/proc/1/comm"): return "systemd"
+                return fake_text(p,*a,**kw)
+            m.setattr(Path,"read_text",process_text)
+            original_readlink=os.readlink
+            m.setattr(os,"readlink",lambda p,*a,**kw: "mnt:[fixture]" if Path(p)==proc/"ns/mnt" else original_readlink(p,*a,**kw))
+            with pytest.raises(e.Hold,match="controller mount namespace differs"):
+                e.collect(native_ref,root/"mapping-refused")
+            del measured[str(cache)]
+            with pytest.raises(e.Hold,match="unmeasured active file mapping"):
+                e.collect(native_ref,root/"mapping-unmeasured")
+            assert not (root/"mapping-refused").exists()
+            assert not (root/"mapping-unmeasured").exists()
     current_path.chmod(0o600)
     current_path.write_bytes(current_bytes)
     current_path.chmod(0o400)
