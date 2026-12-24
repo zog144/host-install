@@ -663,3 +663,74 @@ def test_external_native_locale_mapping_closure(root):
     os.link(archive, native/"unselected")
     with pytest.raises(e.Hold, match="hardlink closure"):
         e.inventory([], names)
+
+
+def test_verify_cli_diagnostics(root, monkeypatch, capsys):
+    from types import SimpleNamespace
+    ref, selection, actual, backing, observed = setup(root)
+    monkeypatch.setattr(e, "observe", observed)
+    descriptor = e.collect(ref, root/"published")
+    descriptor_ref = put(root/"descriptor.json", descriptor)
+    monkeypatch.setattr(e.sys, "flags", SimpleNamespace(isolated=True, optimize=0))
+    monkeypatch.setattr(e.sys, "dont_write_bytecode", True)
+    args = ["--selection", ref["path"], "--expected-selection-sha256", ref["sha256"],
+            "verify", "--descriptor", descriptor_ref["path"],
+            "--expected-descriptor-sha256", descriptor_ref["sha256"]]
+    assert e.main(args) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out) == e.verify(ref, descriptor)
+    assert len(json.loads(out.out)) == 6
+    assert out.err == ""
+    (actual/"executable").write_bytes(b"changed")
+    assert e.main(args) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    lines = out.err.splitlines()
+    assert lines[0] == "HOLD: stale installed runtime, service, account or backing"
+    assert json.loads(lines[1].removeprefix("DETAIL: ")) == {"reports":["runtime"],"operation":"verify"}
+    args[-1] = "0"*64
+    assert e.main(args) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    lines = out.err.splitlines()
+    assert lines[0] == "HOLD: selected file digest differs"
+    assert json.loads(lines[1].removeprefix("DETAIL: ")) == {
+        "path":descriptor_ref["path"],"expected":"0"*64,"observed":descriptor_ref["sha256"],"operation":"verify"}
+
+
+def test_inventory_candidate_cli_diagnostics(root, monkeypatch, capsys):
+    from types import SimpleNamespace
+    prefix = root/"runtime"
+    prefix.mkdir()
+    site = prefix/"site"
+    site.mkdir()
+    native = root/"native"
+    native.write_bytes(b"native")
+    request = dict(schema=1,kind="zog-compiler-runtime-inventory-request-v1",
+        owner_selection={"project_path":str(root/"project")},
+        runtime=dict(prefix=str(prefix),interpreter=str(prefix/"bin/python"),
+                     site=str(site),wheels=[],native_roots=[],native_files=[str(native)],
+                     native_aliases={}))
+    monkeypatch.setattr(e.sys,"flags",SimpleNamespace(isolated=True,optimize=0))
+    monkeypatch.setattr(e.sys,"dont_write_bytecode",True)
+    def run(label, reason, stage):
+        ref=put(root/(label+".json"),request)
+        dest=root/(label+"-out")
+        assert e.main(["--selection",ref["path"],"--expected-selection-sha256",ref["sha256"],
+                       "inventory-candidate","--report-dir",str(dest)])==2
+        out=capsys.readouterr()
+        assert not out.out and not dest.exists()
+        lines=out.err.splitlines()
+        assert lines[0]=="HOLD: "+reason
+        detail=json.loads(lines[1].removeprefix("DETAIL: "))
+        assert detail["operation"]=="inventory-candidate"
+        assert detail["stage"]==stage
+        return detail
+    native.chmod(0o666)
+    assert run("mode","unprotected installation evidence path","file-measurement")["affected"]==str(native)
+    native.chmod(0o644)
+    alias=root/"alias"
+    os.link(native,alias)
+    assert run("links","native bytecode hardlink closure incomplete or changed","hardlink-group")["affected"]==str(native)
+    alias.unlink()
+    assert run("wheel","aggregate zog required, not component wheels","wheel-closure")["affected"]==str(site)

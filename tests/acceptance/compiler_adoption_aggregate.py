@@ -327,6 +327,41 @@ finally:
         finally:
             shutil.rmtree(fixed[6])
             if fixed[7].exists():fixed[7].unlink()
+        # Actual installed CLI, no source import or mocked sys.flags.
+        diagnostic_native=root/"diagnostic-native"
+        diagnostic_native.write_bytes(b"native fixture")
+        diagnostic_native.chmod(0o666)
+        diagnostic_request=root/"diagnostic-request.json"
+        request=dict(schema=1,kind="zog-compiler-runtime-inventory-request-v1",
+            owner_selection={"project_path":str(root/"diagnostic-project")},
+            runtime=dict(prefix=str(prefix),interpreter=str(prefix/"bin/python"),
+                site=str(site),wheels=refs,native_roots=[],native_files=[str(diagnostic_native)],
+                native_aliases={}))
+        diagnostic_dest=root/"diagnostic-candidate"
+        def diagnostic_run():
+            body=e.canonical(request)
+            diagnostic_request.write_bytes(body)
+            diagnostic_request.chmod(0o400)
+            return subprocess.run([prefix/"bin/python","-I","-B","-m",
+                "zog.host_install.compiler_installation_evidence",
+                "--selection",str(diagnostic_request),"--expected-selection-sha256",e.sha(body),
+                "inventory-candidate","--report-dir",str(diagnostic_dest)],
+                env=e.ENV,cwd="/",capture_output=True,text=True,timeout=120)
+        result=diagnostic_run()
+        assert result.returncode==2 and not result.stdout and not diagnostic_dest.exists(),result
+        lines=result.stderr.splitlines()
+        assert lines[0]=="HOLD: unprotected installation evidence path",result.stderr
+        detail=json.loads(lines[1].removeprefix("DETAIL: "))
+        assert detail["operation"]=="inventory-candidate" and detail["stage"]=="file-measurement"
+        assert detail["affected"]==str(diagnostic_native)
+        diagnostic_native.chmod(0o644)
+        result=diagnostic_run()
+        assert result.returncode==0 and not result.stderr,result
+        candidate=json.loads(result.stdout)
+        assert candidate==dict(status="candidate-not-approved",execution_authorized=False,
+            inventory=dict(path=str(diagnostic_dest/"inventory.json"),
+                           sha256=e.sha((diagnostic_dest/"inventory.json").read_bytes())))
+        print("AGGREGATE_INSTALLED_INVENTORY_DIAGNOSTICS_PASS",flush=True)
         # Exercise exact PR50 descriptor consumption using a protected
         # synthetic summary; no installation or adoption authority implied.
         p=root/"evidence";p.mkdir(mode=0o755)
