@@ -207,6 +207,9 @@ def test_direct_verifier_response_requires_actual_enabled_observations():
 
 def test_reconciled_profile_refuses_old_producer_or_publisher():
     assert e.compatible(e.COMPATIBLE)
+    # The previously accepted aggregate is retained for rollback, not a
+    # current client-capable selection under the successor compatibility pin.
+    assert not e.compatible(dict(e.COMPATIBLE, **{"image-build": "3d30d77b9a66c8efbbda546dd686edec6a7975f0"}))
     for k in ("image-build","host-deploy"):
         other=dict(e.COMPATIBLE);other[k]="0"*40
         assert not e.compatible(other)
@@ -267,7 +270,7 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout, l
                      mount_path=mount_path, mount_root=mount_root))
     # Hardcode the accepted tuple independently of the implementation constant.
     sources = {
-        "image-build": "3d30d77b9a66c8efbbda546dd686edec6a7975f0",
+        "image-build": "9794fc2cc7a6ff72bb93cba52d9ad95e86302131",
         "host-deploy": "2782a64eeee611c5e07e6442c297388dd96bb9a7",
         "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
         "root-control": "ad34e00f65abc2cfe43a280a673739e314d620e4",
