@@ -409,10 +409,12 @@ def inventory(roots, singles=(), aliases=None):
     for p in singles:
         p = str(path(p))
         need(p not in result, "duplicate native runtime selection")
-        result[p] = read(p, content=False)[1]
+        result[p] = read(p, content=False, limit=512 * 1024 * 1024,
+                         native_bytecode=True)[1]
     # RPM may share identical optimization-level bytecode in the native
-    # stdlib. Admit only complete, protected in-root inode groups; never
-    # extend this exception to wheel payloads, evidence or external files.
+    # stdlib. Explicit external native files may also form complete inode
+    # groups. All names must be selected and measured; wheel payloads and
+    # evidence retain the single-link rule.
     groups={}
     for name,row in result.items():
         if "native_link_count" in row:
@@ -755,6 +757,24 @@ print(json.dumps(dict(mode='enabled-dispatch-observed',grant_authorized=False)))
     return observed
 
 
+def active_mappings(lines, measured):
+    mapped={}
+    for line in lines:
+        parts=line.split(None,5)
+        if len(parts)<6 or not parts[5].startswith("/"):
+            continue
+        name=parts[5]
+        need(not name.endswith(" (deleted)"),"active mapping deleted")
+        real=str(Path(name).resolve(strict=True))
+        # Require every file mapping in the selected closure, including
+        # non-executable portions of loaded libraries.
+        need(real in measured and int(parts[4])==measured[real]["inode"][1], "unmeasured active file mapping")
+        dev=parts[3].split(":")
+        need(os.makedev(int(dev[0],16),int(dev[1],16))==measured[real]["inode"][0],"active mapping device differs")
+        mapped[name]=real
+    return mapped
+
+
 def manager(cfg, runtime_cfg, measured, peer, groups, project=None):
     fields(cfg, "unit files expected_sha256 parser socket shared_config expected_state process_argv_sha256 journal_enabled peer_probe")
     need(type(cfg["peer_probe"]) is bool and type(cfg["journal_enabled"]) is bool,"explicit boolean service observations required")
@@ -848,20 +868,7 @@ def manager(cfg, runtime_cfg, measured, peer, groups, project=None):
         exe_stat=(p/"exe").stat()
         need([exe_stat.st_dev,exe_stat.st_ino]==measured[runtime_cfg["interpreter"]]["inode"]
              and sha((p/"cmdline").read_bytes())==hexdigest(cfg["process_argv_sha256"]), "active interpreter inode/argv differs")
-        mapped={}
-        for line in (p/"maps").read_text().splitlines():
-            parts=line.split(None,5)
-            if len(parts)<6 or not parts[5].startswith("/"):
-                continue
-            name=parts[5]
-            need(not name.endswith(" (deleted)"),"active mapping deleted")
-            real=str(Path(name).resolve(strict=True))
-            # Require every file mapping in the selected closure, including
-            # non-executable portions of loaded libraries.
-            need(real in measured and int(parts[4])==measured[real]["inode"][1], "unmeasured active file mapping")
-            dev=parts[3].split(":")
-            need(os.makedev(int(dev[0],16),int(dev[1],16))==measured[real]["inode"][0],"active mapping device differs")
-            mapped[name]=real
+        mapped=active_mappings((p/"maps").read_text().splitlines(), measured)
         process.update(mapped=dict(sorted(mapped.items())),starttime=(p/"stat").read_text().rsplit(")",1)[1].split()[19],
                        mount_namespace=os.readlink(p/"ns/mnt"),
                        executable=read(runtime_cfg["interpreter"],content=False)[1])
