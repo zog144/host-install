@@ -409,10 +409,12 @@ def inventory(roots, singles=(), aliases=None):
     for p in singles:
         p = str(path(p))
         need(p not in result, "duplicate native runtime selection")
-        result[p] = read(p, content=False)[1]
+        result[p] = read(p, content=False, limit=512 * 1024 * 1024,
+                         native_bytecode=True)[1]
     # RPM may share identical optimization-level bytecode in the native
-    # stdlib. Admit only complete, protected in-root inode groups; never
-    # extend this exception to wheel payloads, evidence or external files.
+    # stdlib. Explicit external native files may also form complete inode
+    # groups. All names must be selected and measured; wheel payloads and
+    # evidence retain the single-link rule.
     groups={}
     for name,row in result.items():
         if "native_link_count" in row:
