@@ -368,7 +368,8 @@ import pytest
 from zog.host_install import compiler_installation_evidence as e
 assert Path(e.__file__).resolve().is_relative_to(Path(sys.prefix))
 status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
-    sys.argv[2]+'::test_compatible_runtime_selected_storage_layout'])
+    sys.argv[2]+'::test_compatible_runtime_selected_storage_layout',
+    sys.argv[2]+'::test_external_native_locale_mapping_closure'])
 assert status==0, status
 assert Path(e.__file__).resolve().is_relative_to(Path(sys.prefix))
 print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
