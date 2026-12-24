@@ -55,6 +55,31 @@ class DiagnosticHold(Hold):
         self.details = details
 
 
+
+
+# Fixed messages only; external exceptions never contribute free-form text.
+INVENTORY_REASONS = ["unexpected evidence fields","invalid SHA256","duplicate JSON key","noncanonical path","unprotected installation evidence path","selected file exceeds read bound","file redirected","file size changed","file changed during observation","invalid native alias selection","nested runtime mount","unselected native alias","native alias changed","runtime file mount or duplicate","duplicate native runtime selection","native bytecode hardlink closure incomplete or changed","native alias target absent from selected closure","foreign site-packages","unsafe wheel member type or size","unsafe wheel members","duplicate wheel distribution","wheel RECORD coverage","invalid wheel installation scheme","foreign or overlapping installed RECORD","installed RECORD self hash","installed RECORD hash differs","wheel RECORD hash differs","extra or missing installed distribution","unowned installed module","aggregate zog required, not component wheels","redundant library alias","invalid platform site","invalid selected runtime layout","foreign runtime inventory root","runtime file in Project","runtime changed during probe","native enabled manager/journal/transport evidence required","trusted root observer required","foreign inventory request","foreign inventory output","inventory observation changed"]
+
+from contextlib import contextmanager
+
+@contextmanager
+def inventory_stage(stage, affected):
+    try:
+        yield
+    except (Hold, OSError, ValueError, KeyError, TypeError, ImportError,
+            subprocess.SubprocessError, zipfile.BadZipFile) as error:
+        if type(error) is DiagnosticHold and "stage" in error.details:
+            raise
+        reason = str(error) if type(error) in (Hold, DiagnosticHold) else ""
+        details = dict(error.details) if type(error) is DiagnosticHold else {}
+        if reason not in INVENTORY_REASONS:
+            reason = "inventory stage failed"
+        details.update(stage=stage, affected=str(affected), exception=type(error).__name__)
+        if isinstance(error, OSError):
+            details["errno"] = error.errno
+        raise DiagnosticHold(reason, **details) from error
+
+
 def need(ok, msg):
     if not ok:
         raise Hold(msg)
@@ -134,6 +159,11 @@ def mount_id(fd):
 
 
 def read(p, *, limit=LIMIT, content=True, native_bytecode=False):
+    with inventory_stage('file-measurement', p):
+        return _read(p, limit=limit, content=content, native_bytecode=native_bytecode)
+
+
+def _read(p, *, limit=LIMIT, content=True, native_bytecode=False):
     p = path(p)
     parent = directory(p.parent, True)
     try:
@@ -418,8 +448,9 @@ def inventory(roots, singles=(), aliases=None):
     for p in singles:
         p = str(path(p))
         need(p not in result, "duplicate native runtime selection")
-        result[p] = read(p, content=False, limit=512 * 1024 * 1024,
-                         native_bytecode=True)[1]
+        with inventory_stage("native-file", p):
+            result[p] = read(p, content=False, limit=512 * 1024 * 1024,
+                             native_bytecode=True)[1]
     # RPM may share identical optimization-level bytecode in the native
     # stdlib. Explicit external native files may also form complete inode
     # groups. All names must be selected and measured; wheel payloads and
@@ -429,9 +460,10 @@ def inventory(roots, singles=(), aliases=None):
         if "native_link_count" in row:
             groups.setdefault(tuple(row["inode"]),[]).append(row)
     for rows in groups.values():
-        need(all(r["native_link_count"]==len(rows) and
-                 all(r[k]==rows[0][k] for k in ("sha256","size","mode","uid","gid","mtime_ns","ctime_ns","mount_id"))
-                 for r in rows), "native bytecode hardlink closure incomplete or changed")
+        with inventory_stage("hardlink-group", rows[0]['path']):
+            need(all(r["native_link_count"]==len(rows) and
+                     all(r[k]==rows[0][k] for k in ("sha256","size","mode","uid","gid","mtime_ns","ctime_ns","mount_id"))
+                     for r in rows), "native bytecode hardlink closure incomplete or changed")
     need(seen_aliases==set(aliases) and all(row["link_target"] in result and "link_target" not in result[row["link_target"]]
          for row in result.values() if "link_target" in row),"native alias target absent from selected closure")
     return dict(sorted(result.items()))
@@ -467,59 +499,60 @@ def wheel_closure(prefix, site, wheels, measured, platlib=None):
     need(all(p.is_relative_to(prefix) for p in sites), "foreign site-packages")
     distributions, owned = {}, set()
     for ref in wheels:
-        raw, wheel = bound(ref)
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            members = [i for i in z.infolist() if not i.is_dir()]
-            need(sum(i.file_size for i in members) <= LIMIT*8
-                 and all(stat.S_IFMT(i.external_attr>>16) in (0, stat.S_IFREG) for i in members),
-                 "unsafe wheel member type or size")
-            names = [i.filename for i in members]
-            need(len(names) == len(set(names)) and len(names) < 100000
-                 and all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names),
-                 "unsafe wheel members")
-            record, = [n for n in names if n.endswith(".dist-info/RECORD")]
-            dist = record.rsplit("/", 1)[0]
-            need(dist not in distributions and dist.endswith(".dist-info"), "duplicate wheel distribution")
-            rows = record_rows(z.read(record))
-            need(set(rows) == set(names) and rows[record] == ("", ""), "wheel RECORD coverage")
-            wheel_metadata = z.read(dist+"/WHEEL").decode("utf-8")
-            flags = re.findall(r"^Root-Is-Purelib:[ \t]*(true|false)[ \t]*\r?$",
-                               wheel_metadata, re.M | re.I)
-            need(len(flags) == 1, "invalid wheel installation scheme")
-            root = purelib if flags[0].lower() == "true" else platlib
-            installed_raw, installed_row = read(root/record)
-            installed = record_rows(installed_raw)
-            for name, (digest, size) in installed.items():
-                p = (root/name).resolve(strict=True)
-                need(p.is_relative_to(prefix) and str(p) in measured and p not in owned,
-                     "foreign or overlapping installed RECORD")
-                owned.add(p)
-                if name == record:
-                    need(digest == size == "", "installed RECORD self hash")
-                else:
-                    row = measured[str(p)]
-                    need(digest == "sha256=" + base64.urlsafe_b64encode(bytes.fromhex(row["sha256"])).decode().rstrip("=")
-                         and size == str(row["size"]), "installed RECORD hash differs")
-            for name in names:
-                if name == record:
-                    continue
-                data = z.read(name)
-                need(rows[name] == (record_hash(data), str(len(data))), "wheel RECORD hash differs")
-                relative = name
-                if name.startswith(dist.removesuffix(".dist-info")+".data/"):
-                    _, scheme, tail = name.split("/", 2)
-                    need(scheme in ("purelib","platlib","data","scripts") and tail,
-                         "unsupported relocated wheel scheme: "+scheme)
-                    destination = {"purelib":purelib,"platlib":platlib,
-                                   "data":prefix,"scripts":prefix/"bin"}[scheme]/tail
-                    relative = os.path.relpath(destination, root)
-                    if scheme == "scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
-                        data = b"#!" + os.fsencode(prefix/"bin/python") + b"\n" + data.split(b"\n",1)[1]
-                destination = (root/relative).resolve(strict=True)
-                need(relative in installed and measured[str(destination)]["sha256"] == sha(data),
-                     "installed wheel member differs: "+name)
-            distributions[dist] = dict(wheel=wheel, record=installed_row,
-                                       members=len(installed), installation_root=str(root))
+        with inventory_stage("wheel", ref.get('path')):
+            raw, wheel = bound(ref)
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                members = [i for i in z.infolist() if not i.is_dir()]
+                need(sum(i.file_size for i in members) <= LIMIT*8
+                     and all(stat.S_IFMT(i.external_attr>>16) in (0, stat.S_IFREG) for i in members),
+                     "unsafe wheel member type or size")
+                names = [i.filename for i in members]
+                need(len(names) == len(set(names)) and len(names) < 100000
+                     and all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names),
+                     "unsafe wheel members")
+                record, = [n for n in names if n.endswith(".dist-info/RECORD")]
+                dist = record.rsplit("/", 1)[0]
+                need(dist not in distributions and dist.endswith(".dist-info"), "duplicate wheel distribution")
+                rows = record_rows(z.read(record))
+                need(set(rows) == set(names) and rows[record] == ("", ""), "wheel RECORD coverage")
+                wheel_metadata = z.read(dist+"/WHEEL").decode("utf-8")
+                flags = re.findall(r"^Root-Is-Purelib:[ \t]*(true|false)[ \t]*\r?$",
+                                   wheel_metadata, re.M | re.I)
+                need(len(flags) == 1, "invalid wheel installation scheme")
+                root = purelib if flags[0].lower() == "true" else platlib
+                installed_raw, installed_row = read(root/record)
+                installed = record_rows(installed_raw)
+                for name, (digest, size) in installed.items():
+                    p = (root/name).resolve(strict=True)
+                    need(p.is_relative_to(prefix) and str(p) in measured and p not in owned,
+                         "foreign or overlapping installed RECORD")
+                    owned.add(p)
+                    if name == record:
+                        need(digest == size == "", "installed RECORD self hash")
+                    else:
+                        row = measured[str(p)]
+                        need(digest == "sha256=" + base64.urlsafe_b64encode(bytes.fromhex(row["sha256"])).decode().rstrip("=")
+                             and size == str(row["size"]), "installed RECORD hash differs")
+                for name in names:
+                    if name == record:
+                        continue
+                    data = z.read(name)
+                    need(rows[name] == (record_hash(data), str(len(data))), "wheel RECORD hash differs")
+                    relative = name
+                    if name.startswith(dist.removesuffix(".dist-info")+".data/"):
+                        _, scheme, tail = name.split("/", 2)
+                        need(scheme in ("purelib","platlib","data","scripts") and tail,
+                             "unsupported relocated wheel scheme: "+scheme)
+                        destination = {"purelib":purelib,"platlib":platlib,
+                                       "data":prefix,"scripts":prefix/"bin"}[scheme]/tail
+                        relative = os.path.relpath(destination, root)
+                        if scheme == "scripts" and data.startswith((b"#!python\n",b"#!pythonw\n")):
+                            data = b"#!" + os.fsencode(prefix/"bin/python") + b"\n" + data.split(b"\n",1)[1]
+                    destination = (root/relative).resolve(strict=True)
+                    need(relative in installed and measured[str(destination)]["sha256"] == sha(data),
+                         "installed wheel member differs: "+name)
+                distributions[dist] = dict(wheel=wheel, record=installed_row,
+                                           members=len(installed), installation_root=str(root))
     found = [p.name for root in sites for p in root.glob("*.dist-info")]
     need(len(found) == len(distributions) and set(found) == set(distributions),
          "extra or missing installed distribution")
@@ -1287,23 +1320,29 @@ def verify(ref,descriptor):
 def inventory_candidate(ref,dest):
     """Propose exact installed inventory, not independent approval."""
     need(os.geteuid()==os.getegid()==0,"trusted root observer required")
-    request=load_selection(ref)
-    fields(request,"schema kind owner_selection runtime")
-    need(request["schema"]==1 and request["kind"]=="zog-compiler-runtime-inventory-request-v1","foreign inventory request")
-    cfg=request["runtime"]
-    fields(cfg,"prefix interpreter site wheels native_roots native_files native_aliases")
-    prefix,_,site,roots=runtime_layout(cfg,request["owner_selection"])
-    dest=path(dest);fd=directory(dest.parent,True);os.close(fd)
-    need(not dest.exists() and not dest.is_symlink() and not dest.is_relative_to(path(request["owner_selection"]["project_path"])),"foreign inventory output")
-    measured=inventory(roots,cfg["native_files"],cfg["native_aliases"])
-    distributions=wheel_closure(prefix,site,cfg["wheels"],measured,platform_site(prefix,site))
-    need(inventory(roots,cfg["native_files"],cfg["native_aliases"])==measured and load_selection(ref)==request,"inventory observation changed")
-    temp=dest.parent/(".runtime-inventory-"+uuid.uuid4().hex);temp.mkdir(mode=0o700)
-    raw=canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in measured.items()})
-    write_new(temp,"inventory.json",raw,0o400)
-    write_new(temp,"inventory-readback.json",canonical(dict(schema=1,status="candidate-not-approved",
-        selection_sha256=ref["sha256"],inventory=measured,distributions=distributions)),0o400)
-    sync(temp);publish_noreplace(temp,dest);sync(dest.parent)
+    with inventory_stage("request", ref.get('path')):
+        request=load_selection(ref)
+        fields(request,"schema kind owner_selection runtime")
+        need(request["schema"]==1 and request["kind"]=="zog-compiler-runtime-inventory-request-v1","foreign inventory request")
+        cfg=request["runtime"]
+        fields(cfg,"prefix interpreter site wheels native_roots native_files native_aliases")
+    with inventory_stage("layout-and-output", dest):
+        prefix,_,site,roots=runtime_layout(cfg,request["owner_selection"])
+        dest=path(dest);fd=directory(dest.parent,True);os.close(fd)
+        need(not dest.exists() and not dest.is_symlink() and not dest.is_relative_to(path(request["owner_selection"]["project_path"])),"foreign inventory output")
+    with inventory_stage("inventory", cfg['prefix']):
+        measured=inventory(roots,cfg["native_files"],cfg["native_aliases"])
+    with inventory_stage("wheel-closure", cfg['site']):
+        distributions=wheel_closure(prefix,site,cfg["wheels"],measured,platform_site(prefix,site))
+    with inventory_stage("recheck", ref.get('path')):
+        need(inventory(roots,cfg["native_files"],cfg["native_aliases"])==measured and load_selection(ref)==request,"inventory observation changed")
+    with inventory_stage("publication", dest):
+        temp=dest.parent/(".runtime-inventory-"+uuid.uuid4().hex);temp.mkdir(mode=0o700)
+        raw=canonical({name:{k:row[k] for k in ("sha256","size","mode")} for name,row in measured.items()})
+        write_new(temp,"inventory.json",raw,0o400)
+        write_new(temp,"inventory-readback.json",canonical(dict(schema=1,status="candidate-not-approved",
+            selection_sha256=ref["sha256"],inventory=measured,distributions=distributions)),0o400)
+        sync(temp);publish_noreplace(temp,dest);sync(dest.parent)
     return dict(status="candidate-not-approved",inventory=dict(path=str(dest/"inventory.json"),sha256=sha(raw)),
                 execution_authorized=False)
 
@@ -1344,6 +1383,8 @@ def main(argv=None):
               "select a separate compiler directory on physical /state, not the protected Host STATE root",
               "selected compiler STATE must be a dedicated-filesystem bind at Project/state",
               "logical compiler STATE does not bind the exact selected physical /state directory","physical compiler directory owner differs"}
+        safe.update(INVENTORY_REASONS)
+        safe.add("inventory stage failed")
         safe.update({
             "selected file digest differs", "installed inventory incomplete or extra",
             "stale or foreign installation summary", "incomplete or invalid reports",
@@ -1361,7 +1402,7 @@ def main(argv=None):
         print("HOLD: "+reason,file=sys.stderr)
         if type(error) is DiagnosticHold and reason in safe:
             # JSON escapes control characters; never print arbitrary exception text.
-            detail = json.dumps(error.details, ensure_ascii=True, sort_keys=True)
+            detail = json.dumps(dict(error.details, operation=a.operation), ensure_ascii=True, sort_keys=True)
             if len(detail) <= 2048:
                 print("DETAIL: "+detail,file=sys.stderr)
         return 2
