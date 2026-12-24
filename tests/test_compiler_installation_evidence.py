@@ -568,9 +568,12 @@ def test_external_native_locale_mapping_closure(root):
             e.active_mappings(lines, changed)
         with pytest.raises(e.Hold, match="active mapping deleted"):
             e.active_mappings([lines[0]+" (deleted)"], measured)
+    expected = {p: {k: row[k] for k in ("sha256", "size", "mode")}
+                for p, row in measured.items()}
+    e.compare_inventory(measured, expected)
     cache.write_bytes(b"changed native runtime data")
-    with pytest.raises(e.Hold):
-        e.compare_inventory(e.inventory([], names), measured)
+    with pytest.raises(e.Hold, match="installed bytes or mode differ"):
+        e.compare_inventory(e.inventory([], names), expected)
     # A real mapped inode remains alive after its pathname is replaced.
     with cache.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ):
         replacement = native/"replacement"
