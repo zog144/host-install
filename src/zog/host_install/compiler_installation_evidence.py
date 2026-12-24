@@ -72,7 +72,7 @@ def inventory_stage(stage, affected):
             raise
         reason = str(error) if type(error) in (Hold, DiagnosticHold) else ""
         details = dict(error.details) if type(error) is DiagnosticHold else {}
-        if reason not in INVENTORY_REASONS:
+        if not reason:
             reason = "inventory stage failed"
         details.update(stage=stage, affected=str(affected), exception=type(error).__name__)
         if isinstance(error, OSError):
@@ -1398,7 +1398,7 @@ def main(argv=None):
         if type(error) is DiagnosticHold and reason.startswith("installed bytes or mode differ: "):
             reason = "installed bytes or mode differ"
         if reason not in safe:
-            reason = "installation evidence missing, incompatible, changed or unverified"
+            reason = "inventory stage failed" if type(error) is DiagnosticHold and "stage" in error.details else "installation evidence missing, incompatible, changed or unverified"
         print("HOLD: "+reason,file=sys.stderr)
         if type(error) is DiagnosticHold and reason in safe:
             # JSON escapes control characters; never print arbitrary exception text.
