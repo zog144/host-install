@@ -1347,6 +1347,39 @@ def inventory_candidate(ref,dest):
                 execution_authorized=False)
 
 
+
+def diagnostic_details(details, operation):
+    result = {"operation": operation}
+    for key in ("path", "affected"):
+        value = details.get(key)
+        if type(value) is str and len(value) <= 1024 and re.fullmatch(r"/[A-Za-z0-9_./+@-]+", value):
+            try:
+                if str(path(value)) == value:
+                    result[key] = value
+            except (ValueError, OSError, RuntimeError):
+                pass
+    for key in ("expected", "observed"):
+        value = details.get(key)
+        if type(value) is str and re.fullmatch("[0-9a-f]{64}", value):
+            result[key] = value
+        elif type(value) is dict and set(value) == {"sha256", "size", "mode"}:
+            if (type(value["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", value["sha256"])
+                    and type(value["size"]) is int and 0 <= value["size"] < 2**63
+                    and type(value["mode"]) is int and 0 <= value["mode"] <= 0o7777):
+                result[key] = value
+    if details.get("stage") in ("request","layout-and-output","inventory","wheel-closure",
+                                "recheck","publication","native-file","hardlink-group","wheel","file-measurement"):
+        result["stage"] = details["stage"]
+    if details.get("exception") in ("Hold","DiagnosticHold","OSError","FileNotFoundError",
+                                    "PermissionError","ValueError","KeyError","TypeError","BadZipFile"):
+        result["exception"] = details["exception"]
+    if type(details.get("errno")) is int and 0 <= details["errno"] <= 4095:
+        result["errno"] = details["errno"]
+    if type(details.get("reports")) is list:
+        result["reports"] = [role for role in ROLES if role in details["reports"]]
+    return result
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--selection",required=True)
@@ -1402,7 +1435,7 @@ def main(argv=None):
         print("HOLD: "+reason,file=sys.stderr)
         if type(error) is DiagnosticHold and reason in safe:
             # JSON escapes control characters; never print arbitrary exception text.
-            detail = json.dumps(dict(error.details, operation=a.operation), ensure_ascii=True, sort_keys=True)
+            detail = json.dumps(diagnostic_details(error.details, a.operation), ensure_ascii=True, sort_keys=True)
             if len(detail) <= 2048:
                 print("DETAIL: "+detail,file=sys.stderr)
         return 2
