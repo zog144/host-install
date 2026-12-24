@@ -19,7 +19,7 @@ import tomllib
 
 BASE="d47d86b363824c718d9c165124cb55bbed12e0f9"
 PINS={
- "image-build":"3d30d77b9a66c8efbbda546dd686edec6a7975f0",
+ "image-build":"9794fc2cc7a6ff72bb93cba52d9ad95e86302131",
  "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
  "root-control":"ad34e00f65abc2cfe43a280a673739e314d620e4",
  "build-record":"c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
