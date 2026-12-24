@@ -210,7 +210,8 @@ def test_reconciled_profile_refuses_old_producer_or_publisher():
     # The previously accepted aggregate is retained for rollback, not a
     # current client-capable selection under the successor compatibility pin.
     assert not e.compatible(dict(e.COMPATIBLE, **{"image-build": "3d30d77b9a66c8efbbda546dd686edec6a7975f0"}))
-    for k in ("image-build","host-deploy"):
+    assert not e.compatible(dict(e.COMPATIBLE, **{"root-control": "ad34e00f65abc2cfe43a280a673739e314d620e4"}))
+    for k in ("image-build","host-deploy","root-control"):
         other=dict(e.COMPATIBLE);other[k]="0"*40
         assert not e.compatible(other)
 
@@ -273,7 +274,7 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout, l
         "image-build": "9794fc2cc7a6ff72bb93cba52d9ad95e86302131",
         "host-deploy": "2782a64eeee611c5e07e6442c297388dd96bb9a7",
         "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-        "root-control": "ad34e00f65abc2cfe43a280a673739e314d620e4",
+        "root-control": "3e35218ea96bf55d0786d3b68546367ff95e7d3c",
         "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
     }
     assert e.compatible(sources)

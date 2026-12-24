@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/root-control
-          ref: ad34e00f65abc2cfe43a280a673739e314d620e4
+          ref: 3e35218ea96bf55d0786d3b68546367ff95e7d3c
           path: companions/root-control
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09

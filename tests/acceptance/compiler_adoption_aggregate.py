@@ -50,7 +50,9 @@ from zog.image_build import portable_authority
 from zog.host_install import compiler_installation_evidence
 from zog.host_deploy import compiler_adoption_authority
 from zog.box_control.shared_builds import CLIENT_COMPLETE
+from zog.root_control import shared_compilation
 from zog.root_control.shared_compilation import LIVE_ACTIVATION
+from zog.root_control.systemd import SystemdBackendError
 from zog.root_control.shared_execution import CAPABILITY_COMPLETE
 d=md.distribution('zog')
 assert CLIENT_COMPLETE and not LIVE_ACTIVATION and not CAPABILITY_COMPLETE
@@ -63,6 +65,20 @@ assert 'host-install-compiler-verify-current' not in eps
 import importlib.util
 assert importlib.util.find_spec('zog.host_install.compiler_current_verifier') is None
 assert all(Path(m.__file__).is_relative_to(Path(sys.prefix)) for m in (portable_authority,compiler_installation_evidence,compiler_adoption_authority))
+# Confirm the corrected predicate in the actual installed aggregate, not
+# the companion source checkout. Root69's separate installed-pair opening
+# regressions cover snapshot/mount/inode verification and integration.
+assert Path(shared_compilation.__file__).resolve().is_relative_to(Path(sys.prefix))
+def refused(row, initial):
+    try: shared_compilation.reserved(row, initial=initial)
+    except SystemdBackendError as exc: assert str(exc)=="reserved image-build mount path",exc
+    else: raise AssertionError("reserved image-build row accepted")
+for name in ("image-build","image-build/source","image-build/output"):
+    row=dict(path=name,kind="directory",mode=0o755)
+    assert shared_compilation.reserved(row,initial=True)
+    refused(row,False)
+    refused(dict(row,kind="symlink"),True)
+refused(dict(path="image-build/source/foreign",kind="directory",mode=0o755),True)
 print(json.dumps(dict(distribution=d.version,capability='client-capable',installed=True,source_override=False)))
 """
         print(subprocess.check_output([prefix/"bin/python","-I","-B","-c",script],text=True).strip())
