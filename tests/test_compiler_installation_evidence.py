@@ -526,3 +526,48 @@ def test_local_installation_without_identity_projection(monkeypatch):
     association["state_volume_id"]="foreign"
     with pytest.raises(e.Hold,match="STATE association differs"):
         e.local_installation(cfg,selection)
+
+
+def test_external_native_locale_mapping_closure(root):
+    import mmap
+    native = root/"native"
+    native.mkdir()
+    archive = native/"locale-archive"
+    with archive.open("wb") as stream:
+        stream.truncate(223542144)
+    alias = native/"locale-archive.real"
+    os.link(archive, alias)
+    cache = native/"gconv-modules.cache"
+    ctype = native/"LC_CTYPE"
+    for p in (cache, ctype):
+        p.write_bytes(b"native runtime data")
+    names = [archive, alias, cache, ctype]
+    with pytest.raises(e.Hold, match="hardlink closure"):
+        e.inventory([], [archive, cache, ctype])
+    measured = e.inventory([], names)
+    assert measured[str(archive)]["inode"] == measured[str(alias)]["inode"]
+    assert measured[str(archive)]["size"] == 223542144
+    assert measured[str(archive)]["native_link_count"] == 2
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for p in (archive, cache, ctype):
+            stream = stack.enter_context(p.open("rb"))
+            stack.enter_context(mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ))
+        lines = [line for line in Path("/proc/self/maps").read_text().splitlines()
+                 if line.split(None,5)[-1] in {str(p) for p in names}]
+        assert set(e.active_mappings(lines, measured)) == {str(archive),str(cache),str(ctype)}
+        for p in (archive, cache, ctype):
+            with pytest.raises(e.Hold, match="unmeasured active file mapping"):
+                e.active_mappings(lines, {k:v for k,v in measured.items() if k!=str(p)})
+        changed = {k:dict(v) for k,v in measured.items()}
+        changed[str(cache)]["inode"] = [0,0]
+        with pytest.raises(e.Hold, match="unmeasured active file mapping"):
+            e.active_mappings(lines, changed)
+        changed[str(cache)]["inode"] = [0,measured[str(cache)]["inode"][1]]
+        with pytest.raises(e.Hold, match="active mapping device differs"):
+            e.active_mappings(lines, changed)
+        with pytest.raises(e.Hold, match="active mapping deleted"):
+            e.active_mappings([lines[0]+" (deleted)"], measured)
+    os.link(archive, native/"unselected")
+    with pytest.raises(e.Hold, match="hardlink closure"):
+        e.inventory([], names)
