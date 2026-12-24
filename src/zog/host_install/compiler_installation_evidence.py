@@ -49,6 +49,12 @@ class Hold(ValueError):
     pass
 
 
+class DiagnosticHold(Hold):
+    def __init__(self, reason, **details):
+        super().__init__(reason)
+        self.details = details
+
+
 def need(ok, msg):
     if not ok:
         raise Hold(msg)
@@ -162,7 +168,10 @@ def read(p, *, limit=LIMIT, content=True, native_bytecode=False):
 def bound(ref, *, limit=LIMIT):
     fields(ref, "path sha256")
     raw, row = read(ref["path"], limit=limit)
-    need(row["sha256"] == hexdigest(ref["sha256"]), "selected file digest differs")
+    expected = hexdigest(ref["sha256"])
+    if row["sha256"] != expected:
+        raise DiagnosticHold("selected file digest differs", path=ref["path"],
+                             expected=expected, observed=row["sha256"])
     return raw, row
 
 
@@ -432,8 +441,10 @@ def compare_inventory(observed, expected):
     need(type(expected) is dict and set(expected) == set(observed), "installed inventory incomplete or extra")
     for p, row in observed.items():
         fields(expected[p], "sha256 size mode")
-        need(expected[p] == {k: row[k] for k in ("sha256", "size", "mode")},
-             "installed bytes or mode differ: " + p)
+        actual = {k: row[k] for k in ("sha256", "size", "mode")}
+        if expected[p] != actual:
+            raise DiagnosticHold("installed bytes or mode differ: " + p,
+                                 path=p, expected=expected[p], observed=actual)
 
 
 def record_rows(raw):
@@ -1262,8 +1273,11 @@ def verify(ref,descriptor):
              "report binding differs")
         saved[role]=report["observation"]
     b,ir,backs,observed=observe(s,ref["sha256"])
-    need(b==summary["boot_id"] and ir==summary["installation_record"] and backs==summary["backing"]
-         and observed==saved, "stale installed runtime, service, account or backing")
+    if not (b==summary["boot_id"] and ir==summary["installation_record"] and backs==summary["backing"]
+            and observed==saved):
+        changed = [role for role in ROLES if observed.get(role)!=saved.get(role)]
+        raise DiagnosticHold("stale installed runtime, service, account or backing",
+                             reports=changed)
     need(bound(dict(path=descriptor["evidence_path"],sha256=descriptor["evidence_sha256"]),limit=SUMMARY_LIMIT)[0]==raw
          and load_selection(ref)==s and current_installation(s,ref["sha256"])==saved["fence"]["current_installation"],
          "summary or selected installation changed")
@@ -1330,8 +1344,26 @@ def main(argv=None):
               "select a separate compiler directory on physical /state, not the protected Host STATE root",
               "selected compiler STATE must be a dedicated-filesystem bind at Project/state",
               "logical compiler STATE does not bind the exact selected physical /state directory","physical compiler directory owner differs"}
-        reason=str(error) if type(error) is Hold and str(error) in safe else "installation evidence missing, incompatible, changed or unverified"
+        safe.update({
+            "selected file digest differs", "installed inventory incomplete or extra",
+            "stale or foreign installation summary", "incomplete or invalid reports",
+            "foreign report path", "report size differs", "report binding differs",
+            "stale installed runtime, service, account or backing",
+            "summary or selected installation changed", "observation changed",
+            "unmeasured active file mapping", "active mapping device differs",
+            "active mapping deleted", "installed bytes or mode differ",
+        })
+        reason = str(error) if type(error) in (Hold, DiagnosticHold) else ""
+        if type(error) is DiagnosticHold and reason.startswith("installed bytes or mode differ: "):
+            reason = "installed bytes or mode differ"
+        if reason not in safe:
+            reason = "installation evidence missing, incompatible, changed or unverified"
         print("HOLD: "+reason,file=sys.stderr)
+        if type(error) is DiagnosticHold and reason in safe:
+            # JSON escapes control characters; never print arbitrary exception text.
+            detail = json.dumps(error.details, ensure_ascii=True, sort_keys=True)
+            if len(detail) <= 2048:
+                print("DETAIL: "+detail,file=sys.stderr)
         return 2
     return 0
 
