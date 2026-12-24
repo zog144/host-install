@@ -159,7 +159,14 @@ def mount_id(fd):
 
 
 def read(p, *, limit=LIMIT, content=True, native_bytecode=False):
-    with inventory_stage('file-measurement', p):
+    # Preserve the original exception interface for collect(), verify(),
+    # selection readback and all other non-inventory callers.
+    return _read(p, limit=limit, content=content, native_bytecode=native_bytecode)
+
+
+def inventory_read(p, *, limit=LIMIT, content=True, native_bytecode=False):
+    # Only inventory-candidate's measurement boundary attaches stage context.
+    with inventory_stage("file-measurement", p):
         return _read(p, limit=limit, content=content, native_bytecode=native_bytecode)
 
 
@@ -442,14 +449,14 @@ def inventory(roots, singles=(), aliases=None):
                         mount_id=alias_mount,link_target=str(target))
                     seen_aliases.add(str(p))
                 else:
-                    _, row = read(p, content=False, native_bytecode=(index>0 and root.name=="python3.12" and p.suffix==".pyc" and p.parent.name=="__pycache__"))
+                    _, row = inventory_read(p, content=False, native_bytecode=(index>0 and root.name=="python3.12" and p.suffix==".pyc" and p.parent.name=="__pycache__"))
                 need(row["mount_id"] == mid and str(p) not in result, "runtime file mount or duplicate")
                 result[str(p)] = row
     for p in singles:
         p = str(path(p))
         need(p not in result, "duplicate native runtime selection")
         with inventory_stage("native-file", p):
-            result[p] = read(p, content=False, limit=512 * 1024 * 1024,
+            result[p] = inventory_read(p, content=False, limit=512 * 1024 * 1024,
                              native_bytecode=True)[1]
     # RPM may share identical optimization-level bytecode in the native
     # stdlib. Explicit external native files may also form complete inode
