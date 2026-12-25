@@ -23,7 +23,7 @@ PINS={
  "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
  "root-control":"3e35218ea96bf55d0786d3b68546367ff95e7d3c",
  "build-record":"c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
- "host-deploy":"2782a64eeee611c5e07e6442c297388dd96bb9a7",
+ "host-deploy":"b6091904622756028aaf97e6b784ad279422fb50",
  "host-identify":"59dbc181f54c6ac29ee5eb1f83b6f322fb73c037",
 }
 VERSION="0.1.0+compiler.native.split.site"

@@ -272,12 +272,13 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout, l
     # Hardcode the accepted tuple independently of the implementation constant.
     sources = {
         "image-build": "9794fc2cc7a6ff72bb93cba52d9ad95e86302131",
-        "host-deploy": "2782a64eeee611c5e07e6442c297388dd96bb9a7",
+        "host-deploy": "b6091904622756028aaf97e6b784ad279422fb50",
         "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
         "root-control": "3e35218ea96bf55d0786d3b68546367ff95e7d3c",
         "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
     }
     assert e.compatible(sources)
+    assert not e.compatible(dict(sources, **{"host-deploy": "2782a64eeee611c5e07e6442c297388dd96bb9a7"}))
     account = dict(uid=ids[0], gid=ids[1], home=str(root), supplementary=[])
     monkeypatch.setattr(e, "account", lambda chosen: account)
     assert e.accounts(owner)["project_owner"] == account
