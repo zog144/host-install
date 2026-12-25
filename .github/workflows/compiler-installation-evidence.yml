@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/host-deploy
-          ref: 2782a64eeee611c5e07e6442c297388dd96bb9a7
+          ref: b6091904622756028aaf97e6b784ad279422fb50
           path: companions/host-deploy
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09

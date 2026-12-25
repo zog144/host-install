@@ -436,28 +436,64 @@ print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
         # for strict, trusted-historical, and filesystem-only baseline modes.
         # This is the installed wheel under -I -B, never the source producer;
         # upstream pytest pythonpath injection is disabled.
+        descendant_capture=root/"canonical-descendant-capture"
+        descendant_capture.mkdir(mode=0o700)
+        os.chown(descendant_capture,runner.pw_uid,runner.pw_gid)
         corrected=r"""
-import sys
+import json,re,sys
 from pathlib import Path
+from unittest.mock import patch
 sys.path.append(sys.argv[1])
 sys.path.append(sys.argv[2])
 import pytest
-from zog.image_build import compiler_extension,generation_provenance,portable_adoption
+from zog.image_build import ImageBuild,compiler_extension,generation_provenance,portable_adoption
+from zog.host_deploy import compiler_adoption_authority
 from zog.build_record import model
-modules=(compiler_extension,generation_provenance,portable_adoption,model)
+modules=(compiler_extension,generation_provenance,portable_adoption,model,compiler_adoption_authority)
 assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
 assert 'current_assembly' in __import__('inspect').signature(compiler_extension.local_records).parameters
-status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
-    sys.argv[2]+'/test_compiler_extension.py::test_compiler_descendant_real_compile_link_reapproval_and_next_input'])
+# Observe B -> C from the unmodified upstream real-GCC fixture after
+# same-custody reapproval; never synthesize a lineage or rewrite record IDs.
+original_plan=ImageBuild.plan_shared_open
+capture=Path(sys.argv[3])
+def observe(builder,targets,*,toolchain):
+    plan=original_plan(builder,targets,toolchain=toolchain)
+    lineage=plan["compiler_lineage"]
+    if lineage["schema"]==2 and lineage["local_roots"]:
+        adopted=builder.compiler_adoption["generation"]
+        receipt=portable_adoption._receipt_chain(builder.state/"image-build/imports"/adopted)[-1]
+        roots=lineage["local_roots"]
+        assert receipt["approval"]["subject"]["mode"]=="filesystem-only"
+        assert toolchain.generation!=adopted and plan["extend_compiler"] is True
+        assert roots==toolchain.manifest["inputs"]["compiler_lineage"]["local_roots"]+[toolchain.manifest["build_record"]["record"]]
+        assert len(roots)==1 and re.fullmatch(r"sha256:[0-9a-f]{64}",roots[0])
+        assert builder.provenance.store.get(roots[0])["kind"]=="development-generation"
+        assert plan["opening"]["compiler_generation"]==toolchain.generation
+        assert not capture.exists()
+        capture.write_text(json.dumps(dict(plan=plan,receipt=receipt,state_path=str(builder.state),
+                                           compiler_generation=toolchain.generation)))
+    return plan
+with patch.object(ImageBuild,"plan_shared_open",observe):
+    status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
+        sys.argv[2]+'/test_compiler_extension.py::test_compiler_descendant_real_compile_link_reapproval_and_next_input'])
 assert status==0, status
+assert capture.is_file()
 assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
 print('AGGREGATE_PR56_INSTALLED_STRICT_TRUSTED_FILESYSTEM_GCC_A_B_C_PASS',flush=True)
 """
         subprocess.run([prefix/"bin/python","-I","-B","-c",corrected,pytest_site,
-                        Path(__file__).resolve().parents[2]/"companions/image-build/tests"],
+                        Path(__file__).resolve().parents[2]/"companions/image-build/tests",
+                        descendant_capture/"plan.json"],
                         user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],
                         env=dict(e.ENV,ZOG_REAL_COMPILER_FIXTURE="1",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),
                         check=True,cwd="/",timeout=300)
+        # Use the installed authority as root to publish/read back the exact
+        # observed plan, not a synthetic local-root list or a grant.
+        subprocess.run([prefix/"bin/python","-I","-B",Path(__file__).with_name("compiler_extension_installed.py"),
+                        "publish-descendant",root,descendant_capture/"plan.json",
+                        str(runner.pw_uid),str(runner.pw_gid)],
+                        env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted"),
+                        check=True,cwd="/",timeout=120)
         # Change an installed module and attempt to bless it with a forged
         # RECORD: original archive comparison must still reject.
         module=site/"zog/image_build/portable_authority.py"

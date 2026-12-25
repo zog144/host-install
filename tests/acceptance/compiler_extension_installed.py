@@ -2,8 +2,9 @@
 
 Fixture preparation uses the accepted PR53 synthetic source-custody helpers;
 the actual planning and refusal subprocesses execute the installed aggregate
-under -I -B, without injected sources or monkeypatches. No positive native
-freshness, grant, actual compiler execution or adoption authority is asserted.
+under -I -B, without injected sources or monkeypatches. A separate real-GCC fixture supplies an observed descendant plan for protected
+publication with only external native admission observations substituted.
+No positive native freshness, grant or adoption authority is asserted.
 """
 import hashlib
 import json
@@ -348,9 +349,82 @@ def main():
         shutil.rmtree(baseline_protected)
 
 
+def publish_descendant(root, capture, uid, gid):
+    """Protected publication of actual PR58 B -> C plan, disposable CI.
+
+    The producer's real compilation, receipt and Store are unmodified.
+    Fixture selection/native freshness are not claims of live admission.
+    Actual lock, protected file custody, journal, selector byte readback,
+    nonroot receipt readback, plan checking, publication and readback run.
+    """
+    assert os.geteuid()==0 and os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+    assert Path(a.__file__).resolve().is_relative_to(Path(sys.prefix))
+    info=json.loads(capture.read_bytes())
+    plan,receipt=info["plan"],info["receipt"]
+    approval=receipt["approval"]
+    lineage=plan["compiler_lineage"]
+    assert lineage["schema"]==2 and len(lineage["local_roots"])==1
+    assert approval["subject"]["mode"]=="filesystem-only"
+    assert plan["opening"]["compiler_generation"]==info["compiler_generation"]!=approval["subject"]["generation"]
+    protected=root/"canonical-descendant-authority"
+    protected.mkdir(mode=0o755)
+    auth=a.Authority(protected)
+    # Real native installation/peer freshness and source selector validation
+    # are external observations; provide explicitly synthetic configuration
+    # for this isolated authority. The actual receipt is read as owner.
+    decision=dict(approval=approval,provenance_config={"fixture_only":True},
+                  controller_config={"fixture_only":True},
+                  interpreter=dict(path=sys.executable,sha256=e.sha(Path(sys.executable).read_bytes())),
+                  owner_selection=dict(project_owner=[uid,gid]))
+    selector=dict(phase="current",selection=dict(generation=approval["subject"]["generation"],
+                  approval_id=receipt["approval_id"]),state_path=info["state_path"])
+    for key in ("approval","provenance_config","controller_config"):
+        raw=a.canonical(decision[key])
+        path=protected/(key+".json")
+        auth.write(path,raw,immutable=True)
+        selector[key]=dict(path=str(path),sha256=a.digest(raw))
+    journal=dict(schema=1,phase="current",decision_sha256=a.identity(decision),
+                 decision=decision,receipt=a.identity(receipt))
+    auth.write(auth.current,a.canonical(selector))
+    auth.write(auth.state,a.canonical(journal),mode=0o600)
+    from unittest.mock import patch
+    def fixture_selector(chosen,phase):
+        assert chosen==decision and phase=="current"
+        return selector
+    def fixture_freshness(chosen,selected,operation):
+        assert chosen==journal and selected==selector and operation=="opening"
+    raw=a.canonical(plan)
+    expected=a.digest(raw)
+    source=protected/"selected-plan.json"
+    auth.write(source,raw,immutable=True)
+    with patch.object(auth,"selector",fixture_selector),patch.object(auth,"freshness",fixture_freshness):
+        published=Path(auth.publish_plan(source,expected))
+        assert published==protected/(expected+".plan.json")
+        assert a.protected(published)==raw
+        st=published.stat()
+        assert (st.st_uid,st.st_gid,st.st_mode & 0o777,st.st_nlink)==(0,0,0o444,1)
+        with auth.opening_admission(expected) as opening:
+            assert opening==plan["opening"]
+        assert auth.publish_plan(source,expected)==str(published)
+        wrong=json.loads(raw)
+        wrong["compiler_lineage"]["local_roots"]=[lineage["local_roots"][0][7:]]
+        wrong_raw=a.canonical(wrong)
+        wrong_source=protected/"wrong-plan.json"
+        auth.write(wrong_source,wrong_raw,immutable=True)
+        try:auth.publish_plan(wrong_source,a.digest(wrong_raw))
+        except a.AuthorityError as exc:
+            assert "opening baseline subject or extension differs" in str(exc),exc
+        else:raise AssertionError("bare local record digest accepted")
+        assert not (protected/(a.digest(wrong_raw)+".plan.json")).exists()
+    assert list(protected.glob("*.plan.json"))==[published]
+    print("AGGREGATE_INSTALLED_CANONICAL_DESCENDANT_PROTECTED_PLAN_PASS",
+          expected,lineage["local_roots"],flush=True)
+
+
 if __name__=="__main__":
     if sys.argv[1]=="fixture":fixture(*map(Path,sys.argv[2:6]))
     elif sys.argv[1]=="fixture-trusted":fixture(*map(Path,sys.argv[2:6]),trusted_historical=True)
     elif sys.argv[1]=="fixture-filesystem":fixture(*map(Path,sys.argv[2:6]),filesystem_only=True)
     elif sys.argv[1]=="resume-fixture":resume_fixture(*map(Path,sys.argv[2:5]))
+    elif sys.argv[1]=="publish-descendant":publish_descendant(Path(sys.argv[2]),Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]))
     else:main()
