@@ -1,0 +1,21 @@
+# Render only after the existing target account and forwarding allocation are approved.
+[Unit]
+Description=Host-deploy outbound reverse SSH connection
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/etc/zog/reverse-ssh
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@TARGET_UID@
+Group=@TARGET_GID@
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/ssh -F /etc/zog/reverse-ssh/ssh_config -n -N -T host-registry-tunnel
+Restart=always
+RestartSec=20s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target
