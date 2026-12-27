@@ -211,6 +211,7 @@ def test_reconciled_profile_refuses_old_producer_or_publisher():
     # current client-capable selection under the successor compatibility pin.
     assert not e.compatible(dict(e.COMPATIBLE, **{"image-build": "3d30d77b9a66c8efbbda546dd686edec6a7975f0"}))
     assert not e.compatible(dict(e.COMPATIBLE, **{"root-control": "ad34e00f65abc2cfe43a280a673739e314d620e4"}))
+    assert not e.compatible(dict(e.COMPATIBLE, **{"root-control": "3e35218ea96bf55d0786d3b68546367ff95e7d3c"}))
     for k in ("image-build","host-deploy","root-control"):
         other=dict(e.COMPATIBLE);other[k]="0"*40
         assert not e.compatible(other)
@@ -274,7 +275,7 @@ def test_compatible_runtime_selected_storage_layout(root, monkeypatch, layout, l
         "image-build": "9794fc2cc7a6ff72bb93cba52d9ad95e86302131",
         "host-deploy": "b6091904622756028aaf97e6b784ad279422fb50",
         "box-control": "007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-        "root-control": "3e35218ea96bf55d0786d3b68546367ff95e7d3c",
+        "root-control": "3ba448591cda10a323c7843e46d15eaeaadde8c6",
         "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
     }
     assert e.compatible(sources)

@@ -39,7 +39,7 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
 
 
 COMPATIBLE = dict(FIXED, **{"image-build":"9794fc2cc7a6ff72bb93cba52d9ad95e86302131", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
-    "root-control":"3e35218ea96bf55d0786d3b68546367ff95e7d3c", "host-deploy":"b6091904622756028aaf97e6b784ad279422fb50"})
+    "root-control":"3ba448591cda10a323c7843e46d15eaeaadde8c6", "host-deploy":"b6091904622756028aaf97e6b784ad279422fb50"})
 
 def compatible(sources):
     return all(sources.get(k)==v for k,v in COMPATIBLE.items())
