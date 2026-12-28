@@ -56,7 +56,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: 9794fc2cc7a6ff72bb93cba52d9ad95e86302131
+          ref: 00c40eea3c089059d073260b87658129ccc7b94c
           path: companions/image-build
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -186,7 +186,7 @@ jobs:
           pins={c["program"]:c["revision"] for c in manifest["components"]}
           assert pins["root-control"]=="3ba448591cda10a323c7843e46d15eaeaadde8c6"
           assert pins["box-control"]=="007bc2ff8b87ee2270b74a1adb7b7ca46e83132c"
-          assert pins["image-build"]=="9794fc2cc7a6ff72bb93cba52d9ad95e86302131"
+          assert pins["image-build"]=="00c40eea3c089059d073260b87658129ccc7b94c"
           sys.path.append(sys.argv[1])  # Only hosted pytest/support, never companion source.
           runpy.run_path(sys.argv[2],run_name="__main__")
           assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()) for m in modules)
