@@ -350,7 +350,7 @@ def main():
 
 
 def publish_descendant(root, capture, uid, gid):
-    """Protected publication of actual PR58 B -> C plan, disposable CI.
+    """Protected publication of actual PR60 post-pruning E -> F plan, disposable CI.
 
     The producer's real compilation, receipt and Store are unmodified.
     Fixture selection/native freshness are not claims of live admission.
@@ -363,7 +363,7 @@ def publish_descendant(root, capture, uid, gid):
     plan,receipt=info["plan"],info["receipt"]
     approval=receipt["approval"]
     lineage=plan["compiler_lineage"]
-    assert lineage["schema"]==2 and len(lineage["local_roots"])==1
+    assert lineage["schema"]==2 and len(lineage["local_roots"])==4
     assert approval["subject"]["mode"]=="filesystem-only"
     assert plan["opening"]["compiler_generation"]==info["compiler_generation"]!=approval["subject"]["generation"]
     protected=root/"canonical-descendant-authority"
@@ -407,7 +407,7 @@ def publish_descendant(root, capture, uid, gid):
             assert opening==plan["opening"]
         assert auth.publish_plan(source,expected)==str(published)
         wrong=json.loads(raw)
-        wrong["compiler_lineage"]["local_roots"]=[lineage["local_roots"][0][7:]]
+        wrong["compiler_lineage"]["local_roots"]=[lineage["local_roots"][0][7:],*lineage["local_roots"][1:]]
         wrong_raw=a.canonical(wrong)
         wrong_source=protected/"wrong-plan.json"
         auth.write(wrong_source,wrong_raw,immutable=True)
