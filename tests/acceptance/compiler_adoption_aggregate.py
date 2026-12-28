@@ -432,7 +432,7 @@ print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
                         root,runner.pw_dir,str(runner.pw_uid),str(runner.pw_gid),
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],
                         env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted"),check=True,cwd="/")
-        # Reuse PR56's existing actual GCC A -> B -> reapproval -> C fixture
+        # Reuse PR60's extended actual GCC lineage, pruning and reapproval fixture
         # for strict, trusted-historical, and filesystem-only baseline modes.
         # This is the installed wheel under -I -B, never the source producer;
         # upstream pytest pythonpath injection is disabled.
@@ -440,53 +440,102 @@ print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
         descendant_capture.mkdir(mode=0o700)
         os.chown(descendant_capture,runner.pw_uid,runner.pw_gid)
         corrected=r"""
-import json,re,sys
+import contextlib,io,json,re,sys
 from pathlib import Path
 from unittest.mock import patch
 sys.path.append(sys.argv[1])
 sys.path.append(sys.argv[2])
 import pytest
-from zog.image_build import ImageBuild,compiler_extension,generation_provenance,portable_adoption
+from zog.image_build import (ImageBuild,compiler_extension,generation_provenance,portable_adoption,
+                             portable_retention,cleanup,__main__ as image_cli)
 from zog.host_deploy import compiler_adoption_authority
 from zog.build_record import model
-modules=(compiler_extension,generation_provenance,portable_adoption,model,compiler_adoption_authority)
+modules=(compiler_extension,generation_provenance,portable_adoption,model,compiler_adoption_authority,
+         portable_retention,cleanup,image_cli)
 assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
 assert 'current_assembly' in __import__('inspect').signature(compiler_extension.local_records).parameters
-# Observe B -> C from the unmodified upstream real-GCC fixture after
-# same-custody reapproval; never synthesize a lineage or rewrite record IDs.
+# Observe E -> F from the upstream real-GCC fixture after physical
+# pruning and fresh same-custody reapproval; never synthesize lineage.
 original_plan=ImageBuild.plan_shared_open
 capture=Path(sys.argv[3])
 def observe(builder,targets,*,toolchain):
     plan=original_plan(builder,targets,toolchain=toolchain)
     lineage=plan["compiler_lineage"]
-    if lineage["schema"]==2 and lineage["local_roots"]:
+    if lineage["schema"]==2 and targets==["epsilon"]:
         adopted=builder.compiler_adoption["generation"]
         receipt=portable_adoption._receipt_chain(builder.state/"image-build/imports"/adopted)[-1]
         roots=lineage["local_roots"]
         assert receipt["approval"]["subject"]["mode"]=="filesystem-only"
         assert toolchain.generation!=adopted and plan["extend_compiler"] is True
         assert roots==toolchain.manifest["inputs"]["compiler_lineage"]["local_roots"]+[toolchain.manifest["build_record"]["record"]]
-        assert len(roots)==1 and re.fullmatch(r"sha256:[0-9a-f]{64}",roots[0])
-        assert builder.provenance.store.get(roots[0])["kind"]=="development-generation"
+        assert len(roots)==4 and all(re.fullmatch(r"sha256:[0-9a-f]{64}",key) for key in roots)
+        assert all(builder.provenance.store.get(key)["kind"]=="development-generation" for key in roots)
         assert plan["opening"]["compiler_generation"]==toolchain.generation
+        assert toolchain.root.is_dir()
         assert not capture.exists()
         capture.write_text(json.dumps(dict(plan=plan,receipt=receipt,state_path=str(builder.state),
                                            compiler_generation=toolchain.generation)))
     return plan
-with patch.object(ImageBuild,"plan_shared_open",observe):
+# Route the unchanged producer fixture through the installed command parsers,
+# dispatch and operations on its actual Project. The disposable fixture has
+# no controller registries or live resources; controller lifecycle coverage
+# remains the separate exact installed reclamation job.
+original_retire=portable_retention.retire_generations
+original_delete=cleanup.delete_attempts
+operations=[]
+def invoke(main,argv):
+    output=io.StringIO()
+    with patch.object(sys,"argv",argv),contextlib.redirect_stdout(output):
+        main()
+    return json.loads(output.getvalue())
+def retire(builder,*,generation=None,keep=None,apply=False):
+    argv=["image-build","--package-dir",str(builder.package_dir),"--state-dir",str(builder.state)]
+    if generation is not None:
+        argv+=["generation-retire",generation,"--published"]
+    else:
+        argv+=["generation-retention","--keep",str(keep)]
+    with patch.object(portable_retention,"retire_generations",original_retire):
+        if keep==2 and apply:
+            preview=invoke(image_cli.main,argv)
+            assert len(preview["candidates"])==1 and not preview["removed"]
+            # Also exercise explicit published-generation preview against
+            # the same real root, without changing the fixture's keep-two apply.
+            single=invoke(image_cli.main,argv[:5]+["generation-retire",preview["candidates"][0],"--published"])
+            assert single["candidates"]==preview["candidates"] and not single["removed"]
+            operations.append("explicit-preview")
+        report=invoke(image_cli.main,argv+(["--apply"] if apply else []))
+    operations.append(("retention",keep,apply))
+    return report
+def delete(builder,*,apply=False):
+    argv=["image-build-cleanup","--state-dir",str(builder.state),"--delete-attempts"]
+    with patch.object(cleanup,"delete_attempts",original_delete):
+        preview=invoke(cleanup.main,argv)
+        assert not preview["removed"]
+        report=invoke(cleanup.main,argv+(["--apply"] if apply else []))
+    if apply:
+        assert report["removed"]==preview["paths"]
+    operations.append(("delete-attempts",apply,len(report["removed"])))
+    return report
+with patch.object(ImageBuild,"plan_shared_open",observe), \
+     patch.object(portable_retention,"retire_generations",retire), \
+     patch.object(cleanup,"delete_attempts",delete):
     status=pytest.main(['-c','/dev/null','-p','no:cacheprovider','-q','-s',
         sys.argv[2]+'/test_compiler_extension.py::test_compiler_descendant_real_compile_link_reapproval_and_next_input'])
 assert status==0, status
 assert capture.is_file()
+assert ('retention',3,False) in operations and ('retention',3,True) in operations
+assert ('retention',2,True) in operations and 'explicit-preview' in operations
+assert ('delete-attempts',True,4) in operations and ('delete-attempts',True,0) in operations
+print('AGGREGATE_PR60_INSTALLED_PRUNING_DELETE_REAPPROVAL_PASS',flush=True)
 assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix)) for m in modules)
-print('AGGREGATE_PR56_INSTALLED_STRICT_TRUSTED_FILESYSTEM_GCC_A_B_C_PASS',flush=True)
+print('AGGREGATE_PR60_INSTALLED_STRICT_TRUSTED_FILESYSTEM_GCC_PASS',flush=True)
 """
         subprocess.run([prefix/"bin/python","-I","-B","-c",corrected,pytest_site,
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests",
                         descendant_capture/"plan.json"],
                         user=runner.pw_uid,group=runner.pw_gid,extra_groups=[],
                         env=dict(e.ENV,ZOG_REAL_COMPILER_FIXTURE="1",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),
-                        check=True,cwd="/",timeout=300)
+                        check=True,cwd="/",timeout=600)
         # Use the installed authority as root to publish/read back the exact
         # observed plan, not a synthetic local-root list or a grant.
         subprocess.run([prefix/"bin/python","-I","-B",Path(__file__).with_name("compiler_extension_installed.py"),
