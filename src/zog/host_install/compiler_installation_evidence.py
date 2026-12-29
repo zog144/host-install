@@ -38,7 +38,7 @@ FIXED = {"image-build": "6f4496d9887ecb8b6d56b6db7a09e98b6835b628",
          "build-record": "c2e7af62c78b0d7f8a9be66f697b169df5da0b72"}
 
 
-COMPATIBLE = dict(FIXED, **{"image-build":"00c40eea3c089059d073260b87658129ccc7b94c", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
+COMPATIBLE = dict(FIXED, **{"image-build":"5668970053b71702a9d0aecd91e5ddcacd175dfb", "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
     "root-control":"3ba448591cda10a323c7843e46d15eaeaadde8c6", "host-deploy":"b6091904622756028aaf97e6b784ad279422fb50"})
 
 def compatible(sources):
