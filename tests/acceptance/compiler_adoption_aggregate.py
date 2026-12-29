@@ -432,6 +432,13 @@ print('AGGREGATE_COMPATIBLE_STORAGE_LAYOUT_PASS',flush=True)
                         root,runner.pw_dir,str(runner.pw_uid),str(runner.pw_gid),
                         Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],
                         env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted"),check=True,cwd="/")
+        # Reuse exact PR61's search-only test with the actual installed
+        # aggregate, not a source package or staged component wheel.
+        subprocess.run([prefix/"bin/python","-I","-B",
+                        Path(__file__).with_name("compiler_search_only_installed.py"),
+                        Path(__file__).resolve().parents[2]/"companions/image-build/tests",pytest_site],
+                        env=dict(e.ENV,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted",
+                                 PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),check=True,cwd="/",timeout=180)
         # Reuse PR60's extended actual GCC lineage, pruning and reapproval fixture
         # for strict, trusted-historical, and filesystem-only baseline modes.
         # This is the installed wheel under -I -B, never the source producer;

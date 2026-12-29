@@ -19,7 +19,7 @@ import tomllib
 
 BASE="d47d86b363824c718d9c165124cb55bbed12e0f9"
 PINS={
- "image-build":"00c40eea3c089059d073260b87658129ccc7b94c",
+ "image-build":"5668970053b71702a9d0aecd91e5ddcacd175dfb",
  "box-control":"007bc2ff8b87ee2270b74a1adb7b7ca46e83132c",
  "root-control":"3ba448591cda10a323c7843e46d15eaeaadde8c6",
  "build-record":"c2e7af62c78b0d7f8a9be66f697b169df5da0b72",
@@ -124,8 +124,38 @@ def assemble(base,companions,host_install,revision,output):
          and "LIVE_ACTIVATION = False" in (source/"src/zog/root_control/shared_compilation.py").read_text(),
          "unexpected installed capability source")
     wheelhouse=output/"wheels";wheelhouse.mkdir()
+    # Preserve all 25 runtime dependency versions from the accepted PR96
+    # wheelhouse (outer SHA-256 3e33738e6364d34a22edb7034a746c6101031d878086de31814b7a9642ebd237).
+    # Packaging-only constraint: no installed metadata or verification changes.
+    constraints=output/"pr96-dependency-constraints.txt"
+    constraints.write_text("""asgiref==3.14.0
+boto3==1.45.8
+botocore==1.45.8
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==48.0.1
+dbus-next==0.2.3
+django==5.2.20
+dnspython==2.9.2
+http-message-signatures==2.2.0
+http-sf==1.5.0
+idna==3.22
+jmespath==1.1.0
+pip==26.3.1
+pycparser==3.12
+pyjwt==2.15.1
+python-dateutil==4.0.0
+requests==2.34.2
+s3transfer==0.19.5
+sqlparse==0.6.1
+typing-extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.1
+waitress==3.0.2
+""")
     subprocess.run([sys.executable,"-m","pip","wheel","--no-build-isolation","--wheel-dir",str(wheelhouse),
-                    str(source),"pip"],check=True)
+                    "--constraint",str(constraints),str(source),"pip"],check=True)
     wheels=list(wheelhouse.glob("zog-*.whl"))
     need(len(wheels)==1,"ambiguous aggregate wheel")
     receipt=dict(schema=1,kind="zog-compiler-aggregate-source-v1",aggregate_base=baseline,
